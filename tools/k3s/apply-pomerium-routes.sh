@@ -14,6 +14,11 @@ set -euo pipefail
 # Every apply also brings the release up to the bundled chart: its defaults and
 # its image (see "Values mode" below); the live secrets and ingress values stay.
 #
+# Header values may reference a secret: ${secret:<file>:<key>} is key <key> of the Secret manifest
+# envs/<env-name>/secrets.sops/<file>, decrypted with sops for this apply only (see
+# provision::pomerium_routes_render). An unresolvable reference stops the script before Helm runs;
+# the values are never printed (Helm's output is redacted).
+#
 # Prerequisites:
 #   - Pomerium must be installed (via tools/k3s/identity.sh)
 #   - Routes file must exist at: envs/<env-name>/pomerium-routes.yaml
@@ -105,6 +110,20 @@ fi
 
 info "Loading Pomerium routes from: ${env_routes_file}"
 
+# Resolve the secret references of header values into a private temp copy (the routes file itself
+# when it has none). Before any change to the cluster: an unresolvable reference stops here.
+rendered_routes=""
+cleanup_rendered() { provision::pomerium_routes_render_cleanup "$env_routes_file" "$rendered_routes"; }
+trap cleanup_rendered EXIT
+if ! rendered_routes=$(provision::pomerium_routes_render "$env_routes_file"); then
+  rendered_routes=""
+  err "A secret reference in ${env_routes_file} could not be resolved - nothing applied"
+  exit 1
+fi
+if [[ "$rendered_routes" != "$env_routes_file" ]]; then
+  info "Secret references in header values resolved from ${envs_root}/${ENV_NAME}/secrets.sops (values not shown)"
+fi
+
 # Get current Helm release values to preserve configuration
 log "Retrieving current Pomerium configuration..."
 helm_release="pomerium"
@@ -173,12 +192,20 @@ image_before=$(kubectl -n "$NAMESPACE_SSO" get deploy pomerium-proxy \
 
 # Apply routes using Helm upgrade with existing values
 log "Updating Pomerium routes via Helm (${values_mode[*]})..."
-helm upgrade "$helm_release" "$chart_dir" \
-  --namespace "$NAMESPACE_SSO" \
-  "${values_mode[@]}" \
-  --values "$env_routes_file" \
-  ${image_args[@]+"${image_args[@]}"} \
-  --wait --timeout=3m
+helm_upgrade_args=(upgrade "$helm_release" "$chart_dir"
+  --namespace "$NAMESPACE_SSO"
+  "${values_mode[@]}"
+  --values "$rendered_routes"
+  ${image_args[@]+"${image_args[@]}"}
+  --wait --timeout=3m)
+if [[ "$rendered_routes" == "$env_routes_file" ]]; then
+  helm "${helm_upgrade_args[@]}"
+else
+  # Helm got the resolved values: its output (and any error quoting them) is redacted.
+  helm "${helm_upgrade_args[@]}" 2>&1 | provision::pomerium_routes_redact "$rendered_routes"
+fi
+cleanup_rendered
+rendered_routes=""
 
 image_after=$(kubectl -n "$NAMESPACE_SSO" get deploy pomerium-proxy \
   -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)

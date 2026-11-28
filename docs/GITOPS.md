@@ -432,6 +432,35 @@ kubectl -n argocd apply -f envs/shared/secrets.plain/github-app-credentials.yaml
 kubectl -n actions-runner-system apply -f envs/shared/secrets.plain/github-app-credentials.yaml
 ```
 
+### Secrets in Pomerium route headers
+
+A header value in `envs/<env>/pomerium-routes.yaml` (`set_request_headers` or
+`set_response_headers`) never holds a secret literally. It references one instead:
+
+```yaml
+    - from: https://app.<base_domain>
+      to: http://app.app.svc.cluster.local:8080
+      set_request_headers:
+        x-pomerium-backend-auth: ${secret:app-backend-auth.yaml:pomerium-route}
+        Authorization: "Bearer ${secret:app-backend-auth.yaml:api-token}"
+```
+
+`${secret:<file>:<key>}` is the key `<key>` of the Secret manifest
+`envs/<env>/secrets.sops/<file>`: `stringData`, or `data` base64-decoded. The key must hold one
+non-empty line. The same manifest, applied with `tools/sops/apply.sh <env> <file>`, gives the backend
+its copy, so both sides read one source. `tools/k3s/apply-pomerium-routes.sh` and
+`identity.sh` resolve the references with `sops -d` into a private temp copy, hand Helm that copy,
+redact Helm's output and remove the copy afterwards. The route helpers (`provision::pomerium_routes_add`
+and the Grafana route step of `observability.sh`) do the same when they reload. The file in git
+keeps the reference.
+
+These cases fail closed: a missing file or key, an empty or multi-line value, a decrypt failure, a
+malformed reference, or one outside a header value. The apply stops before any cluster change, and
+the error names the file and key, never the value. No value reaches stdout, stderr, `set -x` output
+or a command line. A route helper whose change leaves the routes file as it was decrypts nothing
+and reloads nothing. Rotating a secret only changes `secrets.sops`, so apply it with
+`tools/k3s/apply-pomerium-routes.sh <env>`.
+
 ## Authentication Flow
 
 ### GitHub OAuth → Dex → Services

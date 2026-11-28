@@ -1,4 +1,26 @@
 #!/usr/bin/env bash
-# Stand-in for helm in tests/pomerium-routes/run.sh: logs the call, does nothing.
+# Stand-in for helm in tests/pomerium-routes/run.sh: logs the call and touches no cluster.
+#   helm list                    the release "pomerium" exists
+#   helm upgrade --help          mentions --reset-then-reuse-values
+#   helm get values ... -o json  the live routes in ${STUB_LOG}.helm-values (none yet: none)
+#   helm upgrade ... --values F  copies F to ${STUB_LOG}.helm-values (what the release now holds)
+# STUB_HELM_FAIL_QUOTING=1: the upgrade fails with an error that quotes the values file, as a
+# template error can.
 printf "helm %s\n" "$*" >> "${STUB_LOG:?}"
+case "${1:-}" in
+  list) printf 'NAME\tNAMESPACE\npomerium\tsso\n'; exit 0 ;;
+  get)  if [[ -f "${STUB_LOG}.helm-values" ]]; then yq -o=json '.' "${STUB_LOG}.helm-values"; else echo '{}'; fi; exit 0 ;;
+  upgrade)
+    if [[ " $* " == *" --help "* ]]; then echo "      --reset-then-reuse-values   reset to chart defaults"; exit 0; fi
+    values=""; prev=""
+    for a in "$@"; do [[ "$prev" == --values ]] && values="$a"; prev="$a"; done
+    if [[ "${STUB_HELM_FAIL_QUOTING:-0}" == 1 ]]; then
+      echo "Error: UPGRADE FAILED: template: pomerium/templates/configsecret.yaml: values were:" >&2
+      cat "$values" >&2
+      exit 1
+    fi
+    [[ -n "$values" ]] && cp "$values" "${STUB_LOG}.helm-values"
+    echo "Release \"pomerium\" has been upgraded."
+    exit 0 ;;
+esac
 exit 0

@@ -1100,10 +1100,166 @@ provision::pomerium_routes_file() {
   echo "${envs_root}/${ENV_NAME}/pomerium-routes.yaml"
 }
 
+# --- Secret references in route headers (INFRA-263) ---------------------------
+# A header value under set_request_headers or set_response_headers of a route may hold
+#   ${secret:<file>:<key>}
+# meaning: key <key> of the Secret manifest envs/<env>/secrets.sops/<file> (stringData, or data
+# base64-decoded), decrypted with sops when the routes are pushed to Pomerium. The routes file
+# keeps the placeholder; only a private temp copy (provision::pomerium_routes_render) holds the
+# values. A value never goes on a command line, into a shell variable or into a message: the
+# helpers keep them in files and pipes, run with xtrace off, and silence jq/yq/sops stderr where
+# it could quote one. Fail closed: a reference that cannot be resolved (no file, no key, empty or
+# multi-line value, malformed, or outside a header value) is an error, and a render that still
+# contains "${secret:" is never handed on.
+# shellcheck disable=SC2016  # the ${secret:...} text is literal, not a shell expansion
+PROVISION_ROUTE_SECRET_MARK='${secret:'
+# shellcheck disable=SC2016  # a jq program: its $ are jq variables
+PROVISION_ROUTE_SECRET_JQ='
+  def mark: "\\$\\{secret:";
+  def ref: "\\$\\{secret:(?<f>[A-Za-z0-9][A-Za-z0-9._-]*\\.ya?ml):(?<k>[A-Za-z0-9._-]+)\\}";
+  def header_value($p): ($p | length) == 5 and $p[0] == "config" and $p[1] == "routes"
+    and ($p[2] | type) == "number"
+    and ($p[3] == "set_request_headers" or $p[3] == "set_response_headers")
+    and ($p[4] | type) == "string";
+  def where($p): $p | map(tostring) | join(".");
+'
+
+# Echo the path of a routes file Pomerium can be given for ROUTES_FILE: ROUTES_FILE itself when it
+# holds no secret reference (byte for byte what it was before INFRA-263), otherwise rendered.json
+# in a new private temp dir (mode 700) with every reference resolved. Returns 1 (nothing left
+# behind) when a reference cannot be resolved; the message names the file and key, never a value.
+# The caller removes the copy with provision::pomerium_routes_render_cleanup.
+# Usage: provision::pomerium_routes_render ROUTES_FILE   -> echoes the path to use
+provision::pomerium_routes_render() (
+  set +x
+  set -o pipefail
+  umask 077
+  local src="$1"
+  if ! grep -qF "$PROVISION_ROUTE_SECRET_MARK" "$src" 2>/dev/null; then
+    printf '%s\n' "$src"
+    return 0
+  fi
+  local sops_dir dir
+  sops_dir="$(provision::envs_root)/${ENV_NAME:?ENV_NAME not set}/secrets.sops"
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/pomerium-routes-render.XXXXXX") || return 1
+  chmod 700 "$dir" || { rm -rf "$dir"; return 1; }
+  fail() { provision::error "$src: $*"; rm -rf "$dir"; return 1; }
+
+  if ! yq -o=json 'explode(.)' "$src" > "$dir/source.json" 2>/dev/null; then
+    fail "cannot be parsed"; return 1
+  fi
+  # References anywhere but in a header value, or malformed ones, are refused (never passed on).
+  local bad
+  if ! bad=$(jq -r "$PROVISION_ROUTE_SECRET_JQ"'
+      [ (paths(type == "string") as $p | getpath($p) as $v | select($v | test(mark))
+          | if header_value($p) | not then "\(where($p)): a secret reference outside a header value"
+            elif ($v | gsub(ref; "") | test(mark)) then "\(where($p)): a malformed secret reference"
+            else empty end),
+        (.. | objects | keys[] | select(test(mark)) | "a secret reference in a key") ] | .[]' "$dir/source.json" 2>/dev/null); then
+    fail "cannot be read for secret references"; return 1
+  fi
+  if [[ -n "$bad" ]]; then
+    while IFS= read -r line; do provision::error "$src: $line"; done <<<"$bad"
+    # shellcheck disable=SC2016  # the reference syntax, shown literally
+    fail 'use ${secret:<file>.yaml:<key>} as (part of) a set_request_headers/set_response_headers value'
+    return 1
+  fi
+  local refs
+  if ! refs=$(jq -r "$PROVISION_ROUTE_SECRET_JQ"'
+      [paths(type == "string") as $p | select(header_value($p)) | getpath($p)
+        | match(ref; "g") | .captures | map(.string) | join("\t")] | unique | .[]' \
+      "$dir/source.json" 2>/dev/null); then
+    fail "cannot be read for secret references"; return 1
+  fi
+
+  # Resolve each file once, each key into map.json ({"<file>:<key>": value}).
+  printf '{}' > "$dir/map.json" || { fail "cannot write ${dir}"; return 1; }
+  local f k state
+  local -a done_files=()
+  while IFS=$'\t' read -r f k; do
+    [[ -n "$f" ]] || continue
+    if [[ ! -f "$dir/secret-${f}.json" ]]; then
+      if [[ ! -f "$sops_dir/$f" ]]; then
+        fail "\${secret:${f}:${k}}: ${sops_dir}/${f} does not exist"; return 1
+      fi
+      command -v sops >/dev/null 2>&1 || { fail "\${secret:${f}:${k}}: sops is not installed"; return 1; }
+      if ! sops -d "$sops_dir/$f" 2>/dev/null | yq -o=json '.' > "$dir/secret-${f}.json" 2>/dev/null; then
+        fail "\${secret:${f}:${k}}: sops could not decrypt ${sops_dir}/${f} (age key? tools/sops/decrypt.sh shows why)"
+        return 1
+      fi
+      done_files+=("$f")
+    fi
+    state=$(jq -rs --arg k "$k" '
+      (.[0] // {}) as $d
+      | if ($d | type) != "object" then "missing" else
+          (($d.stringData // {})[$k] // (($d.data // {})[$k] | if type == "string" then (try @base64d catch null) else null end)) as $v
+          | if $v == null then "missing"
+            elif ($v | type) != "string" or ($v | length) == 0 or ($v | test("[[:cntrl:]]")) then "invalid"
+            else "ok" end
+        end' "$dir/secret-${f}.json" 2>/dev/null) || state=unreadable
+    case "$state" in
+      ok) ;;
+      missing) fail "\${secret:${f}:${k}}: no key '${k}' in ${sops_dir}/${f} (stringData or data)"; return 1 ;;
+      invalid) fail "\${secret:${f}:${k}}: the value of '${k}' in ${sops_dir}/${f} is empty, not a string or not one line"; return 1 ;;
+      *) fail "\${secret:${f}:${k}}: ${sops_dir}/${f} is not a readable Secret manifest"; return 1 ;;
+    esac
+    if ! jq --arg id "${f}:${k}" --arg k "$k" --slurpfile s "$dir/secret-${f}.json" '
+        ((($s[0].stringData // {})[$k]) // ($s[0].data[$k] | @base64d)) as $v | . + {($id): $v}' \
+        "$dir/map.json" > "$dir/map.next" 2>/dev/null || ! mv -f "$dir/map.next" "$dir/map.json"; then
+      fail "\${secret:${f}:${k}}: could not be resolved"; return 1
+    fi
+  done <<<"$refs"
+  # The decrypted manifests are not needed past this point.
+  for f in ${done_files[@]+"${done_files[@]}"}; do rm -f "$dir/secret-${f}.json"; done
+
+  if ! jq --slurpfile m "$dir/map.json" "$PROVISION_ROUTE_SECRET_JQ"'
+      reduce (paths(type == "string") | select(header_value(.))) as $p (.;
+        setpath($p; getpath($p) | gsub(ref; $m[0]["\(.f):\(.k)"])))' \
+      "$dir/source.json" > "$dir/rendered.json" 2>/dev/null; then
+    fail "secret references could not be substituted"; return 1
+  fi
+  # Fail closed: nothing that still looks like a reference is ever handed on.
+  if grep -qF "$PROVISION_ROUTE_SECRET_MARK" "$dir/rendered.json"; then
+    fail "a secret reference is left after rendering - refusing to use it"; return 1
+  fi
+  rm -f "$dir/source.json"
+  printf '%s\n' "$dir/rendered.json"
+)
+
+# Remove the copy provision::pomerium_routes_render made of ROUTES_FILE (nothing when RENDERED is
+# ROUTES_FILE itself).
+# Usage: provision::pomerium_routes_render_cleanup ROUTES_FILE RENDERED
+provision::pomerium_routes_render_cleanup() {
+  local src="$1" rendered="${2:-}" dir
+  [[ -n "$rendered" && "$rendered" != "$src" ]] || return 0
+  dir=$(dirname "$rendered")
+  [[ "$(basename "$dir")" == pomerium-routes-render.* ]] && rm -rf "$dir"
+  return 0
+}
+
+# Copy stdin to stdout with every value that RENDERED (from provision::pomerium_routes_render) holds
+# replaced by <redacted:<file>:<key>>, for output of a tool that was given RENDERED (helm). Plain
+# cat when RENDERED holds no secret.
+# Usage: <command> 2>&1 | provision::pomerium_routes_redact RENDERED
+provision::pomerium_routes_redact() (
+  set +x
+  local map
+  map="$(dirname "${1:-/nonexistent}")/map.json"
+  if [[ ! -f "$map" ]]; then
+    cat
+    return
+  fi
+  jq -Rr --unbuffered --slurpfile m "$map" \
+    'reduce ($m[0] | to_entries[]) as $e (.; split($e.value) | join("<redacted:\($e.key)>"))' 2>/dev/null
+)
+
 # Reload Pomerium configuration after routes file has been modified
 # This applies the routes of ROUTES_FILE to the pomerium-config secret (the other settings of the
 # live config.yaml stay) and restarts pomerium. Returns 1 when the secret could not be read or
 # written or the restart failed, so a caller can leave its routes file alone and retry.
+# Secret references in header values (${secret:<file>:<key>}) are resolved first, into a private
+# temp copy that is removed afterwards; one that cannot be resolved returns 1 before any cluster
+# call, so a placeholder never reaches the live config.
 # Usage: provision::pomerium_reload_routes [NAMESPACE_SSO] [ROUTES_FILE] [LABEL]
 #   LABEL: what the log line names (default ROUTES_FILE), for a caller that passes a staged copy
 provision::pomerium_reload_routes() {
@@ -1120,7 +1276,22 @@ provision::pomerium_reload_routes() {
     provision::warn "Routes file not found: $routes_file - skipping reload"
     return 0
   fi
-  
+
+  local rendered rc=0
+  if ! rendered=$(provision::pomerium_routes_render "$routes_file"); then
+    provision::error "A secret reference in $label could not be resolved - Pomerium not reloaded"
+    return 1
+  fi
+  provision::_pomerium_reload_rendered "$namespace_sso" "$rendered" "$label" || rc=$?
+  provision::pomerium_routes_render_cleanup "$routes_file" "$rendered"
+  return "$rc"
+}
+
+# provision::pomerium_reload_routes past rendering: ROUTES_FILE holds no secret reference.
+# Usage: provision::_pomerium_reload_rendered NAMESPACE_SSO ROUTES_FILE LABEL
+provision::_pomerium_reload_rendered() {
+  local namespace_sso="$1" routes_file="$2" label="$3"
+
   # Extract just the routes section and create a config.yaml for the secret
   local tmp_config
   tmp_config=$(mktemp) || return 1
@@ -1428,7 +1599,10 @@ provision::_pomerium_routes_upsert() {
 }
 
 # Put the staged routes STAGED_FILE in place of ROUTES_FILE.
-#   * Byte for byte the same: nothing is written, Pomerium is not reloaded.
+#   * Byte for byte the same: nothing is written, Pomerium is not reloaded. The comparison is of
+#     the file's own text, where a header secret is still its ${secret:...} reference: the same
+#     text renders the same values, so nothing is decrypted, compared or shown for a no-op. A
+#     changed secret alone is applied by tools/k3s/apply-pomerium-routes.sh.
 #   * Otherwise Pomerium is reloaded from STAGED_FILE first, and only when that worked is
 #     ROUTES_FILE replaced (provision::_replace_file_atomic). A failed reload leaves ROUTES_FILE
 #     as it was, so the next run sees the same difference and retries; a failed write after a

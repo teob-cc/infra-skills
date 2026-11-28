@@ -582,11 +582,17 @@ provision_pomerium() {
   #
   # Note: To update routes after initial provisioning, use:
   #   tools/k3s/apply-pomerium-routes.sh <env-name>
-  local routes_values_arg=() live_routes_values=""
+  local routes_values_arg=() live_routes_values="" rendered_routes=""
   local env_routes_file="${ENVS_ROOT}/${ENV_NAME}/pomerium-routes.yaml"
   if [[ -f "$env_routes_file" ]]; then
     info "Loading Pomerium routes from: ${env_routes_file}"
-    routes_values_arg+=(--values "$env_routes_file")
+    # ${secret:<file>:<key>} in header values: resolved into a private temp copy (INFRA-263);
+    # an unresolvable reference stops here, before Helm.
+    if ! rendered_routes=$(provision::pomerium_routes_render "$env_routes_file"); then
+      err "A secret reference in ${env_routes_file} could not be resolved - Pomerium not deployed"
+      return 1
+    fi
+    routes_values_arg+=(--values "$rendered_routes")
   elif ! kubectl -n "$NAMESPACE_SSO" get secret pomerium-config >/dev/null 2>&1; then
     info "pomerium-config not found and no env routes file - bootstrapping default identity routes"
     routes_values_arg+=(--set-json 'config.routes=[{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","prefix":"/protected","preserve_host_header":true,"pass_identity_headers":true,"allow_any_authenticated_user":true},{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","prefix":"/public","preserve_host_header":true,"allow_public_unauthenticated_access":true,"pass_identity_headers":true},{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","preserve_host_header":true,"allow_public_unauthenticated_access":true,"pass_identity_headers":true}]')
@@ -596,7 +602,8 @@ provision_pomerium() {
     # old --reuse-values in apply-pomerium-routes.sh), but anything not passed
     # is dropped. Without a routes file that used to include the routes themselves
     # (rendered as `routes: []`) and the MCP settings, despite the message. Carry
-    # the live release's route-level values over; they hold no secrets.
+    # the live release's route-level values over. Their header values can be resolved secrets
+    # (INFRA-263): the temp file is private (mktemp) and removed right after Helm.
     info "Existing pomerium-config secret detected - preserving the live routes"
     live_routes_values=$(mktemp -t pomerium-live-routes-XXXX.json)
     if helm get values pomerium -n "$NAMESPACE_SSO" -o json 2>/dev/null | \
@@ -635,7 +642,13 @@ provision_pomerium() {
     helm_args+=("${middleware_override_arg[@]}")
   fi
   local helm_rc=0
-  helm "${helm_args[@]}" || helm_rc=$?
+  if [[ -n "$rendered_routes" && "$rendered_routes" != "$env_routes_file" ]]; then
+    # Helm got resolved header values: its output (and any error quoting them) is redacted.
+    helm "${helm_args[@]}" 2>&1 | provision::pomerium_routes_redact "$rendered_routes" || helm_rc=$?
+  else
+    helm "${helm_args[@]}" || helm_rc=$?
+  fi
+  provision::pomerium_routes_render_cleanup "$env_routes_file" "$rendered_routes"
   [[ -n "${live_routes_values:-}" ]] && rm -f "$live_routes_values"
   (( helm_rc == 0 )) || return "$helm_rc"
 
