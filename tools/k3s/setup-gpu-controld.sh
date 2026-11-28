@@ -100,7 +100,9 @@ User=root
 [Install]
 WantedBy=multi-user.target
 UNIT
-ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo systemctl daemon-reload && sudo systemctl enable --now gpu-worker-controld && sleep 1 && systemctl is-active gpu-worker-controld"
+# restart, not enable --now: on a reinstall the unit is already active, and enable --now would
+# leave the old controld.py running.
+ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo systemctl daemon-reload && sudo systemctl enable gpu-worker-controld && sudo systemctl restart gpu-worker-controld && sleep 1 && systemctl is-active gpu-worker-controld"
 ok "Control daemon installed and running"
 
 # --- Sync the token into the cluster Secret the app reads ---

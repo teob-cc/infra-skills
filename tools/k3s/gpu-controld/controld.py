@@ -12,6 +12,12 @@ Runs as root via systemd (needs systemctl / k3s-killall / poweroff). Dependency-
   POST /leave              -> systemctl disable --now k3s-agent ; k3s-killall.sh
   POST /shutdown           -> leave actions, then systemctl poweroff
 Auth: Authorization: Bearer <token from /etc/gpu-controld/token>.
+
+A POST answers 200 with "ok": true only when every step that counts exited 0, and 500 with
+"ok": false and the failing steps in "failed" otherwise; "results" has one record per step
+(cmd, rc, out, err). For /shutdown the poweroff step counts: 200 means "systemctl poweroff"
+exited 0, i.e. the poweroff job was queued. When the teardown kills this daemon before it can
+reply, the caller gets no reply at all and must treat the outcome as unknown (INFRA-248).
 """
 import json, os, time, hmac, socket, subprocess, fcntl, struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -73,6 +79,15 @@ def _agent_state():
     r = subprocess.run(["systemctl", "is-active", "k3s-agent"], capture_output=True, text=True)
     return r.stdout.strip() or "unknown"
 
+def _failed(r):
+    # Every step must exit 0, poweroff included: until INFRA-248 a failed poweroff still gave
+    # 200 "ok": true, and the gpu-status app deleted the node of a box that stayed on. Only
+    # k3s-killall.sh is exempt: it kills the agent's processes and containers and its exit code
+    # does not say whether the agent is down (the disable step before it does).
+    if "skipped" in r:
+        return False
+    return r.get("rc", 1) != 0 and r.get("cmd") != "/usr/local/bin/k3s-killall.sh"
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -102,11 +117,10 @@ class H(BaseHTTPRequestHandler):
         if action not in HANDLERS:
             return self._send(404, {"error": "unknown action", "valid": list(HANDLERS)})
         results = HANDLERS[action]()
-        # Every step must succeed, except a poweroff/killall whose host teardown can race
-        # the reply (rc!=0 there is not a real failure).
-        ok = all(r.get("rc", 1) == 0 or "poweroff" in r.get("cmd", "") or "killall" in r.get("cmd", "")
-                 for r in results if "skipped" not in r)
-        self._send(200 if ok else 500, {"action": action, "ok": ok, "agent": _agent_state(), "results": results})
+        failed = [r.get("cmd", "?") for r in results if _failed(r)]
+        ok = not failed
+        self._send(200 if ok else 500, {"action": action, "ok": ok, "failed": failed,
+                                        "agent": _agent_state(), "results": results})
 
 if __name__ == "__main__":
     ThreadingHTTPServer((_tailscale_ip(), PORT), H).serve_forever()
