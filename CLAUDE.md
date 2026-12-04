@@ -18,6 +18,9 @@ Hetzner account, their domain, their secrets. The scripts never phone home.
 - `/migrate-apps` — move running apps with their Postgres data, secrets, images, routes and DNS
   to another environment (also across envs repos and orgs), with a short write freeze;
   `tools/migrate-apps.sh` does the data, freeze and DNS phases from a plan file.
+- `/publish-macos-app` — not part of the platform: publish a macOS app outside the App Store
+  (Developer ID certificate, notarization, a signed disk image, signing in GitHub Actions after
+  an approval, a Homebrew cask). Its scripts are in the skill's own folder.
 
 ## How environment configs are discovered
 
