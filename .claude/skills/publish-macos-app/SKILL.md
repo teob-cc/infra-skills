@@ -143,8 +143,10 @@ scripts/set-signing-secrets.sh <owner/repo> <environment> <certificate.p12> ~/.p
 ```
 
 The `.p12` comes from Keychain Access > **My Certificates** > right-click the Developer ID
-entry > Export. The script checks that it opens and holds that one certificate with its key
-before it touches GitHub.
+entry > Export, **with a password**: Keychain Access accepts an empty one, GitHub then stores
+an empty secret, and the job sees no password. The script refuses an empty password, and
+checks that the `.p12` opens and holds that one certificate with its key before it touches
+GitHub.
 
 ## Step 5 - The release and the Homebrew cask
 
@@ -168,6 +170,7 @@ before it touches GitHub.
 | `"${array[@]}": unbound variable` | macOS's bash 3.2 with `set -u` and an empty array: expand as `${a[@]+"${a[@]}"}` |
 | No submission id after `notarytool submit --wait` ran out of time | Submit first, read the id, then `notarytool wait` and `notarytool info` |
 | A check passes or fails at random in CI | `tool \| grep -q` under `pipefail`: the tool dies of SIGPIPE; capture the output first |
+| A secret is set by name, but the job sees it empty | It was set from an empty value (a `.p12` exported without a password): set it again from a non-empty one; a re-run of the failed job reads the new value |
 | `source=Unnotarized Developer ID` | Signed but not notarized, or the ticket is not stapled and the Mac is offline |
 
 ## Report at the end
