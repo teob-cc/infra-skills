@@ -25,6 +25,9 @@ KEY_ID=${KEY_ID#AuthKey_}
 printf 'Password of the .p12 (not shown): '
 read -r -s P12_PASSWORD
 echo
+# gh stores an empty value as an empty secret without a word, and the job
+# then sees no password at all
+[ -n "$P12_PASSWORD" ] || stop "the .p12 needs a password: export it again and type one in Keychain Access's export dialog"
 export P12_PASSWORD
 # macOS's own openssl. The private key is only counted, never written anywhere.
 p12() { /usr/bin/openssl pkcs12 -in "$P12" -passin env:P12_PASSWORD "$@" 2> /dev/null; }
