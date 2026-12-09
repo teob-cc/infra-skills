@@ -67,13 +67,18 @@ def _token():
         return f.read().strip()
 
 def _tailscale_ip():
-    # Bind only to the tailnet so the daemon isn't exposed on the home LAN.
+    """tailscale0's IPv4 address, or None while it has none.
+
+    There is deliberately no fallback to 0.0.0.0: the daemon speaks plain HTTP, so on any other
+    interface the bearer token crosses the home LAN in cleartext (INFRA-272). After a boot the
+    unit can start before tailscale0 has its address (it waits for tailscaled.service, which is
+    "started" before it is connected); the caller then exits and systemd retries."""
     try:
         s = fcntl.ioctl(socket.socket(socket.AF_INET, socket.SOCK_DGRAM).fileno(),
                         0x8915, struct.pack('256s', b'tailscale0'))  # SIOCGIFADDR
         return socket.inet_ntoa(s[20:24])
-    except Exception:
-        return "0.0.0.0"  # fall back; token still gates access
+    except OSError:
+        return None
 
 def _agent_state():
     r = subprocess.run(["systemctl", "is-active", "k3s-agent"], capture_output=True, text=True)
@@ -123,4 +128,10 @@ class H(BaseHTTPRequestHandler):
                                         "agent": _agent_state(), "results": results})
 
 if __name__ == "__main__":
-    ThreadingHTTPServer((_tailscale_ip(), PORT), H).serve_forever()
+    import sys
+    bind = _tailscale_ip()
+    if bind is None:
+        # Exit non-zero: Restart=always brings the daemon back in a few seconds, by which time
+        # Tailscale is usually up. Never listen anywhere else in the meantime.
+        sys.exit("tailscale0 has no IPv4 address yet; not listening anywhere else (INFRA-272)")
+    ThreadingHTTPServer((bind, PORT), H).serve_forever()

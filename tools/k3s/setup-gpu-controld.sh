@@ -90,6 +90,10 @@ ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo tee /etc/systemd/system/gpu-worker-cont
 Description=GPU worker control daemon (join/leave/shutdown over tailnet)
 After=network-online.target tailscaled.service
 Wants=network-online.target
+# controld.py exits until tailscale0 has an address (it never binds anything else), and
+# Restart=always retries it; no start limit, so a slow tailnet after a boot cannot make
+# systemd give up on it.
+StartLimitIntervalSec=0
 [Service]
 ExecStart=/usr/bin/python3 /opt/gpu-controld/controld.py
 Environment=GPU_CONTROLD_PORT=${PORT}
