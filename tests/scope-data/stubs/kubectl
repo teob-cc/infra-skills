@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# kubectl stand-in for tests/scope-data/run.sh. No cluster: every call is logged to STUB_LOG
+# (one line, env paths shown as <envs>, --from-file paths as their base name, mktemp files as
+# <mktemp>), every manifest
+# that `kubectl apply` gets (stdin or a file) is appended to STUB_APPLIED after a
+# "# kubectl apply ..." line, and reads get canned answers:
+#   config current-context        STUB_CONTEXT (default fake)
+#   get ns <name>                 found, unless <name> is in STUB_MISSING_NS (space-separated)
+#   get deploy ...                NotFound (so both scripts install their operator), found
+#                                 when STUB_DEPLOYS_FOUND=1
+#   ... .status.clusterId jsonpath  STUB_CLUSTER_ID (default empty)
+#   get pods ... Ready jsonpath   STUB_READY_PODS lines "True" (default 3)
+#   ... readyMembers jsonpath     STUB_READY_MEMBERS (default 3)
+#   ... racks[*].members jsonpath STUB_SCYLLA_MEMBERS (default 1)
+#   ... Ready condition jsonpath  True;  ... .data.password jsonpath: a fake password
+#   get secret ... -o json        a Secret with a fake password and sasl.jaas.config
+#   other -o json                 {"items":[]}
+#   create configmap ... --dry-run=client -o yaml   a ConfigMap whose data values are the
+#                                 sha256 of the files (--from-file) or the literals
+set -uo pipefail
+root="${INFRA_ENVS_ROOT:-/nonexistent}"
+norm() {
+  local a b k out=()
+  for a in "$@"; do
+    case "$a" in
+      --from-file=*=*) k=${a#--from-file=}; b=$(basename "${k#*=}")
+        [[ "$b" == tmp.* ]] && b="<mktemp>"   # a temp file of provision-common.sh: random name
+        out+=("--from-file=${k%%=*}=${b}") ;;
+      *) out+=("${a//$root/<envs>}") ;;
+    esac
+  done
+  echo "${out[*]}"
+}
+echo "kubectl $(norm "$@")" >>"${STUB_LOG:-/dev/null}"
+args=" $* "
+ns=""
+prev=""
+for a in "$@"; do
+  [[ "$prev" == "-n" || "$prev" == "--namespace" ]] && ns="$a"
+  prev="$a"
+done
+
+case "$args" in
+  *" config current-context "*) echo "${STUB_CONTEXT:-fake}"; exit 0 ;;
+esac
+
+if [[ "$args" == *" apply "* ]]; then
+  file=""; prev=""
+  for a in "$@"; do [[ "$prev" == "-f" ]] && file="$a"; prev="$a"; done
+  printf -- '---\n# kubectl %s\n' "$(norm "$@")" >>"${STUB_APPLIED:-/dev/null}"
+  if [[ "$file" == "-" ]]; then
+    cat >>"${STUB_APPLIED:-/dev/null}"
+  else
+    cat "$file" >>"${STUB_APPLIED:-/dev/null}"
+  fi
+  exit 0
+fi
+
+if [[ "$args" == *" create configmap "* && "$args" == *" --dry-run=client "* ]]; then
+  name=""; prev=""; data=()
+  for a in "$@"; do
+    [[ "$prev" == "configmap" ]] && name="$a"
+    case "$a" in
+      --from-file=*=*) k=${a#--from-file=}
+        data+=("  ${k%%=*}: sha256:$(shasum -a 256 "${k#*=}" | cut -d' ' -f1)") ;;
+      --from-literal=*=*) k=${a#--from-literal=}; data+=("  ${k%%=*}: \"${k#*=}\"") ;;
+    esac
+    prev="$a"
+  done
+  printf '%s\n' "apiVersion: v1" "data:" "${data[@]}" "kind: ConfigMap" "metadata:" "  name: ${name}" "  namespace: ${ns}"
+  exit 0
+fi
+
+case "$args" in
+  *" get ns "*|*" get namespace "*)
+    target=""; prev=""
+    for a in "$@"; do [[ "$prev" == "ns" || "$prev" == "namespace" ]] && target="$a"; prev="$a"; done
+    for m in ${STUB_MISSING_NS:-}; do [[ "$m" == "$target" ]] && exit 1; done
+    exit 0 ;;
+  *" get deploy "*)
+    [[ "${STUB_DEPLOYS_FOUND:-}" == 1 ]] && exit 0
+    echo "Error from server (NotFound): deployments.apps not found" >&2; exit 1 ;;
+  *" get pods "*jsonpath*Ready*)
+    for ((i = 0; i < ${STUB_READY_PODS:-3}; i++)); do echo True; done; exit 0 ;;
+  *jsonpath*.status.clusterId*) printf '%s' "${STUB_CLUSTER_ID:-}"; exit 0 ;;
+  *readyMembers*) echo "${STUB_READY_MEMBERS:-3}"; exit 0 ;;
+  *"racks[*].members"*) echo "${STUB_SCYLLA_MEMBERS:-1}"; exit 0 ;;
+  *jsonpath*'type=="Ready"'*) echo True; exit 0 ;;
+  *jsonpath*.data.password*) printf 'stub-password' | base64; exit 0 ;;
+  *" get secret "*" -o json "*)
+    jq -n --arg p "$(printf 'stub-password' | base64)" --arg j "$(printf 'stub-jaas' | base64)" \
+      '{data: {password: $p, "sasl.jaas.config": $j}}'; exit 0 ;;
+  *" -o json "*) echo '{"items":[]}'; exit 0 ;;
+  *" exec "*) [[ "$args" == *" -i "* ]] && cat >/dev/null; exit 0 ;;
+esac
+exit 0

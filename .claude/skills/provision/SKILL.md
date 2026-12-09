@@ -106,6 +106,11 @@ tools/provision-hetzner-cloud.sh <env> --worker <tenant>-1 --destroy   # remove 
 ```
 Creates billable resources and joins a node to a live cluster: get the user's go first.
 
+#### Entity scope (worker group with its own Kafka and Scylla)
+A group of Hetzner Cloud workers, labelled and tainted `infra-skills/scope=<scope>`, that runs only its
+own Kafka, Scylla and the apps that join it. Not part of provisioning an environment: the `/scope`
+skill and `tools/k3s/scope.sh <env> <scope> up|status|measure|down` (docs/SCOPES.md).
+
 #### k3s server defaults
 Both options write these on a new server before k3s first starts; `tools/doctor.sh` (check
 `k3s-server`) warns where they are missing:

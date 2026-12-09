@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl in tests/scope/run.sh. A small cluster kept as files in STUB_STATE:
+#   nodes.json   `get nodes -o json` (provision-cloud adds and removes scope nodes in it)
+#   ns.json      `get ns -o json` (an applied Namespace is added, `delete namespace` removes it)
+#   pods.json    `get pods -A -o json` (missing: no pods)
+#   kafka.json   `get kafkas.kafka.strimzi.io kafka` in a namespace (missing: NotFound); the broker
+#                pods are the pods.json pods named *-dual-role-*
+# Every applied file is kept as applied-<n>.json. Measure pods: their list is made up from the
+# scope nodes (podIP 10.42.<i>.10), and `exec ... ping <ip>` answers with the round-trip times in
+# STUB_PRIV_MS (an address in 10.90.0.0/16), STUB_POD_MS (10.42.0.0/16) or STUB_CP_MS (anything else),
+# space-separated; `exec ... iperf3` with STUB_IPERF_BPS bits per second.
+# Faults: STUB_FAIL_WAIT=1 fails `wait --for=condition=Ready`.
+# Every call's argv goes to STUB_LOG. Anything not listed fails, so a new call shows up.
+set -uo pipefail
+st="${STUB_STATE:?}"
+printf 'kubectl %s\n' "$*" >>"${STUB_LOG:?}"
+empty='{"apiVersion":"v1","kind":"List","items":[]}'
+args=" $* "
+notfound() { echo "Error from server (NotFound): $1 not found" >&2; exit 1; }
+case "$args" in
+  *" config current-context "*) echo "stub-fake"; exit 0 ;;
+  *" get --raw=/livez "*|*" get --raw=/healthz "*) echo ok; exit 0 ;;
+  *" get nodes -o json "*) cat "$st/nodes.json" 2>/dev/null || echo "$empty"; exit 0 ;;
+  *" get ns -o json "*) cat "$st/ns.json" 2>/dev/null || echo "$empty"; exit 0 ;;
+  *" get pods -A -o json "*) cat "$st/pods.json" 2>/dev/null || echo "$empty"; exit 0 ;;
+  *" apply "*)
+    f=""; prev=""; for a in "$@"; do [[ "$prev" == -f ]] && f="$a"; prev="$a"; done
+    n=$(find "$st" -name 'applied-*.json' | wc -l | tr -d ' ')
+    cp "$f" "$st/applied-$((n + 1)).json"
+    jq -r '.items[] | "  applied \(.kind)/\(.metadata.name)"' "$f" >>"$STUB_LOG"
+    jq -c '.items[] | select(.kind == "Namespace")' "$f" | while read -r o; do
+      jq -c --argjson o "$o" '.items |= (map(select(.metadata.name != $o.metadata.name)) + [$o])' "$st/ns.json" >"$st/ns.tmp" && mv "$st/ns.tmp" "$st/ns.json"
+    done
+    exit 0 ;;
+  *" delete namespace "*)
+    name=""; prev=""; for a in "$@"; do [[ "$prev" == namespace ]] && name="$a"; prev="$a"; done
+    jq -c --arg n "$name" '.items |= map(select(.metadata.name != $n))' "$st/ns.json" >"$st/ns.tmp" && mv "$st/ns.tmp" "$st/ns.json"
+    exit 0 ;;
+  *" wait --for=condition=Ready "*) [[ "${STUB_FAIL_WAIT:-}" == 1 ]] && { echo "error: timed out waiting for the condition" >&2; exit 1; }; exit 0 ;;
+  *" wait --for=delete "*) exit 0 ;;
+  *" delete "*) exit 0 ;;   # CRs and measure pods: only logged
+  *" get pods -l infra-skills/scope-measure="*)
+    jq '{items: [[.items[] | select((.metadata.labels // {})["infra-skills/scope"] != null)] | to_entries[]
+      | (.key + 1) as $i | {metadata: {name: "scope-measure-\($i)"}, status: {podIP: "10.42.\($i).10"}}]}' "$st/nodes.json"; exit 0 ;;
+  *" exec "*" -- ping "*)
+    for ip in "$@"; do :; done   # the last argument
+    case "$ip" in 10.90.*) ms="${STUB_PRIV_MS:-0.2}" ;; 10.42.*) ms="${STUB_POD_MS:-0.4}" ;; *) ms="${STUB_CP_MS:-20}" ;; esac
+    i=0; for t in $ms; do i=$((i + 1)); echo "64 bytes from ${ip}: icmp_seq=${i} ttl=64 time=${t} ms"; done
+    echo "--- ${ip} ping statistics ---"
+    echo "${i} packets transmitted, ${i} received, 0% packet loss, time 1000ms"
+    exit 0 ;;
+  *" exec "*" -- iperf3 "*) echo "{\"end\":{\"sum_received\":{\"bits_per_second\":${STUB_IPERF_BPS:-940000000}}}}"; exit 0 ;;
+  *" get pods -l strimzi.io/cluster="*)   # the brokers: pods.json's pods whose name has "-dual-role-"
+    jq '{items: [.items[]? | select(.metadata.name | contains("-dual-role-"))]}' "$st/pods.json" 2>/dev/null || echo "$empty"; exit 0 ;;
+  *" get kafkas.kafka.strimzi.io "*)
+    [[ -f "$st/kafka.json" ]] || notfound 'kafkas.kafka.strimzi.io "kafka"'
+    cat "$st/kafka.json"; exit 0 ;;
+  *" get scyllaclusters.scylla.scylladb.com "*) notfound 'scyllaclusters.scylla.scylladb.com "scylla"' ;;
+esac
+echo "kubectl stub: unexpected call: $*" >&2
+exit 1

@@ -19,7 +19,8 @@ set -euo pipefail
 #
 # Options:
 #   --skip-operator          Skip operator installation (use existing)
-#   --skip-web               Skip cassandra-web UI installation
+#   --skip-web               Skip cassandra-web UI installation (alias: --skip-console)
+#   --force-web              Deploy cassandra-web in scope mode too (it takes cassandra.<env>)
 #   --force-cleanup          Remove ScyllaCluster CR + operator before reinstalling
 #   --show-credentials [app-id]  Display Cassandra credentials and exit
 #   --show-resources         Display current Scylla resource usage and exit
@@ -30,6 +31,27 @@ set -euo pipefail
 #
 # Sizing (cit defaults; prod overrides via env vars):
 #   SCYLLA_STORAGE_SIZE=150Gi SCYLLA_MEMORY_LIMIT=5Gi tools/k3s/scylla.sh prod
+#
+# Topology (defaults: one member on the static PV above):
+#   SCYLLA_MEMBERS=1         members of the rack
+#   SCYLLA_STORAGE_CLASS=    empty: the static PV on SCYLLA_DATA_DIR pinned to SCYLLA_NODE.
+#                            Set (e.g. local-path): one dynamic PVC per member of that class,
+#                            no PV, no node pin; --snapshot-now (hostPath on one node) is
+#                            refused. Required when SCYLLA_MEMBERS > 1.
+#   SCYLLA_SCOPE=            scope mode (entity scopes, INFRA-269): the members get required
+#                            node affinity infra-skills/scope=<scope>, tolerate the taint
+#                            infra-skills/scope=<scope>:NoSchedule and keep one member per host
+#                            (pod anti-affinity on kubernetes.io/hostname). cassandra-web is
+#                            skipped unless --force-web. App credentials default to
+#                            APP_NAMESPACE=NAMESPACE_SCYLLA.
+#   SCYLLA_RF=1              --provision-credentials: the keyspace's replication factor
+#                            (NetworkTopologyStrategy, {'<SCYLLA_DC>': RF}); at most the members
+# The operator is cluster-wide (NAMESPACE_SCYLLA_OPERATOR) and installed once; each
+# ScyllaCluster lives in its NAMESPACE_SCYLLA. A scope's Scylla, as tools/k3s/scope.sh runs it:
+#   NAMESPACE_SCYLLA=scope-a SCYLLA_SCOPE=a SCYLLA_MEMBERS=3 SCYLLA_STORAGE_CLASS=local-path \
+#     tools/k3s/scylla.sh prod --skip-console
+#   NAMESPACE_SCYLLA=scope-a SCYLLA_SCOPE=a SCYLLA_RF=3 tools/k3s/scylla.sh prod --provision-credentials <app>
+# Outside the namespace "scylla" the secret file is secrets.plain/<app>-cassandra-<namespace>.secret.yaml.
 # ============================================================================
 
 REPO_ROOT="$(cd "$(dirname "$0")"/../.. && pwd)"
@@ -39,7 +61,7 @@ ENVS_ROOT=$(provision::envs_root)
 
 # --- Parse arguments ---
 if [[ -z "${1:-}" ]]; then
-  echo "Usage: $0 <env-name> [--skip-operator] [--skip-web] [--force-cleanup] [--show-credentials [app-id]] [--show-resources] [--watch [kind]] [--provision-credentials <app-id>] [--snapshot-now] [--impl <impl>]" >&2
+  echo "Usage: $0 <env-name> [--skip-operator] [--skip-web|--skip-console] [--force-web] [--force-cleanup] [--show-credentials [app-id]] [--show-resources] [--watch [kind]] [--provision-credentials <app-id>] [--snapshot-now] [--impl <impl>]" >&2
   echo "Available environments:" >&2
   find "$(provision::envs_root)" -maxdepth 2 -type f -name env.properties -print | sed "s#$(provision::envs_root)/##; s#/env.properties##" | sort || true
   exit 1
@@ -54,6 +76,7 @@ fi
 
 SKIP_OPERATOR=false
 SKIP_WEB=false
+FORCE_WEB=false
 FORCE_CLEANUP=false
 SHOW_CREDENTIALS=false
 SHOW_CREDENTIALS_APP_ID=""
@@ -68,7 +91,8 @@ IMPL="scylla"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-operator) SKIP_OPERATOR=true; shift ;;
-    --skip-web) SKIP_WEB=true; shift ;;
+    --skip-web|--skip-console) SKIP_WEB=true; shift ;;
+    --force-web) FORCE_WEB=true; shift ;;
     --force-cleanup) FORCE_CLEANUP=true; shift ;;
     --show-credentials)
       SHOW_CREDENTIALS=true
@@ -157,6 +181,34 @@ err() { echo "[scylla:error] $*" >&2; }
 : "${SCYLLA_CLUSTER_NAME:=scylla}"
 : "${SCYLLA_DC:=dc1}"
 : "${SCYLLA_RACK:=rack1}"
+# Topology (see the header)
+: "${SCYLLA_MEMBERS:=1}"
+: "${SCYLLA_STORAGE_CLASS:=}"
+: "${SCYLLA_SCOPE:=}"
+: "${SCYLLA_RF:=1}"
+# A scope's apps run in the scope namespace; elsewhere they default to "default" as before.
+if [[ -n "$SCYLLA_SCOPE" ]]; then
+  : "${APP_NAMESPACE:=$NAMESPACE_SCYLLA}"
+fi
+
+for _v in SCYLLA_MEMBERS SCYLLA_RF; do
+  if [[ ! "${!_v}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+    err "${_v}=${!_v}: not a number from 1 to 999"
+    exit 1
+  fi
+done
+unset _v
+if [[ -n "$SCYLLA_SCOPE" ]] && ! provision::scope_name_valid "$SCYLLA_SCOPE"; then
+  err "SCYLLA_SCOPE=${SCYLLA_SCOPE}: not a scope name (lowercase letters, digits, '-'; at most 20 chars)"
+  exit 1
+fi
+# Provisioning only: a credentials run takes the member count from the live ScyllaCluster.
+if [[ "$SHOW_CREDENTIALS" != "true" && "$SHOW_RESOURCES" != "true" && "$WATCH" != "true" && \
+      "$PROVISION_CREDENTIALS" != "true" && "$SNAPSHOT_NOW" != "true" ]] && \
+   (( SCYLLA_MEMBERS > 1 )) && [[ -z "$SCYLLA_STORAGE_CLASS" ]]; then
+  err "SCYLLA_MEMBERS=${SCYLLA_MEMBERS} needs SCYLLA_STORAGE_CLASS (e.g. local-path): the static PV holds one member"
+  exit 1
+fi
 
 # cassandra-web (interim CQL browser until the in-house journal viewer lands)
 : "${CASSANDRA_WEB_IMAGE:=ipushc/cassandra-web:v1.1.6}"
@@ -347,6 +399,11 @@ fi
 # Snapshot-Now Mode (backup primitive — called by the scylla-backup CronJob)
 # ============================================================================
 snapshot_now() {
+  if [[ -n "$SCYLLA_STORAGE_CLASS" ]]; then
+    err "--snapshot-now archives ${SCYLLA_DATA_DIR} on node ${SCYLLA_NODE} (the static PV);"
+    err "with SCYLLA_STORAGE_CLASS=${SCYLLA_STORAGE_CLASS} the members' data is elsewhere. Use a per-member backup instead."
+    exit 1
+  fi
   require_cluster
   local tag
   tag="snap-$(date +%Y%m%d-%H%M%S)"
@@ -465,6 +522,19 @@ provision_credentials() {
 
   log "=== Provisioning Cassandra credentials for application: ${app_id} ==="
   require_cluster
+
+  # The keyspace cannot have more replicas than the datacenter has members: the live
+  # ScyllaCluster's count (SCYLLA_MEMBERS when it cannot be read).
+  local members=0 m
+  for m in $(kubectl -n "$NAMESPACE_SCYLLA" get scyllacluster "$SCYLLA_CLUSTER_NAME" \
+      -o jsonpath='{.spec.datacenter.racks[*].members}' 2>/dev/null || true); do
+    [[ "$m" =~ ^[0-9]+$ ]] && members=$((members + m))
+  done
+  (( members > 0 )) || members="$SCYLLA_MEMBERS"
+  if (( SCYLLA_RF > members )); then
+    err "SCYLLA_RF=${SCYLLA_RF} is more than the ${members} member(s) of ScyllaCluster ${NAMESPACE_SCYLLA}/${SCYLLA_CLUSTER_NAME}"
+    exit 1
+  fi
   ensure_superuser_secret
 
   local app_username="${app_id//-/_}"
@@ -483,7 +553,9 @@ provision_credentials() {
   # Explicit keyspace creation — do not rely on kafka-journal auto-create defaults.
   # Tablets are disabled: the 2025.1 tablets default drops LWT support, and the
   # kafka-journal clone-platform spike was validated against non-tablets keyspaces.
-  cql "CREATE KEYSPACE IF NOT EXISTS ${app_keyspace} WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND TABLETS = {'enabled': false};" || {
+  # Replication per datacenter by name (SCYLLA_RF). An existing keyspace keeps its replication:
+  # IF NOT EXISTS changes nothing (raising it needs ALTER KEYSPACE and a repair).
+  cql "CREATE KEYSPACE IF NOT EXISTS ${app_keyspace} WITH replication = {'class': 'NetworkTopologyStrategy', '${SCYLLA_DC}': ${SCYLLA_RF}} AND TABLETS = {'enabled': false};" || {
     err "Failed to create keyspace"
     exit 1
   }
@@ -496,7 +568,13 @@ provision_credentials() {
 
   # Create secret file (same block shape as postgres.sh --provision-credentials)
   local secrets_dir="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
-  local secret_file="${secrets_dir}/${app_id}-cassandra.secret.yaml"
+  # Outside the default namespace the file name carries the namespace: the same app id may
+  # have credentials in several scopes' Scyllas.
+  local secret_base="${app_id}-cassandra"
+  if [[ "$NAMESPACE_SCYLLA" != "scylla" ]]; then
+    secret_base="${app_id}-cassandra-${NAMESPACE_SCYLLA}"
+  fi
+  local secret_file="${secrets_dir}/${secret_base}.secret.yaml"
   mkdir -p "$secrets_dir"
 
   info "Creating secret file: ${secret_file}"
@@ -517,7 +595,7 @@ stringData:
   # Cassandra password
   CASSANDRA_PASSWORD: ${app_password}
 
-  # Journal keyspace (pre-created, NetworkTopologyStrategy rf=1)
+  # Journal keyspace (pre-created, NetworkTopologyStrategy rf=${SCYLLA_RF})
   CASSANDRA_KEYSPACE: ${app_keyspace}
 YAML
 
@@ -543,7 +621,7 @@ YAML
   info ""
   info "Contact points:     ${CONTACT_POINTS}"
   info ""
-  info "Encrypt for git:    tools/sops/encrypt.sh ${ENV_NAME} ${app_id}-cassandra.secret.yaml"
+  info "Encrypt for git:    tools/sops/encrypt.sh ${ENV_NAME} ${secret_base}.secret.yaml"
   echo ""
   exit 0
 }
@@ -614,6 +692,12 @@ prepare_storage() {
   log "=== Phase 2: Storage ==="
 
   kubectl get ns "$NAMESPACE_SCYLLA" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_SCYLLA"
+
+  # A storage class provisions one PVC per member: no host dirs, no StorageClass, no PV here.
+  if [[ -n "$SCYLLA_STORAGE_CLASS" ]]; then
+    info "Member volumes: PVCs of class ${SCYLLA_STORAGE_CLASS} (${SCYLLA_STORAGE_SIZE} each, SCYLLA_STORAGE_CLASS); no static PV"
+    return 0
+  fi
 
   # One-shot Job: create data + backup staging dirs on the target node
   info "Ensuring ${SCYLLA_DATA_DIR} and ${SCYLLA_BACKUP_DIR} exist on node ${SCYLLA_NODE}..."
@@ -709,7 +793,24 @@ prepare_storage
 create_scylla_cluster() {
   log "=== Phase 3: ScyllaCluster ==="
 
-  info "Applying ScyllaCluster CR (${SCYLLA_IMAGE_TAG}, smp=${SCYLLA_SMP}, mem limit=${SCYLLA_MEMORY_LIMIT})..."
+  # Storage and placement: the static PV pins the member to SCYLLA_NODE, a storage class
+  # does not; in scope mode the members go to the scope's nodes, one per host.
+  local rack_class="${SCYLLA_STORAGE_CLASS:-local-storage}" pin_node="" placement=""
+  if [[ -z "$SCYLLA_STORAGE_CLASS" ]]; then
+    pin_node="$SCYLLA_NODE"
+  fi
+  if [[ -n "$pin_node" || -n "$SCYLLA_SCOPE" ]]; then
+    local anti=""
+    if [[ -n "$SCYLLA_SCOPE" ]]; then
+      anti="scylla/cluster=${SCYLLA_CLUSTER_NAME}"
+    fi
+    placement=$'\n'"        placement:"$'\n'"$(provision::scope_affinity_yaml 10 "$pin_node" "$SCYLLA_SCOPE" "$anti")"
+    if [[ -n "$SCYLLA_SCOPE" ]]; then
+      placement+=$'\n'"$(provision::scope_tolerations_yaml 10 "$SCYLLA_SCOPE")"
+    fi
+  fi
+
+  info "Applying ScyllaCluster CR (${SCYLLA_IMAGE_TAG}, smp=${SCYLLA_SMP}, mem limit=${SCYLLA_MEMORY_LIMIT}, ${SCYLLA_MEMBERS} member(s))..."
   cat <<YAML | kubectl apply -f -
 apiVersion: scylla.scylladb.com/v1
 kind: ScyllaCluster
@@ -727,9 +828,9 @@ spec:
     name: ${SCYLLA_DC}
     racks:
       - name: ${SCYLLA_RACK}
-        members: 1
+        members: ${SCYLLA_MEMBERS}
         storage:
-          storageClassName: local-storage
+          storageClassName: ${rack_class}
           capacity: ${SCYLLA_STORAGE_SIZE}
         resources:
           requests:
@@ -737,16 +838,7 @@ spec:
             memory: ${SCYLLA_MEMORY_REQUEST}
           limits:
             cpu: ${SCYLLA_SMP}
-            memory: ${SCYLLA_MEMORY_LIMIT}
-        placement:
-          nodeAffinity:
-            requiredDuringSchedulingIgnoredDuringExecution:
-              nodeSelectorTerms:
-                - matchExpressions:
-                    - key: kubernetes.io/hostname
-                      operator: In
-                      values:
-                        - ${SCYLLA_NODE}
+            memory: ${SCYLLA_MEMORY_LIMIT}${placement}
 YAML
 
   info "Waiting for ScyllaCluster to be ready (timeout: 15 minutes)..."
@@ -755,7 +847,7 @@ YAML
     local ready_members
     ready_members=$(kubectl -n "$NAMESPACE_SCYLLA" get scyllacluster "$SCYLLA_CLUSTER_NAME" \
       -o jsonpath="{.status.racks.${SCYLLA_RACK}.readyMembers}" 2>/dev/null || echo "0")
-    if [[ "${ready_members:-0}" -ge 1 ]]; then
+    if [[ "${ready_members:-0}" -ge "$SCYLLA_MEMBERS" ]]; then
       ready=true
       break
     fi
@@ -766,7 +858,7 @@ YAML
   done
 
   if [[ "$ready" != "true" ]]; then
-    warn "ScyllaCluster did not report a ready member in time"
+    warn "ScyllaCluster did not report ${SCYLLA_MEMBERS} ready member(s) in time"
     warn "Diagnostics:"
     kubectl -n "$NAMESPACE_SCYLLA" get scyllacluster "$SCYLLA_CLUSTER_NAME" -o yaml 2>/dev/null | sed -n '/^status:/,$p' || true
     kubectl -n "$NAMESPACE_SCYLLA" get pods 2>/dev/null || true
@@ -822,6 +914,13 @@ deploy_cassandra_web() {
 
   if [[ "$SKIP_WEB" == "true" ]]; then
     info "Skipping cassandra-web installation (--skip-web)"
+    return 0
+  fi
+
+  # One cassandra-web host per environment: a scope's Scylla would take it from the platform's.
+  if [[ -n "$SCYLLA_SCOPE" && "$FORCE_WEB" != "true" ]]; then
+    info "Scope ${SCYLLA_SCOPE}: skipping cassandra-web (it would take ${CASSANDRA_WEB_HOST:-cassandra.<env>}); --force-web deploys it"
+    SKIP_WEB=true
     return 0
   fi
 
@@ -986,10 +1085,21 @@ expose_cassandra_web || true
 # ============================================================================
 log "=== ScyllaDB provisioning complete ==="
 info "Namespace:          ${NAMESPACE_SCYLLA}"
-info "Member:             ${SCYLLA_POD} (${SCYLLA_IMAGE_TAG}, developerMode, smp=${SCYLLA_SMP})"
+if (( SCYLLA_MEMBERS > 1 )); then
+  info "Members:            ${SCYLLA_MEMBERS} (${SCYLLA_POD} ...; ${SCYLLA_IMAGE_TAG}, developerMode, smp=${SCYLLA_SMP})"
+else
+  info "Member:             ${SCYLLA_POD} (${SCYLLA_IMAGE_TAG}, developerMode, smp=${SCYLLA_SMP})"
+fi
 info "Contact points:     ${CONTACT_POINTS}"
-info "Data dir:           ${SCYLLA_DATA_DIR} on ${SCYLLA_NODE} (PV scylla-data-pv, ${SCYLLA_STORAGE_SIZE})"
-info "Backup staging:     ${SCYLLA_BACKUP_DIR} (rdiff→NAS via the 06:00 node cron)"
+if [[ -n "$SCYLLA_STORAGE_CLASS" ]]; then
+  info "Data:               one PVC per member, class ${SCYLLA_STORAGE_CLASS}, ${SCYLLA_STORAGE_SIZE} (no --snapshot-now)"
+else
+  info "Data dir:           ${SCYLLA_DATA_DIR} on ${SCYLLA_NODE} (PV scylla-data-pv, ${SCYLLA_STORAGE_SIZE})"
+  info "Backup staging:     ${SCYLLA_BACKUP_DIR} (rdiff→NAS via the 06:00 node cron)"
+fi
+if [[ -n "$SCYLLA_SCOPE" ]]; then
+  info "Scope:              ${SCYLLA_SCOPE} (members on nodes ${SCOPE_LABEL_KEY}=${SCYLLA_SCOPE}, one per host)"
+fi
 if [[ "$SKIP_WEB" != "true" && -n "${CASSANDRA_WEB_HOST:-}" ]]; then
   info "cassandra-web:      https://${CASSANDRA_WEB_HOST} (GitHub OAuth via Pomerium)"
 fi

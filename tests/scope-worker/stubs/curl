@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Stand-in for curl in tests/scope-worker/run.sh: nothing leaves the machine.
+#
+# Hetzner Cloud API (https://api.hetzner.cloud/v1): a small stateful fake kept in $STUB_STATE/hcloud.json
+# (servers, firewalls, networks, placement_groups, ssh_keys). Every call is logged as "METHOD /path" to
+# $STUB_LOG.hcloud and with its body (user_data replaced by its size) to $STUB_LOG.hcloud-bodies. The
+# Authorization header must come from a -K config holding "Bearer $STUB_HCLOUD_TOKEN", else 401.
+#
+# Tailscale API (https://api.tailscale.com/api/v2), logged as "METHOD /path" to $STUB_LOG.tailscale:
+#   GET  .../devices       $STUB_DEVICES (a fixture), minus deleted devices, plus one device per fake
+#                          server (hostname = server name, tag $STUB_NODE_TAG, or tag:tenant-<t> for a
+#                          server labelled tenant=<t>): a created node "enrols"
+#   GET  .../acl           $STUB_POLICY (a fixture)
+#   POST .../acl/validate  body logged to $STUB_LOG.validate; a test whose body contains
+#                          $STUB_POLICY_DENY (when set) fails, like Tailscale's evaluator
+#   POST .../keys          body logged to $STUB_LOG.keybody; answers $STUB_AUTHKEY
+#   DELETE .../keys/<id>   logged to $STUB_LOG.revoked
+#   DELETE /device/<id>    logged to $STUB_LOG.device-deletes
+# The whole argument list is logged to $STUB_LOG, so a test can show no secret is ever on the
+# command line.
+set -uo pipefail
+printf 'curl %s\n' "$*" >> "${STUB_LOG:?}"
+url="" method=GET body="" wcode=false cfg=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -X) method="$2"; shift 2 ;;
+    --data-binary|-d|--data)
+      if [[ "$2" == @* ]]; then body="$(cat "${2#@}")"; else body="$2"; fi
+      shift 2 ;;
+    -w) wcode=true; shift 2 ;;
+    -K) cfg="$(cat "$2" 2>/dev/null)"; shift 2 ;;
+    -u|-H|-m|-o) shift 2 ;;
+    http*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+
+STATE="${STUB_STATE:?}/hcloud.json"
+[[ -f "$STATE" ]] || echo '{"next":100,"servers":[],"firewalls":[],"networks":[],"placement_groups":[],"ssh_keys":[]}' > "$STATE"
+st() { jq -c "$@" "$STATE"; }
+st_set() { local tmp; tmp="$(mktemp)"; jq -c "$@" "$STATE" > "$tmp" && mv "$tmp" "$STATE"; }
+next_id() { local id; id="$(st -r '.next')"; st_set '.next += 1'; echo "$id"; }
+query_param() { # <query> <name> -> URL-decoded value
+  local v
+  v="$(tr '&' '\n' <<<"$1" | sed -n "s/^$2=//p" | head -1)"
+  printf '%b' "${v//%/\\x}"
+}
+
+code=200 out='{}'
+case "$url" in
+  https://api.hetzner.cloud/v1/*)
+    path="${url#https://api.hetzner.cloud/v1}"
+    p="${path%%\?*}"; q=""; [[ "$path" == *\?* ]] && q="${path#*\?}"
+    echo "$method $path" >> "${STUB_LOG}.hcloud"
+    printf '%s %s %s\n' "$method" "$path" \
+      "$(jq -c 'if type == "object" and has("user_data") then .user_data = "<\(.user_data | length) bytes>" else . end' <<<"${body:-null}" 2>/dev/null)" \
+      >> "${STUB_LOG}.hcloud-bodies"
+    if [[ "$cfg" != *"Bearer ${STUB_HCLOUD_TOKEN:?}"* ]]; then
+      out='{"error":{"code":"unauthorized","message":"stub: no or wrong token"}}'; code=401
+    else
+      kind="$(cut -d/ -f2 <<<"$p")"; rid="$(cut -d/ -f3 <<<"$p")"
+      case "$method $p" in
+        "GET /server_types")
+          n="$(query_param "$q" name)"
+          out="$(jq -cn --arg n "${n:-cpx41}" '{server_types: [{name: $n, architecture: "x86", cores: 8, cpu_type: "shared",
+            memory: 16, disk: 240, deprecation: null, prices: [{location: "hel1", price_monthly: {net: "29.9900"}}],
+            locations: [{name: "hel1", available: true}]}]}')" ;;
+        "GET /actions/"*)
+          out="{\"action\":{\"id\":${rid},\"status\":\"success\"}}" ;;
+        "GET /servers")
+          sel="$(query_param "$q" label_selector)"; n="$(query_param "$q" name)"
+          out="$(st --arg n "$n" --arg sel "$sel" '{servers: [.servers[]
+            | select($n == "" or .name == $n)
+            | select($sel == "" or (. as $s | ($sel | split(",") | map(split("=") | {key: .[0], value: .[1]}))
+                                    | all(.[]; $s.labels[.key] == .value)))]}')" ;;
+        "GET /ssh_keys"|"GET /firewalls"|"GET /networks"|"GET /placement_groups")
+          n="$(query_param "$q" name)"
+          out="$(st --arg k "$kind" --arg n "$n" '{($k): [.[$k][] | select($n == "" or .name == $n)]}')" ;;
+        "GET /servers/"*|"GET /networks/"*|"GET /placement_groups/"*|"GET /firewalls/"*)
+          one="${kind%s}"
+          out="$(st --arg k "$kind" --arg o "$one" --argjson id "$rid" '[.[$k][] | select(.id == $id)] | first | if . == null then null else {($o): .} end')"
+          [[ "$out" == null ]] && { out='{"error":{"code":"not_found","message":"stub: not found"}}'; code=404; } ;;
+        "POST /ssh_keys")
+          id="$(next_id)"
+          st_set --argjson b "$body" --argjson id "$id" '.ssh_keys += [{id: $id, name: $b.name, public_key: $b.public_key, labels: ($b.labels // {})}]'
+          out="{\"ssh_key\":{\"id\":${id}}}" ;;
+        "POST /firewalls")
+          id="$(next_id)"
+          st_set --argjson b "$body" --argjson id "$id" '.firewalls += [{id: $id, name: $b.name, labels: ($b.labels // {}), rules: ($b.rules // []), applied_to: []}]'
+          out="{\"firewall\":{\"id\":${id}}}" ;;
+        "POST /placement_groups")
+          id="$(next_id)"
+          st_set --argjson b "$body" --argjson id "$id" '.placement_groups += [{id: $id, name: $b.name, type: $b.type, labels: ($b.labels // {}), servers: []}]'
+          out="{\"placement_group\":{\"id\":${id}}}" ;;
+        "POST /networks")
+          id="$(next_id)"
+          st_set --argjson b "$body" --argjson id "$id" '.networks += [{id: $id, name: $b.name, ip_range: $b.ip_range, labels: ($b.labels // {}), subnets: ($b.subnets // []), servers: []}]'
+          out="{\"network\":{\"id\":${id}}}" ;;
+        "POST /servers")
+          id="$(next_id)"; aid="$(next_id)"
+          st_set --argjson b "$body" --argjson id "$id" '
+            ([.placement_groups[] | select(.id == $b.placement_group)] | first) as $pg
+            | .servers += [{id: $id, name: $b.name, labels: ($b.labels // {}),
+                status: (if $b.start_after_create == false then "off" else "running" end),
+                datacenter: {location: {name: $b.location}},
+                public_net: {ipv4: {ip: "192.0.2.\($id % 250)"},
+                  firewalls: [($b.firewalls // [])[] | {id: .firewall, status: "applied"}]},
+                private_net: [], placement_group: (if $pg == null then null else {id: $pg.id, name: $pg.name} end)}]
+            | .placement_groups |= map(if .id == $b.placement_group then .servers += [$id] else . end)
+            | .firewalls |= map(.id as $f | if any(($b.firewalls // [])[]; .firewall == $f)
+                then .applied_to += [{type: "server", server: {id: $id}}] else . end)'
+          out="$(st --argjson id "$id" --argjson aid "$aid" '{server: (.servers[] | select(.id == $id)), action: {id: $aid}}')" ;;
+        "POST /servers/"*"/actions/attach_to_network")
+          aid="$(next_id)"
+          st_set --argjson b "$body" --argjson id "$rid" '
+            .servers |= map(if .id == $id then .private_net += [{network: $b.network, ip: $b.ip}] else . end)
+            | .networks |= map(if .id == $b.network then .servers += [$id] else . end)'
+          out="{\"action\":{\"id\":${aid}}}" ;;
+        "POST /servers/"*"/actions/poweron")
+          aid="$(next_id)"
+          st_set --argjson id "$rid" '.servers |= map(if .id == $id then .status = "running" else . end)'
+          out="{\"action\":{\"id\":${aid}}}" ;;
+        "POST /firewalls/"*"/actions/apply_to_resources"|"POST /firewalls/"*"/actions/set_rules")
+          out='{"actions":[]}' ;;
+        "DELETE /servers/"*)
+          aid="$(next_id)"
+          st_set --argjson id "$rid" '
+            .servers |= map(select(.id != $id))
+            | .placement_groups |= map(.servers -= [$id]) | .networks |= map(.servers -= [$id])
+            | .firewalls |= map(.applied_to |= map(select(.server.id != $id)))'
+          out="{\"action\":{\"id\":${aid},\"status\":\"running\"}}" ;;
+        "DELETE /firewalls/"*|"DELETE /networks/"*|"DELETE /placement_groups/"*)
+          inuse="$(st --arg k "$kind" --argjson id "$rid" '[.[$k][] | select(.id == $id) | ((.servers // []) + (.applied_to // []))[]] | length')"
+          if [[ "$inuse" != 0 ]]; then
+            out='{"error":{"code":"resource_in_use","message":"stub: still in use"}}'; code=409
+          else
+            st_set --arg k "$kind" --argjson id "$rid" '.[$k] |= map(select(.id != $id))'
+            out=''
+          fi ;;
+        *)
+          out="{\"error\":{\"code\":\"not_implemented\",\"message\":\"stub: ${method} ${p}\"}}"; code=501 ;;
+      esac
+    fi ;;
+  https://api.tailscale.com/api/v2/*)
+    path="${url#https://api.tailscale.com/api/v2}"
+    echo "$method $path" >> "${STUB_LOG}.tailscale"
+    case "$method $path" in
+      "GET /tailnet/-/devices")
+        out="$( { cat "${STUB_DEVICES:-/dev/null}" 2>/dev/null || true; } | jq -c --slurpfile s "$STATE" \
+          --arg tag "${STUB_NODE_TAG:-}" --arg deleted "$(cat "${STUB_LOG}.device-deletes" 2>/dev/null | tr '\n' ' ')" '
+          ([.devices[]? | select(.id as $i | ($deleted | split(" ")) | index($i) | not)])
+          + [($s[0].servers // [])[] | {id: "srv\(.id)", hostname: .name, tags: [if .labels.tenant then "tag:tenant-\(.labels.tenant)" else $tag end], addresses: ["100.100.1.\(.id % 250)"]}]
+          | {devices: .}' 2>/dev/null)"
+        [[ -n "$out" ]] || out="$(jq -c --slurpfile s "$STATE" --arg tag "${STUB_NODE_TAG:-}" \
+          '{devices: [($s[0].servers // [])[] | {id: "srv\(.id)", hostname: .name, tags: [if .labels.tenant then "tag:tenant-\(.labels.tenant)" else $tag end], addresses: ["100.100.1.\(.id % 250)"]}]}' <<<'{}')" ;;
+      "GET /tailnet/-/acl")
+        out="$(cat "${STUB_POLICY:-/dev/null}" 2>/dev/null)"; [[ -n "$out" ]] || out='{}' ;;
+      "POST /tailnet/-/acl/validate")
+        printf '%s\n' "$body" >> "${STUB_LOG}.validate"
+        if [[ -n "${STUB_POLICY_DENY:-}" && "$body" == *"${STUB_POLICY_DENY}"* ]]; then
+          out='{"message":"test(s) failed","data":[{"errors":["stub: not accepted"]}]}'
+        else
+          out='{}'
+        fi ;;
+      "POST /tailnet/-/keys")
+        printf '%s\n' "$body" >> "${STUB_LOG}.keybody"
+        out="{\"id\":\"kScope1CNTRL\",\"key\":\"${STUB_AUTHKEY:?}\",\"expires\":\"2099-01-01T01:00:00Z\"}" ;;
+      "DELETE /tailnet/-/keys/"*)
+        printf '%s\n' "${path##*/}" >> "${STUB_LOG}.revoked" ;;
+      "DELETE /device/"*)
+        printf '%s\n' "${path##*/}" >> "${STUB_LOG}.device-deletes" ;;
+      *)
+        out='{"message":"stub: not implemented"}'; code=501 ;;
+    esac ;;
+  *)
+    echo "stub curl: no network in this test ($method $url)" >&2
+    exit 7 ;;
+esac
+printf '%s' "$out"
+if $wcode; then printf '\n%s' "$code"; fi
+echo

@@ -315,6 +315,133 @@ provision::load_env() {
   return 1
 }
 
+# --- Entity scopes (INFRA-269, docs/SCOPES.md) ---
+# A scope is a named group of worker nodes of one cluster, in one location, labelled and
+# tainted so that only the scope's workloads (its own Kafka, Scylla, Pekko apps) run there.
+# Config: envs/<env>/scopes/<scope>/scope.properties. Node names: <scope>-<n>, n = 1..NODES.
+
+# The label and taint key every scope node carries; the value is the scope name.
+SCOPE_LABEL_KEY="infra-skills/scope"
+# Kubelet-proof copy of the label (node-restriction.kubernetes.io/* cannot be set by a node).
+SCOPE_RESTRICTED_LABEL_KEY="node-restriction.kubernetes.io/scope"
+
+# provision::scope_name_valid <scope> -> 0 when a DNS-1123 label of at most 20 chars
+provision::scope_name_valid() {
+  [[ "${1:-}" =~ ^[a-z]([a-z0-9-]{0,18}[a-z0-9])?$ ]]
+}
+
+# provision::scope_file <env> <scope> -> path of the scope's scope.properties (may not exist)
+provision::scope_file() {
+  echo "$(provision::envs_root)/$1/scopes/$2/scope.properties"
+}
+
+# provision::load_scope <env> <scope>
+# Sources the scope's scope.properties after the env's env.properties is loaded, and sets the
+# scope defaults. Exports SCOPE_NAME, SCOPE_NAMESPACE, SCOPE_NODES, SCOPE_TAINT, SCOPE_LABELS.
+# Returns 1 (with an error) when the scope name is invalid or its file is missing.
+provision::load_scope() {
+  local env="$1" scope="$2" file
+  if ! provision::scope_name_valid "$scope"; then
+    provision::error "invalid scope name '$scope' (lowercase letters, digits, '-'; at most 20 chars)"
+    return 1
+  fi
+  file=$(provision::scope_file "$env" "$scope")
+  if [[ ! -f "$file" ]]; then
+    provision::error "scope '$scope' of env '$env' not found ($file missing)"
+    return 1
+  fi
+  # shellcheck disable=SC1090
+  source "$file"
+  SCOPE_NAME="$scope"
+  : "${NODES:=3}"
+  : "${HCLOUD_LOCATION:=hel1}"
+  : "${HCLOUD_IMAGE:=ubuntu-24.04}"
+  : "${SCOPE_TAILSCALE_TAG:=tag:scope-${scope}}"
+  : "${SCOPE_NAMESPACE:=scope-${scope}}"
+  : "${KAFKA_REPLICAS:=3}"
+  : "${KAFKA_RF:=3}"
+  : "${KAFKA_MIN_ISR:=2}"
+  : "${SCYLLA_MEMBERS:=3}"
+  : "${SCYLLA_RF:=3}"
+  : "${SCOPE_STORAGE_CLASS:=local-path}"
+  SCOPE_NODES="$NODES"
+  SCOPE_TAINT="${SCOPE_LABEL_KEY}=${scope}:NoSchedule"
+  SCOPE_LABELS="${SCOPE_LABEL_KEY}=${scope},${SCOPE_RESTRICTED_LABEL_KEY}=${scope}"
+  export SCOPE_NAME SCOPE_NAMESPACE SCOPE_NODES SCOPE_TAINT SCOPE_LABELS SCOPE_TAILSCALE_TAG \
+    SCOPE_STORAGE_CLASS NODES HCLOUD_LOCATION HCLOUD_IMAGE KAFKA_REPLICAS KAFKA_RF KAFKA_MIN_ISR \
+    SCYLLA_MEMBERS SCYLLA_RF
+}
+
+# provision::scope_node_names <scope> <nodes> -> "<scope>-1 ... <scope>-<nodes>", one per line
+provision::scope_node_names() {
+  local i
+  for ((i = 1; i <= $2; i++)); do echo "$1-$i"; done
+}
+
+# Placement of a scope's data-layer pods (tools/k3s/kafka.sh, tools/k3s/scylla.sh).
+# provision::scope_affinity_yaml <indent> <node> <scope> <anti-affinity labels> -> the nodeAffinity
+# and podAntiAffinity entries of a pod affinity (a Strimzi pod template's affinity, a
+# ScyllaCluster rack's placement), every line indented by <indent> spaces.
+#   <node>   required kubernetes.io/hostname (the static PV's node), or empty
+#   <scope>  required SCOPE_LABEL_KEY=<scope>, or empty
+#   <anti-affinity labels>  "k=v k=v": no two pods with these labels on one host, or empty
+provision::scope_affinity_yaml() {
+  local pad node="$2" scope="$3" anti="$4" kv
+  pad=$(printf '%*s' "$1" '')
+  {
+    if [[ -n "$node" || -n "$scope" ]]; then
+      echo "nodeAffinity:"
+      echo "  requiredDuringSchedulingIgnoredDuringExecution:"
+      echo "    nodeSelectorTerms:"
+      echo "      - matchExpressions:"
+      if [[ -n "$node" ]]; then
+        echo "          - key: kubernetes.io/hostname"
+        echo "            operator: In"
+        echo "            values:"
+        echo "              - ${node}"
+      fi
+      if [[ -n "$scope" ]]; then
+        echo "          - key: ${SCOPE_LABEL_KEY}"
+        echo "            operator: In"
+        echo "            values:"
+        echo "              - \"${scope}\""
+      fi
+    fi
+    if [[ -n "$anti" ]]; then
+      echo "podAntiAffinity:"
+      echo "  requiredDuringSchedulingIgnoredDuringExecution:"
+      echo "    - labelSelector:"
+      echo "        matchLabels:"
+      for kv in $anti; do
+        echo "          ${kv%%=*}: ${kv#*=}"
+      done
+      echo "      topologyKey: kubernetes.io/hostname"
+    fi
+  } | sed "s/^/${pad}/"
+}
+
+# provision::scope_tolerations_yaml <indent> <scope> -> a tolerations list for the scope's taint
+provision::scope_tolerations_yaml() {
+  local pad
+  pad=$(printf '%*s' "$1" '')
+  printf '%s\n' "tolerations:" "  - key: ${SCOPE_LABEL_KEY}" "    operator: Equal" \
+    "    value: \"$2\"" "    effect: NoSchedule" | sed "s/^/${pad}/"
+}
+
+# provision::scope_pod_template_yaml <indent> <node> <scope> <anti-affinity labels> -> a Strimzi `template:`
+# with a pod affinity (and the scope's toleration), starting with a newline; empty when
+# there is nothing to place (no node pin, no scope)
+provision::scope_pod_template_yaml() {
+  local i="$1" pad
+  [[ -n "$2" || -n "$3" ]] || return 0
+  pad=$(printf '%*s' "$i" '')
+  printf '\n%stemplate:\n%s  pod:\n%s    affinity:\n' "$pad" "$pad" "$pad"
+  provision::scope_affinity_yaml $((i + 6)) "$2" "$3" "$4"
+  if [[ -n "$3" ]]; then
+    provision::scope_tolerations_yaml $((i + 4)) "$3"
+  fi
+}
+
 # Validate that kubectl context matches the environment being provisioned
 # Usage: provision::validate_kubectl_context
 # Requires ENV_NAME to be set

@@ -11,12 +11,22 @@
 #                   --tenant. The ops org holds root and every key; the tenant gets no shell. No private
 #                   network, no public inbound port but Tailscale's, no DNS records.
 #                   See docs/HETZNER-CLOUD-TENANT.md.
+#   scope worker    --scope-worker <scope>-<n>: a platform worker of an entity scope (INFRA-269): a VM in
+#                   the ops project, in the scope's Hetzner placement group (spread), private network and
+#                   firewall, that joins the cluster over Tailscale as a platform worker (join-worker.sh,
+#                   no --tenant) with the scope's label and NoSchedule taint, so only the scope's own
+#                   Kafka, Scylla and apps run there. Config: envs/<env>/scopes/<scope>/scope.properties;
+#                   the node's envs/<env>/<scope>-<n>/env.properties is generated from it.
 #
 # Usage:
-#   tools/provision-hetzner-cloud.sh <env-name> [--worker <tenant>-<n>] [flags]
+#   tools/provision-hetzner-cloud.sh <env-name> [--worker <tenant>-<n> | --scope-worker <scope>-<n>] [flags]
+#   tools/provision-hetzner-cloud.sh <env-name> --scope-destroy <scope> [--confirm <scope>] [--dry-run]
 #
 # Flags:
 #   --worker NAME           Tenant worker mode: config in envs/<env>/<NAME>/env.properties
+#   --scope-worker NAME     Scope worker mode, NAME=<scope>-<n>: config in envs/<env>/scopes/<scope>/scope.properties
+#   --scope-destroy SCOPE   Destroy every node of the scope (<scope>-1..NODES and any other server labelled
+#                           with the scope), then its placement group, firewall and network. --confirm SCOPE
 #   --ssh-key PATH          SSH key path (default: ~/.ssh/id_ed25519)
 #   --create-server         Create server only (skip provisioning)
 #   --provision-only        Provision existing server (skip creation)
@@ -59,6 +69,19 @@
 #   in secrets.sops/), or HCLOUD_TOKEN_FILE (relative to envs/) for an env whose nodes live in another
 #   ops project. Every resource is labelled managed-by=infra-skills, tenant=<tenant>, node=<name>;
 #   nothing without those labels is changed or deleted.
+#
+# Scope worker: envs/<env>/scopes/<scope>/scope.properties (read by provision::load_scope)
+#   NODES=3                          # nodes <scope>-1..<scope>-NODES; at most 10 (one spread placement group)
+#   HCLOUD_SERVER_TYPE=ccx23         # required; checked for stock and price in HCLOUD_LOCATION
+#   HCLOUD_LOCATION=hel1             # one location for every node of the scope (low ping)
+#   HCLOUD_IMAGE=ubuntu-24.04
+#   # Optional: SCOPE_TAILSCALE_TAG (default tag:scope-<scope>), SCOPE_NETWORK_RANGE (default 10.90.0.0/16;
+#   #   node n gets .<n+10> of its first /24), SCOPE_NETWORK_ZONE (default from the location),
+#   #   MASTER_VLAN_IP / MASTER_HOSTNAME (default: the env's TAILSCALE_IP / HOSTNAME), SCOPE_REGISTRY_HOSTS
+#   #   (default harbor.<HOSTNAME>, the platform-worker convention: Harbor pinned to the server's Tailscale IP),
+#   #   HCLOUD_TOKEN_FILE, HCLOUD_FIREWALL_SSH_CIDRS, TAILSCALE_POLICY_CHECK=warn.
+#   Shared resources <env>-<scope> (placement group, firewall) and <env>-<scope>-net (network) carry
+#   managed-by=infra-skills, scope=<scope>, env=<env>; each server also node=<scope>-<n>.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
@@ -72,7 +95,7 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC
 function usage() {
   cat <<USAGE
 Hetzner Cloud provisioning
-Usage: $0 <env-name> [--worker NAME] [--ssh-key PATH] [--create-server] [--provision-only] [--no-join]
+Usage: $0 <env-name> [--worker NAME | --scope-worker NAME | --scope-destroy SCOPE] [--ssh-key PATH] [--create-server] [--provision-only] [--no-join]
           [--skip-diagnose] [--skip-dns] [--skip-tailscale] [--destroy] [--confirm NAME] [--dry-run] [--debug]
 
 Examples:
@@ -83,6 +106,10 @@ Examples:
   $0 prod --worker symbioen-1 --dry-run    # Tenant worker: print the plan
   $0 prod --worker symbioen-1              # Tenant worker: create, provision, join
   $0 prod --worker symbioen-1 --destroy    # Tenant worker: drain/remove from the cluster, then delete
+  $0 prod --scope-worker primary-2 --dry-run   # Scope worker: print the plan
+  $0 prod --scope-worker primary-2             # Scope worker: create, provision, join (labelled, tainted)
+  $0 prod --scope-worker primary-2 --destroy   # Scope worker: remove + uninstall, delete; shared resources when empty
+  $0 prod --scope-destroy primary --confirm primary   # Every node of scope primary, then its shared resources
 
 Server / private worker: envs/<env>/env.properties with
   HOSTNAME=example.domain.tld
@@ -104,6 +131,11 @@ Tenant worker (--worker NAME): envs/<env>/NAME/env.properties with
   HCLOUD_LOCATION=hel1             # default: hel1
   Token: the ops project's, envs/shared/secrets.plain/hetzner-cloud-token.txt (or HCLOUD_TOKEN_FILE)
   See docs/HETZNER-CLOUD-TENANT.md.
+
+Scope worker (--scope-worker <scope>-<n>): envs/<env>/scopes/<scope>/scope.properties with
+  NODES=3, HCLOUD_SERVER_TYPE=<type>, HCLOUD_LOCATION=hel1, HCLOUD_IMAGE=ubuntu-24.04
+  Optional: SCOPE_TAILSCALE_TAG (tag:scope-<scope>), SCOPE_NETWORK_RANGE (10.90.0.0/16), SCOPE_REGISTRY_HOSTS
+  Generates envs/<env>/<scope>-<n>/env.properties (the file join-worker.sh reads).
 USAGE
 }
 
@@ -146,6 +178,8 @@ DESTROY_CONFIRM=""
 DRY_RUN=false
 DEBUG=false
 WORKER_NAME=""
+SCOPE_WORKER_NAME=""
+SCOPE_DESTROY_NAME=""
 NO_JOIN=false
 
 # Default behavior: run everything unless specifically limited
@@ -157,6 +191,10 @@ while [[ $# -gt 0 ]]; do
       SSH_KEY="$2"; shift 2;;
     --worker)
       WORKER_NAME="$2"; shift 2;;
+    --scope-worker)
+      SCOPE_WORKER_NAME="$2"; shift 2;;
+    --scope-destroy)
+      SCOPE_DESTROY_NAME="$2"; shift 2;;
     --create-server)
       CREATE_SERVER=true; PROVISION_SERVER=false; DEFAULT_RUN_ALL=false; shift;;
     --provision-only)
@@ -194,28 +232,259 @@ if ! provision::validate_local_keys; then
   fi
 fi
 
+# ============================================================================
+# Scope worker setup (INFRA-269): helpers used before the node's env.properties is sourced
+# ============================================================================
+
+# A value of the cluster's own env.properties, read in a subshell: the server's keys (EXTERNAL_IP,
+# VLAN_IP, TAILSCALE_TAG, ...) never become a scope node's.
+function scope::cluster_value(){
+  # shellcheck disable=SC1090,SC1091
+  ( unset HOSTNAME TAILSCALE_IP HCLOUD_TOKEN_FILE "$1"; source "${CLUSTER_DIR}/env.properties" >/dev/null 2>&1
+    printf '%s' "${!1:-}" )
+}
+
+# The Hetzner network zone of a location (the scope network's subnet must be in the servers' zone).
+function scope::network_zone(){
+  case "$1" in
+    fsn1|nbg1|hel1) echo eu-central ;;
+    ash) echo us-east ;;
+    hil) echo us-west ;;
+    sin) echo ap-southeast ;;
+    *) return 1 ;;
+  esac
+}
+
+# SCOPE_NETWORK_RANGE: 10.<a>.<b>.0/16..24, clear of the server path's lh-network (10.0.0.0/x) and of
+# k3s' pod and service ranges (10.42/16, 10.43/16), which every node routes.
+function scope::network_range_valid(){
+  [[ "$1" =~ ^10\.([0-9]{1,3})\.([0-9]{1,3})\.0/(1[6-9]|2[0-4])$ ]] || return 1
+  local a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[2]}"
+  (( a >= 1 && a <= 255 && b <= 255 && a != 42 && a != 43 ))
+}
+
+# Node n's address in the scope network: .(n+10) of the range's first /24 (10.90.0.0/16 -> 10.90.0.11
+# for n=1). Hetzner keeps .1 for the network's gateway.
+function scope::node_ip(){
+  local base="${1%/*}"
+  echo "${base%.*}.$(( $2 + 10 ))"
+}
+
+# The scope node's tailnet tag: SCOPE_TAILSCALE_TAG (default tag:scope-<scope>). One well-formed tag;
+# never a tenant tag (provision::tailscale_tag refuses those for every non-tenant node) and never
+# another scope's tag.
+function scope::tailscale_tag(){
+  local what="$1" tag
+  if [[ -z "${SCOPE_TAILSCALE_TAG:-}" ]]; then
+    err "SCOPE_TAILSCALE_TAG is empty (${what}): a scope worker joins the tailnet tagged (default tag:scope-${SCOPE_NAME})"
+    return 1
+  fi
+  tag=$(TAILSCALE_TAG="$SCOPE_TAILSCALE_TAG" provision::tailscale_tag "$what") || return 1
+  if [[ "$tag" == tag:scope-* && "$tag" != "tag:scope-${SCOPE_NAME}" ]]; then
+    err "SCOPE_TAILSCALE_TAG '${tag}' is another scope's tag; a node of scope ${SCOPE_NAME} carries tag:scope-${SCOPE_NAME} (${what})"
+    return 1
+  fi
+  printf '%s\n' "$tag"
+}
+
+# The keys of a scope node's env.properties that come from scope.properties and the cluster's
+# env.properties; rewritten on every create, so the node file never drifts from the scope.
+function scope::node_env_keys(){
+  printf '%s\n' \
+    "SCOPE=${SCOPE_NAME}" \
+    "MASTER_VLAN_IP=${SCOPE_MASTER_VLAN_IP}" \
+    "MASTER_HOSTNAME=${SCOPE_MASTER_HOSTNAME}" \
+    "HCLOUD_SERVER_TYPE=${HCLOUD_SERVER_TYPE}" \
+    "HCLOUD_LOCATION=${HCLOUD_LOCATION}" \
+    "HCLOUD_IMAGE=${HCLOUD_IMAGE}" \
+    "TAILSCALE_TAG=${SCOPE_TS_TAG}" \
+    "NODE_LABELS=${SCOPE_LABELS}" \
+    "NODE_TAINTS=${SCOPE_TAINT}" \
+    "REGISTRY_HOSTS=${SCOPE_NODE_REGISTRY_HOSTS}" \
+    "SCOPE_PRIVATE_IP=${SCOPE_PRIVATE_IP}"
+}
+
+# Set KEY=VALUE in FILE (replace the first, drop repeats, or append); VALUE is written verbatim.
+function scope::upsert(){
+  local file="$1" key="$2" val="$3"
+  awk -v k="$key" -v v="$val" '
+    index($0, k "=") == 1 { if (!done) print k "=" v; done = 1; next }
+    { print }
+    END { if (!done) print k "=" v }' "$file" > "${file}.tmp" && mv "${file}.tmp" "$file"
+}
+
+# Writes (creates or updates) the scope node's env.properties, the file tools/k3s/join-worker.sh reads:
+# the scope's keys, plus EXTERNAL_IP, VLAN_IP and SSH_VIA=tailscale that this script maintains.
+# --dry-run: writes a temporary copy and prints the changed keys instead. Prints the path to source.
+function scope::write_node_env(){
+  local file="$1" target line key val before=""
+  if $DRY_RUN; then
+    target=$(mktemp "${TMPDIR:-/tmp}/scope-node-env.XXXXXX")
+    [[ -f "$file" ]] && cat "$file" > "$target"
+  else
+    target="$file"
+    mkdir -p "$(dirname "$file")"
+  fi
+  [[ -f "$file" ]] && before=$(cat "$file")
+  if [[ ! -s "$target" ]]; then
+    cat > "$target" <<NODE_ENV_EOF
+# Scope worker ${NODE_NAME} of scope ${SCOPE_NAME} on cluster ${ENV_NAME} (Hetzner Cloud, the ops project).
+# Generated by tools/provision-hetzner-cloud.sh --scope-worker from scopes/${SCOPE_NAME}/scope.properties
+# and the cluster's env.properties: change those, not the keys below (rewritten on every run).
+# join-worker.sh reads NODE_LABELS / NODE_TAINTS: the scope label and NoSchedule taint are set at
+# registration. EXTERNAL_IP and VLAN_IP are written by the provisioner (SSH_VIA=tailscale: the
+# public :22 is closed by the scope's Hetzner firewall).
+EXTERNAL_IP=
+VLAN_IP=
+SSH_VIA=tailscale
+NODE_ENV_EOF
+  fi
+  while IFS= read -r line; do
+    key="${line%%=*}"; val="${line#*=}"
+    scope::upsert "$target" "$key" "$val"
+  done < <(scope::node_env_keys)
+  if [[ "$(cat "$target")" != "$before" ]]; then
+    if $DRY_RUN; then
+      plan "write ${file}:"
+      diff <(printf '%s\n' "$before") "$target" | sed -n 's/^> /    /p' >&3 || true
+    else
+      info "Wrote $(basename "$(dirname "$file")")/env.properties from the scope"
+    fi
+  fi
+  printf '%s\n' "$target"
+}
+
 # --- Node kind ---
-# NODE_ROLE: server | private-worker | tenant-worker
+# NODE_ROLE: server | private-worker | tenant-worker | scope-worker
 TENANT_MODE=false
-if [[ -n "$WORKER_NAME" ]]; then
+SCOPE_MODE=false
+SCOPE_DESTROY_ALL=false
+# A scope worker's ufw admits its scope network (postinstall step 5); empty for every other node.
+SCOPE_UFW_RANGE=""
+if [[ -n "$SCOPE_WORKER_NAME" || -n "$SCOPE_DESTROY_NAME" ]]; then
+  if [[ -n "$WORKER_NAME" || ( -n "$SCOPE_WORKER_NAME" && -n "$SCOPE_DESTROY_NAME" ) ]]; then
+    err "--worker, --scope-worker and --scope-destroy exclude each other"; exit 1
+  fi
+  SCOPE_MODE=true
+  if [[ -n "$SCOPE_DESTROY_NAME" ]]; then
+    SCOPE_DESTROY_ALL=true; DESTROY=true
+  fi
+elif [[ -n "$WORKER_NAME" ]]; then
   TENANT_MODE=true
   ENV_DIR="${CLUSTER_DIR}/${WORKER_NAME}"
 fi
-ENV_FILE="${ENV_DIR}/env.properties"
 
-if [[ ! -f "${ENV_FILE}" ]]; then
-  echo -e "${RED}Environment file not found: ${ENV_FILE}${NC}"
-  exit 1
+if $SCOPE_MODE; then
+  # A scope worker's settings come from the scope's file and the cluster's, never from the
+  # operator's shell: an exported tag, tenant or location must not become the node's.
+  unset TAILSCALE_TAG TENANT NODES HCLOUD_SERVER_TYPE HCLOUD_LOCATION HCLOUD_IMAGE SCOPE_TAILSCALE_TAG \
+    SCOPE_NETWORK_RANGE SCOPE_NETWORK_ZONE SCOPE_REGISTRY_HOSTS MASTER_VLAN_IP MASTER_HOSTNAME \
+    HCLOUD_TOKEN_FILE HCLOUD_FIREWALL_SSH_CIDRS TAILSCALE_POLICY_CHECK TAILSCALE_DENY_TESTS
+  if $SCOPE_DESTROY_ALL; then
+    SCOPE_NAME="$SCOPE_DESTROY_NAME"; NODE_NAME=""; SCOPE_INDEX=""
+  else
+    NODE_NAME="${SCOPE_WORKER_NAME//_/-}"
+    SCOPE_NAME="${NODE_NAME%-*}"; SCOPE_INDEX="${NODE_NAME##*-}"
+    if [[ "$NODE_NAME" != *-* || ! "$SCOPE_INDEX" =~ ^[1-9][0-9]*$ ]]; then
+      err "--scope-worker takes <scope>-<n> with n = 1, 2, ... (got ${NODE_NAME})"; exit 1
+    fi
+  fi
+  if [[ ! -f "${CLUSTER_DIR}/env.properties" ]]; then
+    err "Environment file not found: ${CLUSTER_DIR}/env.properties (the cluster the scope joins)"; exit 1
+  fi
+  provision::load_scope "$ENV_NAME" "$SCOPE_NAME" || exit 1
+  SCOPE_FILE=$(provision::scope_file "$ENV_NAME" "$SCOPE_NAME")
+  if [[ ! "$NODES" =~ ^[0-9]+$ ]] || (( NODES < 1 || NODES > 10 )); then
+    err "NODES=${NODES} in ${SCOPE_FILE}: 1 to 10 (a Hetzner spread placement group holds at most 10 servers)"; exit 1
+  fi
+  if ! $SCOPE_DESTROY_ALL && ! $DESTROY && (( SCOPE_INDEX > NODES )); then
+    err "${NODE_NAME}: scope ${SCOPE_NAME} has NODES=${NODES} (${SCOPE_NAME}-1..${SCOPE_NAME}-${NODES}); raise NODES in ${SCOPE_FILE} first"; exit 1
+  fi
+  if [[ -z "${HCLOUD_SERVER_TYPE:-}" ]] && ! $DESTROY; then
+    err "Set HCLOUD_SERVER_TYPE in ${SCOPE_FILE} (e.g. ccx23): the scope's Kafka and Scylla size it"; exit 1
+  fi
+  SCOPE_TS_TAG=$(scope::tailscale_tag "$SCOPE_FILE") || exit 1
+  SCOPE_NETWORK_RANGE="${SCOPE_NETWORK_RANGE:-10.90.0.0/16}"
+  if ! scope::network_range_valid "$SCOPE_NETWORK_RANGE"; then
+    err "SCOPE_NETWORK_RANGE=${SCOPE_NETWORK_RANGE} in ${SCOPE_FILE}: use 10.<a>.<b>.0/16..24, not 10.0/16 (lh-network) nor 10.42 or 10.43 (k3s pods and services)"; exit 1
+  fi
+  SCOPE_UFW_RANGE="${SCOPE_NETWORK_RANGE}"
+  SCOPE_NETWORK_ZONE="${SCOPE_NETWORK_ZONE:-$(scope::network_zone "$HCLOUD_LOCATION" || true)}"
+  if [[ -z "$SCOPE_NETWORK_ZONE" ]]; then
+    err "No network zone known for HCLOUD_LOCATION=${HCLOUD_LOCATION}: set SCOPE_NETWORK_ZONE in ${SCOPE_FILE}"; exit 1
+  fi
+  SCOPE_MASTER_VLAN_IP="${MASTER_VLAN_IP:-$(scope::cluster_value TAILSCALE_IP)}"
+  SCOPE_CLUSTER_HOSTNAME=$(scope::cluster_value HOSTNAME)
+  SCOPE_MASTER_HOSTNAME="${MASTER_HOSTNAME:-${SCOPE_CLUSTER_HOSTNAME}}"
+  # The platform-worker convention (e.g. a GPU worker): Harbor's hostname pinned to the server's
+  # Tailscale IP, so images are pulled over the tailnet (the scope tag is granted tcp:443 there).
+  SCOPE_NODE_REGISTRY_HOSTS="${SCOPE_REGISTRY_HOSTS-${SCOPE_CLUSTER_HOSTNAME:+harbor.${SCOPE_CLUSTER_HOSTNAME}}}"
+  HCLOUD_TOKEN_FILE="${HCLOUD_TOKEN_FILE:-$(scope::cluster_value HCLOUD_TOKEN_FILE)}"
+  [[ -n "$HCLOUD_TOKEN_FILE" ]] || unset HCLOUD_TOKEN_FILE
+  HCLOUD_FIREWALL_SSH_CIDRS="${HCLOUD_FIREWALL_SSH_CIDRS:-}"
+  if ! $DESTROY; then
+    for v in SCOPE_MASTER_VLAN_IP SCOPE_MASTER_HOSTNAME; do
+      if [[ -z "${!v}" ]]; then
+        err "No ${v#SCOPE_}: set it in ${SCOPE_FILE}, or TAILSCALE_IP / HOSTNAME in ${CLUSTER_DIR}/env.properties"; exit 1
+      fi
+    done
+  fi
+  # Tailscale is the only way in: the node's public interface admits nothing else.
+  if $SKIP_TAILSCALE; then
+    err "--skip-tailscale is not possible for a scope worker: it joins the cluster over Tailscale"; exit 1
+  fi
+  # Shared by every node of the scope; each is labelled with the scope and the env.
+  SCOPE_SHARED_NAME="${ENV_NAME}-${SCOPE_NAME}"
+  SCOPE_PLACEMENT_GROUP_NAME="${SCOPE_SHARED_NAME}"
+  SCOPE_NETWORK_NAME="${SCOPE_SHARED_NAME}-net"
+  SCOPE_LABELS_JSON=$(jq -cn --arg scope "$SCOPE_NAME" --arg env "$ENV_NAME" \
+    '{"managed-by": "infra-skills", scope: $scope, env: $env}')
+  NODE_ROLE="scope-worker"
+  SKIP_DNS=true
+  WORKER_MODE=true
+  HCLOUD_FIREWALL_NAME="${SCOPE_SHARED_NAME}"
+  # The firewall is the scope's (no node label), like the placement group and the network.
+  HCLOUD_FIREWALL_LABELS_JSON="${SCOPE_LABELS_JSON}"
+  TAILSCALE_TAG="${SCOPE_TS_TAG}"
+  # Device lookups match the tag too (never another owner's same-named device).
+  TS_DEVICE_TAG="${SCOPE_TS_TAG}"
+  if ! $SCOPE_DESTROY_ALL; then
+    ENV_DIR="${CLUSTER_DIR}/${NODE_NAME}"
+    ENV_FILE="${ENV_DIR}/env.properties"
+    SCOPE_PRIVATE_IP=$(scope::node_ip "$SCOPE_NETWORK_RANGE" "$SCOPE_INDEX")
+    if ! $DESTROY; then
+      SCOPE_NODE_ENV_SOURCE=$(scope::write_node_env "$ENV_FILE") || exit 1
+      # shellcheck disable=SC1090
+      source "$SCOPE_NODE_ENV_SOURCE"
+      $DRY_RUN && rm -f "$SCOPE_NODE_ENV_SOURCE"
+    elif [[ -f "$ENV_FILE" ]]; then
+      # shellcheck disable=SC1090
+      source "$ENV_FILE"
+    fi
+    TAILSCALE_TAG="${SCOPE_TS_TAG}"
+  fi
+  HOSTNAME="${NODE_NAME}"
+  HCLOUD_SERVER_NAME="${NODE_NAME}"
+  PRIVATE_IP_ADDR=""
+else
+  ENV_FILE="${ENV_DIR}/env.properties"
+
+  if [[ ! -f "${ENV_FILE}" ]]; then
+    echo -e "${RED}Environment file not found: ${ENV_FILE}${NC}"
+    exit 1
+  fi
+
+  # bash sets HOSTNAME to the local machine's name; a tenant worker's env.properties need not set it.
+  $TENANT_MODE && unset HOSTNAME
+  # The tailnet tag and the tenant come from this file only, never from the operator's shell.
+  unset TAILSCALE_TAG TENANT
+  # shellcheck disable=SC1090
+  source "${ENV_FILE}"
 fi
 
-# bash sets HOSTNAME to the local machine's name; a tenant worker's env.properties need not set it.
-$TENANT_MODE && unset HOSTNAME
-# The tailnet tag and the tenant come from this file only, never from the operator's shell.
-unset TAILSCALE_TAG TENANT
-# shellcheck disable=SC1090
-source "${ENV_FILE}"
-
-if $TENANT_MODE; then
+if $SCOPE_MODE; then
+  :  # set up above
+elif $TENANT_MODE; then
   NODE_ROLE="tenant-worker"
   NODE_NAME="${WORKER_NAME//_/-}"
   if [[ -z "${TENANT:-}" ]]; then
@@ -299,8 +568,9 @@ else
 fi
 
 # Labels on every Hetzner resource this script creates, so destroy and a later run find them.
-HCLOUD_LABELS_JSON=$(jq -cn --arg node "$HCLOUD_SERVER_NAME" --arg tenant "${TENANT:-}" \
-  '{"managed-by": "infra-skills", "node": $node} + (if $tenant != "" then {tenant: $tenant} else {} end)')
+# A scope node: the scope's labels plus node=<name> (scope::select_node sets them per node).
+HCLOUD_LABELS_JSON=$(jq -cn --arg node "$HCLOUD_SERVER_NAME" --arg tenant "${TENANT:-}" --argjson scope "${SCOPE_LABELS_JSON:-null}" \
+  '{"managed-by": "infra-skills", "node": $node} + (if $tenant != "" then {tenant: $tenant} else {} end) + ($scope // {})')
 
 SSH_PORT=22
 
@@ -345,7 +615,7 @@ function hcloud::token_file(){
   fi
 }
 
-function hcloud::read_token(){
+function hcloud::read_token__impl(){
   local token_file sops_file
   token_file=$(hcloud::token_file)
   if [[ -f "$token_file" ]]; then
@@ -372,6 +642,8 @@ function hcloud::read_token(){
   fi
   dbg "Hetzner Cloud token read from $(hcloud::token_file) (or its sops copy)"
 }
+# Holds the Hetzner token: runs with xtrace off, so `bash -x` cannot print it (INFRA-237).
+function hcloud::read_token(){ provision::without_xtrace hcloud::read_token__impl; }
 
 # Body shown in a dry-run plan: user_data (it carries a Tailscale auth key) is replaced by its size.
 function hcloud::redact_body(){
@@ -384,17 +656,19 @@ function hcloud::redact_body(){
 # so neither shows up in the process list.
 # --dry-run: a GET runs when a token is loaded (read-only) and is only printed otherwise; every other
 # method is printed and never sent, and answers with a stand-in so the plan can go on.
-function hcloud::api(){
+function hcloud::api__impl(){
   local method="$1" path="$2" data="${3:-}"
   local url="${HCLOUD_API}${path}"
   dbg "HCLOUD ${method} ${url}"
 
-  if $DRY_RUN && { [[ "$method" != GET ]] || [[ -z "$HCLOUD_TOKEN" ]] || [[ "$path" == *"<"* ]]; }; then
+  if $DRY_RUN && { [[ "$method" != GET ]] || ! provision::_is_set HCLOUD_TOKEN || [[ "$path" == *"<"* ]]; }; then
     if [[ -n "$data" ]]; then plan "HCLOUD ${method} ${url} $(hcloud::redact_body "$data")"; else plan "HCLOUD ${method} ${url}"; fi
     HCLOUD_LAST_HTTP="000"; HCLOUD_LAST_BODY=""
     case "${method} ${path}" in
       "POST /ssh_keys")  printf '%s' '{"ssh_key":{"id":"<ssh-key-id>"}}' ;;
       "POST /firewalls") printf '%s' '{"firewall":{"id":"<firewall-id>"}}' ;;
+      "POST /placement_groups") printf '%s' '{"placement_group":{"id":"<placement-group-id>"}}' ;;
+      "POST /networks")  printf '%s' '{"network":{"id":"<network-id>"}}' ;;
       "POST /servers")   printf '%s' '{"server":{"id":"<server-id>","status":"running","public_net":{"ipv4":{"ip":"<public-ipv4>"},"firewalls":[]}},"action":{"id":"<action-id>"}}' ;;
       "DELETE /servers/"*) printf '%s' '{"action":{"id":"<action-id>","status":"success"}}' ;;
       *) printf '%s' '{}' ;;
@@ -446,6 +720,9 @@ function hcloud::api(){
     return 22
   fi
 }
+# Holds the Hetzner token (curl reads it from a config on a file descriptor, whose printf would
+# show up in a trace): runs with xtrace off, so `bash -x` cannot print it (INFRA-237).
+function hcloud::api(){ provision::without_xtrace hcloud::api__impl "$@"; }
 
 # The API's own error message of the last failed call, one line.
 function hcloud::last_error(){
@@ -475,7 +752,7 @@ function hcloud::check_server_type(){
   out=$(hcloud::api GET "/server_types?name=${type}") || { err "Cannot read server type ${type}: $(hcloud::last_error)"; return 1; }
   st=$(printf '%s' "$out" | jq -c '.server_types[0] // empty')
   if [[ -z "$st" ]]; then
-    if $DRY_RUN && [[ -z "$HCLOUD_TOKEN" ]]; then
+    if $DRY_RUN && ! provision::is_set HCLOUD_TOKEN; then
       plan "(no token: server type ${type} in ${location} not checked)"
       return 0
     fi
@@ -638,16 +915,18 @@ function hcloud::tenant_firewall_rules(){
 }
 
 # Ensure the node's firewall exists with exactly the tenant rules; return its ID.
+# HCLOUD_FIREWALL_LABELS_JSON (default HCLOUD_LABELS_JSON): the labels it must carry, and is created
+# with (a scope's firewall is shared by its nodes, so it has the scope's labels and no node label).
 function hcloud::ensure_firewall(){
-  local name="$1" rules out fw_id
+  local name="$1" rules out fw_id labels="${HCLOUD_FIREWALL_LABELS_JSON:-$HCLOUD_LABELS_JSON}"
   rules=$(hcloud::tenant_firewall_rules)
   out=$(hcloud::api GET "/firewalls?name=${name}" 2>/dev/null) || { err "Cannot list firewalls: $(hcloud::last_error)"; return 1; }
   fw_id=$(printf '%s' "$out" | jq -r '.firewalls[0].id // empty')
   if [[ -n "$fw_id" ]]; then
     # The ops project holds other resources: never take over a firewall this script did not label.
-    if ! printf '%s' "$out" | jq -e --argjson want "$HCLOUD_LABELS_JSON" \
+    if ! printf '%s' "$out" | jq -e --argjson want "$labels" \
          '.firewalls[0].labels as $l | all($want | to_entries[]; $l[.key] == .value)' >/dev/null; then
-      err "Firewall '${name}' (ID: ${fw_id}) exists without the labels $(jq -r 'to_entries | map("\(.key)=\(.value)") | join(",")' <<<"$HCLOUD_LABELS_JSON"): not this node's; set HCLOUD_FIREWALL_NAME"
+      err "Firewall '${name}' (ID: ${fw_id}) exists without the labels $(jq -r 'to_entries | map("\(.key)=\(.value)") | join(",")' <<<"$labels"): not this node's; set HCLOUD_FIREWALL_NAME"
       return 1
     fi
     if [[ "$(printf '%s' "$out" | jq -c '.firewalls[0].rules | map({direction, protocol, port, source_ips})')" \
@@ -663,7 +942,7 @@ function hcloud::ensure_firewall(){
     return 0
   fi
   info "Creating firewall '${name}' (inbound: udp/41641 only$([[ -n "${HCLOUD_FIREWALL_SSH_CIDRS:-}" ]] && echo ", tcp/22 from ${HCLOUD_FIREWALL_SSH_CIDRS}"))..."
-  out=$(hcloud::api POST "/firewalls" "$(jq -cn --arg name "$name" --argjson rules "$rules" --argjson labels "$HCLOUD_LABELS_JSON" \
+  out=$(hcloud::api POST "/firewalls" "$(jq -cn --arg name "$name" --argjson rules "$rules" --argjson labels "$labels" \
     '{name: $name, labels: $labels, rules: $rules}')") || { err "Cannot create firewall: $(hcloud::last_error)"; return 1; }
   fw_id=$(printf '%s' "$out" | jq -r '.firewall.id')
   ok "Created firewall '${name}' (ID: ${fw_id})"
@@ -687,8 +966,12 @@ function hcloud::apply_firewall(){
 
 # Create a server via Hetzner Cloud API
 # Usage: hcloud::create_server NAME TYPE IMAGE LOCATION SSH_KEY_ID USER_DATA [FIREWALL_ID]
+#          [PLACEMENT_GROUP_ID] [START_AFTER_CREATE=true]
+# Sets HCLOUD_SERVER_ID, HCLOUD_PUBLIC_IP and HCLOUD_CREATE_ACTION_ID (the create action, to wait on
+# when the server is created stopped).
 function hcloud::create_server(){
   local name="$1" server_type="$2" image="$3" location="$4" ssh_key_id="$5" user_data="$6" firewall_id="${7:-}"
+  local placement_group="${8:-}" start="${9:-true}"
 
   info "Creating Hetzner Cloud server '${name}' (${server_type} in ${location})..."
 
@@ -702,6 +985,8 @@ function hcloud::create_server(){
     --arg ssh_key "$ssh_key_id" \
     --arg user_data "$user_data" \
     --arg firewall "$firewall_id" \
+    --arg pg "$placement_group" \
+    --argjson start "$start" \
     --argjson labels "$HCLOUD_LABELS_JSON" \
     '{
       name: $name,
@@ -712,8 +997,9 @@ function hcloud::create_server(){
       user_data: $user_data,
       labels: $labels,
       public_net: {enable_ipv4: true, enable_ipv6: true},
-      start_after_create: true
-    } + (if $firewall != "" then {firewalls: [{firewall: ($firewall | tonumber? // $firewall)}]} else {} end)') || {
+      start_after_create: $start
+    } + (if $firewall != "" then {firewalls: [{firewall: ($firewall | tonumber? // $firewall)}]} else {} end)
+      + (if $pg != "" then {placement_group: ($pg | tonumber? // $pg)} else {} end)') || {
     err "Failed to build server creation request JSON"
     return 1
   }
@@ -736,6 +1022,7 @@ function hcloud::create_server(){
   ok "Created server '${name}' (ID: ${server_id}, IP: ${public_ip})"
   HCLOUD_SERVER_ID="$server_id"
   HCLOUD_PUBLIC_IP="$public_ip"
+  HCLOUD_CREATE_ACTION_ID=$(printf '%s' "$create_out" | jq -r '.action.id // empty' 2>/dev/null)
 }
 
 # Wait for server action to complete
@@ -1414,8 +1701,8 @@ else
   apt update && apt -y dist-upgrade && apt -y autoremove
 
   echo "[postinstall] Installing base packages ..."
-  if [[ "$NODE_ROLE" == "tenant-worker" ]]; then
-    # A tenant worker carries only what the k3s agent and the host firewall need.
+  if [[ "$NODE_ROLE" == "tenant-worker" || "$NODE_ROLE" == "scope-worker" ]]; then
+    # A tenant or scope worker carries only what the k3s agent and the host firewall need.
     apt install -y locales ufw curl iptables apt-transport-https gnupg2 sudo tailscale
   else
     # The HWE kernel metapackage exists per LTS release (linux-generic-hwe-24.04, ...).
@@ -1486,12 +1773,12 @@ else
 fi
 
 # Step 4: Create admin user with sudo
-# A tenant worker's admin comes from cloud-init with its own key. Copying root's authorized_keys
-# would replace that key with cloud-init's disable_root stub and lock admin out.
+# A tenant or scope worker's admin comes from cloud-init with its own key. Copying root's
+# authorized_keys would replace that key with cloud-init's disable_root stub and lock admin out.
 if skip_if_done "04-admin-user" "Admin user creation"; then
   :
-elif [[ "$NODE_ROLE" == "tenant-worker" ]]; then
-  echo "[postinstall] Tenant worker: 'admin' comes from cloud-init; nothing to do"
+elif [[ "$NODE_ROLE" == "tenant-worker" || "$NODE_ROLE" == "scope-worker" ]]; then
+  echo "[postinstall] ${NODE_ROLE}: 'admin' comes from cloud-init; nothing to do"
   mark_step "04-admin-user"
 else
   echo "[postinstall] Ensuring 'admin' user exists and has passwordless sudo ..."
@@ -1512,13 +1799,16 @@ fi
 # Step 5: Configure UFW rules (using Cloud Network interface instead of vlan4000)
 if skip_if_done "05-ufw-rules" "UFW rules configuration"; then
   :
-elif [[ "$NODE_ROLE" == "tenant-worker" ]]; then
-  # Tenant worker: no private network, no ingress. The Hetzner Cloud firewall in front already
-  # drops every inbound packet but udp/41641; ufw is the same policy on the host, plus the k3s
-  # overlay. Everything from the cluster arrives over tailscale0 (API tunnel, kubelet 10250,
-  # node-exporter 9100, flannel VXLAN 8472/udp), and what may arrive there is decided by the
-  # tailnet policy. Narrowing the tailscale0 rule to ports must keep 10250, 9100 and 8472/udp.
-  echo "[postinstall] Preparing UFW rules (tenant worker) ..."
+elif [[ "$NODE_ROLE" == "tenant-worker" || "$NODE_ROLE" == "scope-worker" ]]; then
+  # Tenant or scope worker: no ingress. The Hetzner Cloud firewall in front already drops every
+  # inbound packet but udp/41641; ufw is the same policy on the host, plus the k3s overlay.
+  # Everything from the cluster arrives over tailscale0 (API tunnel, kubelet 10250, node-exporter
+  # 9100, flannel VXLAN 8472/udp), and what may arrive there is decided by the tailnet policy.
+  # Narrowing the tailscale0 rule to ports must keep 10250, 9100 and 8472/udp.
+  # A scope worker also sits on the scope's Hetzner private network (no Hetzner firewall there):
+  # the 41641/udp rule is on every interface, so Tailscale's direct path between the scope's
+  # nodes runs over that LAN; nothing else is allowed in on it.
+  echo "[postinstall] Preparing UFW rules (${NODE_ROLE}) ..."
   ufw --force reset >/dev/null 2>&1 || true
   ufw default deny incoming >/dev/null 2>&1 || true
   ufw default allow outgoing >/dev/null 2>&1 || true
@@ -1528,6 +1818,14 @@ elif [[ "$NODE_ROLE" == "tenant-worker" ]]; then
   ufw allow from 10.43.0.0/16 to any comment 'k3s services' >/dev/null 2>&1 || true
   ufw allow in on cni0 comment 'k3s cni0' >/dev/null 2>&1 || true
   ufw allow in on flannel.1 comment 'flannel overlay' >/dev/null 2>&1 || true
+  # Scope worker: everything from the scope's own private network. It holds only the scope's nodes
+  # (and Hetzner's gateway), and Hetzner Cloud firewalls do not filter private networks, so ufw is
+  # the only filter there; scope.sh measure runs iperf3 (tcp/5201) and ping between the nodes over
+  # it. Empty for every other role. ufw skips a rule it already has, so a re-run adds nothing.
+  SCOPE_UFW_RANGE="@SCOPE_UFW_RANGE@"
+  if [[ "$NODE_ROLE" == "scope-worker" && -n "$SCOPE_UFW_RANGE" ]]; then
+    ufw allow from "$SCOPE_UFW_RANGE" comment 'scope private network (own nodes only)' >/dev/null 2>&1 || true
+  fi
   if grep -q '^DEFAULT_FORWARD_POLICY=' /etc/default/ufw 2>/dev/null; then
     sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw || true
   else
@@ -1601,6 +1899,21 @@ if skip_if_done "07-cloud-network" "Cloud Network interface validation"; then
   :
 elif [[ "$NODE_ROLE" == "tenant-worker" ]]; then
   echo "[postinstall] Tenant worker: no Cloud Network (the cluster is reached over Tailscale)"
+  mark_step "07-cloud-network"
+elif [[ "$NODE_ROLE" == "scope-worker" ]]; then
+  # The scope network carries only Tailscale's direct path between the scope's nodes; the cluster
+  # is reached over Tailscale. Its interface is configured by cloud-init (DHCP) at first boot.
+  SCOPE_NET_IFACE=""
+  for i in {1..30}; do
+    SCOPE_NET_IFACE=$(ip -o addr show | grep "inet @PRIVATE_IP_ADDR@/" | awk '{print $2}' | head -1 || true)
+    [[ -n "$SCOPE_NET_IFACE" ]] && break
+    sleep 1
+  done
+  if [[ -n "$SCOPE_NET_IFACE" ]]; then
+    echo "[postinstall] Scope network interface ${SCOPE_NET_IFACE} has @PRIVATE_IP_ADDR@"
+  else
+    echo "[postinstall] WARNING: no interface has the scope network address @PRIVATE_IP_ADDR@; Tailscale between scope nodes goes over the public path"
+  fi
   mark_step "07-cloud-network"
 else
   echo "[postinstall] Validating Cloud Network interface ..."
@@ -2154,6 +2467,8 @@ function tenant::create(){
       info "Applying firewall '${HCLOUD_FIREWALL_NAME}' to the server..."
       hcloud::apply_firewall "$HCLOUD_SERVER_ID" "$fw_id" || return 1
     fi
+    # A scope worker: its placement group, location and the scope network (scope::check_existing).
+    if [[ "${SCOPE_MODE:-false}" == true ]]; then scope::check_existing "$existing" || return 1; fi
   else
     hcloud::check_server_type "${HCLOUD_SERVER_TYPE}" "${HCLOUD_LOCATION}" || return 1
 
@@ -2162,6 +2477,9 @@ function tenant::create(){
       err "Failed to register SSH key"; return 1; }
 
     fw_id=$(hcloud::ensure_firewall "${HCLOUD_FIREWALL_NAME}") || return 1
+    # A scope worker: the scope's placement group and network (SCOPE_PG_ID, SCOPE_NET_ID); the
+    # server is created stopped, attached to the network with its address, then powered on.
+    if [[ "${SCOPE_MODE:-false}" == true ]]; then scope::ensure_shared || return 1; fi
 
     # A device left by an earlier node of the same name and tag would make the new one "<name>-1".
     tailscale::cleanup_stale_devices "${NODE_NAME}"
@@ -2170,6 +2488,7 @@ function tenant::create(){
     # The trap exits non-zero when the key is still live and the node never enrolled.
     trap 'tenant::revoke_key || exit 1' EXIT
     provision::without_xtrace tenant::create_server_with_key "${ssh_key_id}" "${fw_id}" || return 1
+    if [[ "${SCOPE_MODE:-false}" == true ]]; then scope::attach_and_start || return 1; fi
     hcloud::wait_for_running "${HCLOUD_SERVER_ID}" 180 || return 1
     tenant::await_enrollment || return 1
   fi
@@ -2195,8 +2514,9 @@ function tenant::create(){
   env_set SSH_VIA tailscale
 }
 
-# Mints the node's auth key (single use, preauthorized, one hour, tag:tenant-<tenant>), puts it in
-# the cloud-init user data and creates the server. Run it with xtrace off: it holds the key, and
+# Mints the node's auth key (single use, preauthorized, one hour, tag:tenant-<tenant>, or a scope
+# worker's tag:scope-<scope>), puts it in the cloud-init user data and creates the server (a scope
+# worker's in its placement group, stopped: SCOPE_PG_ID, SCOPE_START_AFTER_CREATE=false). Run it with xtrace off: it holds the key, and
 # the user data is an argument of hcloud::create_server. Sets TENANT_TS_KEY_ID for the revoke.
 # Usage: provision::without_xtrace tenant::create_server_with_key SSH_KEY_ID FIREWALL_ID
 function tenant::create_server_with_key(){
@@ -2215,7 +2535,8 @@ function tenant::create_server_with_key(){
   user_data=$(gen_cloud_init_tenant "${SSH_PUBKEY_CONTENT}" "${ts_authkey}" "${NODE_NAME}" "${TAILSCALE_TAG}")
   unset ts_authkey
   if ! hcloud::create_server "${HCLOUD_SERVER_NAME}" "${HCLOUD_SERVER_TYPE}" "${HCLOUD_IMAGE}" \
-      "${HCLOUD_LOCATION}" "${ssh_key_id}" "${user_data}" "${fw_id}"; then
+      "${HCLOUD_LOCATION}" "${ssh_key_id}" "${user_data}" "${fw_id}" \
+      "${SCOPE_PG_ID:-}" "${SCOPE_START_AFTER_CREATE:-true}"; then
     unset user_data
     tenant::revoke_key
     return 1
@@ -2334,7 +2655,8 @@ function tenant::provision(){
     local content
     content=$(gen_postinstall)
     content=${content//@NODE_ROLE@/${NODE_ROLE}}
-    content=${content//@PRIVATE_IP_ADDR@/}
+    content=${content//@PRIVATE_IP_ADDR@/${SCOPE_PRIVATE_IP:-}}
+    content=${content//@SCOPE_UFW_RANGE@/${SCOPE_UFW_RANGE}}
     content=${content//@PUBLIC_HOSTNAME@/${NODE_NAME}}
     content=${content//@EXTERNAL_IP@/${EXTERNAL_IP:-}}
     content=${content//@MASTER_PRIVATE_IP@/}
@@ -2475,12 +2797,492 @@ function tenant::main(){
 }
 
 # ============================================================================
+# Scope worker (--scope-worker <scope>-<n>, --scope-destroy <scope>; INFRA-269): a platform worker of an
+# entity scope. The VM is in the ops project like a tenant worker's and is created, enrolled (one-off
+# tagged auth key, revoked by id) and provisioned by the same tenant::* steps, but it is no tenant's:
+# no TENANT, no tenant tag or admission, and it joins through join-worker.sh as a platform worker
+# with the scope's label and NoSchedule taint (NODE_LABELS / NODE_TAINTS of its env.properties) and
+# the server's registries.yaml (REGISTRY_HOSTS pins Harbor to the server's Tailscale IP).
+# Per scope, shared by its nodes and labelled managed-by=infra-skills, scope=<scope>, env=<env>:
+#   placement group <env>-<scope> (spread: no two nodes on one host; at most 10 servers),
+#   network <env>-<scope>-net (SCOPE_NETWORK_RANGE; node n at .<n+10>: Tailscale's direct path
+#   between the scope's nodes runs over Hetzner's LAN), firewall <env>-<scope> (inbound udp/41641 only).
+# The node registration allowlist is not needed: join-worker.sh registers the node with the
+# quarantine taint (tenant-admission.sh) and lifts it once its InternalIP checks out.
+# ============================================================================
+
+# A scope worker's server is created stopped (attached to the scope network before its first boot);
+# every other node starts at once.
+SCOPE_START_AFTER_CREATE=true
+$SCOPE_MODE && SCOPE_START_AFTER_CREATE=false
+SCOPE_PG_ID=""
+SCOPE_NET_ID=""
+# Servers deleted by this run (their ids): they no longer hold the shared resources, also in a
+# dry-run, where nothing is deleted.
+SCOPE_GONE_SERVER_IDS=""
+
+# True when a Hetzner resource (JSON with .labels) carries the scope's labels.
+function scope::ours(){
+  jq -e --argjson want "$SCOPE_LABELS_JSON" '.labels as $l | all($want | to_entries[]; $l[.key] == .value)' \
+    >/dev/null 2>&1 <<<"$1"
+}
+
+function scope::labels_text(){
+  jq -r 'to_entries | map("\(.key)=\(.value)") | join(",")' <<<"$1"
+}
+
+# The Hetzner label selector of the scope, URL-encoded.
+function scope::selector(){
+  jq -rn --arg s "$(scope::labels_text "$SCOPE_LABELS_JSON")" '$s | @uri'
+}
+
+# Sets the per-node globals for node NAME (a scope-wide destroy walks several nodes).
+function scope::select_node(){
+  NODE_NAME="$1"; WORKER_NAME="$1"; HOSTNAME="$1"; HCLOUD_SERVER_NAME="$1"
+  ENV_DIR="${CLUSTER_DIR}/$1"; ENV_FILE="${ENV_DIR}/env.properties"
+  HCLOUD_LABELS_JSON=$(jq -c --arg node "$1" '. + {node: $node}' <<<"$SCOPE_LABELS_JSON")
+  HCLOUD_LABELS_TEXT=$(scope::labels_text "$HCLOUD_LABELS_JSON")
+  HCLOUD_SERVER_ID=""; HCLOUD_PUBLIC_IP=""
+}
+
+# "placement group", "network", "firewall": the resource kind of an API path, for messages.
+function scope::kind_label(){ local k="${1%s}"; echo "${k//_/ }"; }
+
+# A shared resource of the scope by name. KIND: placement_groups | networks | firewalls.
+# Prints its JSON, or nothing when there is none; returns 1 on an API error or when a resource of
+# that name lacks the scope's labels (someone else's: never changed or deleted).
+function scope::find(){
+  local kind="$1" name="$2" out item
+  out=$(hcloud::api GET "/${kind}?name=${name}") || { err "Cannot list ${kind}: $(hcloud::last_error)"; return 1; }
+  item=$(printf '%s' "$out" | jq -c --arg k "$kind" '.[$k][0] // empty' 2>/dev/null)
+  [[ -n "$item" ]] || return 0
+  if ! scope::ours "$item"; then
+    err "$(scope::kind_label "$kind") '${name}' exists without the labels $(scope::labels_text "$SCOPE_LABELS_JSON"): not this scope's; refusing to touch it"
+    return 1
+  fi
+  printf '%s' "$item"
+}
+
+# The scope's spread placement group; prints its id.
+function scope::ensure_placement_group(){
+  local pg id out n
+  pg=$(scope::find placement_groups "$SCOPE_PLACEMENT_GROUP_NAME") || return 1
+  id=$(printf '%s' "$pg" | jq -r '.id // empty')
+  if [[ -n "$id" ]]; then
+    if [[ "$(printf '%s' "$pg" | jq -r '.type')" != spread ]]; then
+      err "Placement group '${SCOPE_PLACEMENT_GROUP_NAME}' is not of type spread"; return 1
+    fi
+    n=$(printf '%s' "$pg" | jq '.servers | length')
+    if (( n >= 10 )) && ! printf '%s' "$pg" | jq -e --arg id "${HCLOUD_SERVER_ID:-}" '.servers | map(tostring) | index($id)' >/dev/null; then
+      err "Placement group '${SCOPE_PLACEMENT_GROUP_NAME}' already holds ${n} servers, Hetzner's limit for a spread group"; return 1
+    fi
+    ok "Placement group '${SCOPE_PLACEMENT_GROUP_NAME}' exists (ID: ${id}, ${n} servers)"
+    echo "$id"; return 0
+  fi
+  info "Creating placement group '${SCOPE_PLACEMENT_GROUP_NAME}' (spread: each node on another host)..."
+  out=$(hcloud::api POST "/placement_groups" "$(jq -cn --arg name "$SCOPE_PLACEMENT_GROUP_NAME" --argjson labels "$SCOPE_LABELS_JSON" \
+    '{name: $name, type: "spread", labels: $labels}')") || { err "Cannot create placement group: $(hcloud::last_error)"; return 1; }
+  id=$(printf '%s' "$out" | jq -r '.placement_group.id // "<placement-group-id>"')
+  ok "Created placement group '${SCOPE_PLACEMENT_GROUP_NAME}' (ID: ${id})"
+  echo "$id"
+}
+
+# The scope's private network with one subnet in the location's zone; prints its id.
+function scope::ensure_network(){
+  local net id out range
+  net=$(scope::find networks "$SCOPE_NETWORK_NAME") || return 1
+  id=$(printf '%s' "$net" | jq -r '.id // empty')
+  if [[ -n "$id" ]]; then
+    range=$(printf '%s' "$net" | jq -r '.ip_range')
+    if [[ "$range" != "$SCOPE_NETWORK_RANGE" ]]; then
+      err "Network '${SCOPE_NETWORK_NAME}' has ip_range ${range}, scope.properties says ${SCOPE_NETWORK_RANGE}: set SCOPE_NETWORK_RANGE=${range} (a network's range cannot change under its servers)"
+      return 1
+    fi
+    ok "Network '${SCOPE_NETWORK_NAME}' exists (ID: ${id}, ${range})"
+    echo "$id"; return 0
+  fi
+  info "Creating network '${SCOPE_NETWORK_NAME}' (${SCOPE_NETWORK_RANGE}, subnet in ${SCOPE_NETWORK_ZONE})..."
+  out=$(hcloud::api POST "/networks" "$(jq -cn --arg name "$SCOPE_NETWORK_NAME" --arg range "$SCOPE_NETWORK_RANGE" \
+    --arg zone "$SCOPE_NETWORK_ZONE" --argjson labels "$SCOPE_LABELS_JSON" \
+    '{name: $name, ip_range: $range, labels: $labels, subnets: [{type: "cloud", network_zone: $zone, ip_range: $range}]}')") \
+    || { err "Cannot create network: $(hcloud::last_error)"; return 1; }
+  id=$(printf '%s' "$out" | jq -r '.network.id // "<network-id>"')
+  ok "Created network '${SCOPE_NETWORK_NAME}' (ID: ${id})"
+  echo "$id"
+}
+
+function scope::ensure_shared(){
+  SCOPE_PG_ID=$(scope::ensure_placement_group) || return 1
+  SCOPE_NET_ID=$(scope::ensure_network) || return 1
+}
+
+# POST a server action and wait for it. Usage: scope::server_action SERVER_ID ACTION [JSON_BODY]
+function scope::server_action(){
+  local out action_id
+  out=$(hcloud::api POST "/servers/$1/actions/$2" "${3:-}") || { err "${2} on server $1 failed: $(hcloud::last_error)"; return 1; }
+  action_id=$(printf '%s' "$out" | jq -r '.action.id // empty' 2>/dev/null)
+  if [[ -n "$action_id" ]]; then hcloud::wait_for_action "$action_id" 180 || return 1; fi
+}
+
+# Attach the server to the scope network with the node's address (nothing when it already is).
+function scope::attach_network(){
+  local server_id="$1" out ip
+  out=$(hcloud::api GET "/servers/${server_id}") || { $DRY_RUN || { err "Cannot read server ${server_id}: $(hcloud::last_error)"; return 1; }; }
+  ip=$(printf '%s' "$out" | jq -r --arg net "$SCOPE_NET_ID" '.server.private_net[]? | select((.network | tostring) == $net) | .ip' 2>/dev/null | head -1)
+  if [[ -n "$ip" ]]; then
+    [[ "$ip" == "$SCOPE_PRIVATE_IP" ]] || warn "${NODE_NAME} has ${ip} in '${SCOPE_NETWORK_NAME}', not ${SCOPE_PRIVATE_IP} (left as is)"
+    ok "${NODE_NAME} is on '${SCOPE_NETWORK_NAME}' (${ip})"
+    return 0
+  fi
+  info "Attaching ${NODE_NAME} to '${SCOPE_NETWORK_NAME}' as ${SCOPE_PRIVATE_IP}..."
+  scope::server_action "$server_id" attach_to_network \
+    "$(jq -cn --arg net "$SCOPE_NET_ID" --arg ip "$SCOPE_PRIVATE_IP" '{network: ($net | tonumber? // $net), ip: $ip}')" || return 1
+  ok "Attached ${NODE_NAME} to '${SCOPE_NETWORK_NAME}' (${SCOPE_PRIVATE_IP})"
+}
+
+# A new server is created stopped: attach the network first, so the interface is there at first boot.
+function scope::attach_and_start(){
+  if [[ -n "${HCLOUD_CREATE_ACTION_ID:-}" ]]; then hcloud::wait_for_action "$HCLOUD_CREATE_ACTION_ID" 180 || return 1; fi
+  scope::attach_network "$HCLOUD_SERVER_ID" || return 1
+  info "Powering on ${NODE_NAME}..."
+  scope::server_action "$HCLOUD_SERVER_ID" poweron || return 1
+}
+
+# An existing server of the scope: in the location, in the placement group (Hetzner adds a server
+# to one only while it is off: warn), on the network (attached now if not).
+function scope::check_existing(){
+  local server="$1" loc pg
+  loc=$(printf '%s' "$server" | jq -r '.datacenter.location.name // empty')
+  [[ -z "$loc" || "$loc" == "$HCLOUD_LOCATION" ]] || warn "${NODE_NAME} is in ${loc}, the scope in ${HCLOUD_LOCATION}: destroy and recreate it to move it"
+  SCOPE_PG_ID=$(scope::ensure_placement_group) || return 1
+  pg=$(printf '%s' "$server" | jq -r '.placement_group.name // empty')
+  if [[ "$pg" != "$SCOPE_PLACEMENT_GROUP_NAME" ]]; then
+    warn "${NODE_NAME} is not in placement group '${SCOPE_PLACEMENT_GROUP_NAME}' (it is in ${pg:-none}): power it off and POST /servers/${HCLOUD_SERVER_ID}/actions/add_to_placement_group, or destroy and recreate it"
+  fi
+  SCOPE_NET_ID=$(scope::ensure_network) || return 1
+  scope::attach_network "$HCLOUD_SERVER_ID"
+}
+
+# The tailnet policy for a scope tag: a platform worker that reaches the cluster server's k3s API,
+# flannel and Harbor, is reached by it on flannel, kubelet and node-exporter, and talks flannel with
+# the scope's other nodes. Read-only: the policy, the device list and Tailscale's own evaluator
+# (POST /acl/validate with tests only, which changes nothing).
+#   REFUSE  the tag is not in tagOwners (Tailscale refuses the tagged auth key);
+#   REFUSE  a required flow is not granted; the line carries the grant to add:
+#             node -> server  tcp:6443 (k3s API), udp:8472 (flannel), tcp:443 (Harbor, REGISTRY_HOSTS)
+#             server -> node  udp:8472, tcp:10250 (kubelet), tcp:9100 (node-exporter)
+#             node <-> node   udp:8472
+#   WARN    no tailnet device has the server address (the grants then name the address).
+# The server is named by its first tag, else its address. Usage: scope::policy_problems TAG SERVER_IP
+function scope::policy_problems(){
+  local tag="$1" server_ip="${2%%/*}" policy devices out="" server_src i desc tests grant verdict msg
+  policy=$(tailscale::api GET "/tailnet/$(tailscale::get_tailnet)/acl") || {
+    echo "REFUSE cannot read the tailnet policy: check it by hand"; return 1; }
+  devices=$(tailscale::api GET "/tailnet/$(tailscale::get_tailnet)/devices") || {
+    echo "REFUSE cannot list the tailnet devices"; return 1; }
+  if ! printf '%s' "$policy" | jq -e --arg t "$tag" '(.tagOwners // {}) | has($t)' >/dev/null 2>&1; then
+    out+="REFUSE ${tag} is not in tagOwners: Tailscale refuses an auth key with it. Add to \"tagOwners\": \"${tag}\": [\"autogroup:admin\"]"$'\n'
+  fi
+  server_src=$(printf '%s' "$devices" | jq -r --arg ip "$server_ip" \
+    '[.devices[]? | select((.addresses // []) | index($ip))] | first | if . == null then empty else ((.tags // [])[0] // $ip) end' 2>/dev/null)
+  if [[ -z "$server_src" ]]; then
+    out+="WARN no tailnet device has the cluster server address ${server_ip}"$'\n'
+    server_src="$server_ip"
+  fi
+  for i in 1 2 3; do
+    case $i in
+      1) desc="${tag} -> the cluster server (${server_src}) on tcp:6443, udp:8472, tcp:443"
+         tests=$(jq -cn --arg t "$tag" --arg ip "$server_ip" \
+           '[{src: $t, proto: "tcp", accept: ["\($ip):6443", "\($ip):443"]}, {src: $t, proto: "udp", accept: ["\($ip):8472"]}]')
+         grant=$(jq -cn --arg t "$tag" --arg s "$server_src" '{src: [$t], dst: [$s], ip: ["tcp:6443", "udp:8472", "tcp:443"]}') ;;
+      2) desc="the cluster server (${server_src}) -> ${tag} on udp:8472, tcp:10250, tcp:9100"
+         tests=$(jq -cn --arg t "$tag" --arg s "$server_src" \
+           '[{src: $s, proto: "udp", accept: ["\($t):8472"]}, {src: $s, proto: "tcp", accept: ["\($t):10250", "\($t):9100"]}]')
+         grant=$(jq -cn --arg t "$tag" --arg s "$server_src" '{src: [$s], dst: [$t], ip: ["udp:8472", "tcp:10250", "tcp:9100"]}') ;;
+      3) desc="${tag} <-> ${tag} on udp:8472"
+         tests=$(jq -cn --arg t "$tag" '[{src: $t, proto: "udp", accept: ["\($t):8472"]}]')
+         grant=$(jq -cn --arg t "$tag" '{src: [$t], dst: [$t], ip: ["udp:8472"]}') ;;
+    esac
+    if verdict=$(tailscale::api POST "/tailnet/$(tailscale::get_tailnet)/acl/validate" "$tests"); then
+      msg=$(printf '%s' "$verdict" | jq -r '(.message // empty) as $m | if $m == "" then empty
+              else ([$m] + ([.data[]? | (.errors // [])[]] | unique) | join("; ")) end' 2>/dev/null)
+      [[ -z "$msg" ]] || out+="REFUSE not granted: ${desc} (${msg}). Add to \"grants\": ${grant}"$'\n'
+    else
+      out+="REFUSE cannot run the policy tests for ${desc}"$'\n'
+    fi
+  done
+  out=$(sed '/^$/d' <<<"$out")
+  [[ -n "$out" ]] && printf '%s\n' "$out"
+  ! grep -q '^REFUSE' <<<"$out"
+}
+
+function scope::preflight(){
+  if $SCOPE_DESTROY_ALL; then
+    info "Scope ${SCOPE_NAME} of cluster ${ENV_NAME}: destroy nodes ${SCOPE_NAME}-1..${SCOPE_NAME}-${NODES} (and any other server labelled with the scope), then its shared resources"
+  else
+    info "Scope worker ${NODE_NAME} of scope ${SCOPE_NAME} for cluster ${ENV_NAME}"
+    info "  Hetzner: ${HCLOUD_SERVER_TYPE:-?} in ${HCLOUD_LOCATION}, image ${HCLOUD_IMAGE}; network '${SCOPE_NETWORK_NAME}' as ${SCOPE_PRIVATE_IP}"
+    info "  Cluster: ${SCOPE_MASTER_HOSTNAME:-?} (${SCOPE_MASTER_VLAN_IP:-?}); labels ${SCOPE_LABELS}; taint ${SCOPE_TAINT}"
+  fi
+  info "  Shared: placement group '${SCOPE_PLACEMENT_GROUP_NAME}' (spread), firewall '${HCLOUD_FIREWALL_NAME}', network '${SCOPE_NETWORK_NAME}' (${SCOPE_NETWORK_RANGE})"
+  info "  Tailscale: tag ${SCOPE_TS_TAG}; token: $(hcloud::token_file) (the ops project); labels $(scope::labels_text "$SCOPE_LABELS_JSON")"
+
+  if ! hcloud::read_token; then
+    if $DRY_RUN; then warn "(--dry-run: continuing without a token; GET calls are printed, not run)"; HCLOUD_TOKEN=""; else return 1; fi
+  fi
+  if ! tailscale::read_api_token; then
+    if $DRY_RUN; then
+      warn "(--dry-run: no Tailscale API key; Tailscale calls are printed, not run)"
+    else
+      err "Tailscale API key not found (${ENV_ROOT}/shared/secrets.plain/tailscale-api-key.txt): a scope worker is reached only over Tailscale"
+      return 1
+    fi
+  fi
+
+  # Only for creating a node: destroy and re-provision must work whatever the policy says.
+  if $CREATE_SERVER && ! $DESTROY && provision::is_set TS_API_TOKEN; then
+    local problems p
+    if problems=$(scope::policy_problems "$SCOPE_TS_TAG" "$SCOPE_MASTER_VLAN_IP"); then
+      while IFS= read -r p; do [[ -n "$p" ]] && warn "Tailnet policy: ${p#WARN }"; done <<<"$problems"
+      ok "Tailnet policy: ${SCOPE_TS_TAG} is owned and granted the scope's flows"
+    else
+      while IFS= read -r p; do
+        case "$p" in
+          REFUSE*) err "Tailnet policy: ${p#REFUSE }";;
+          WARN*) warn "Tailnet policy: ${p#WARN }";;
+        esac
+      done <<<"$problems"
+      if $DRY_RUN || [[ "${TAILSCALE_POLICY_CHECK:-}" == "warn" ]]; then
+        warn "(continuing: $($DRY_RUN && echo --dry-run || echo TAILSCALE_POLICY_CHECK=warn))"
+      else
+        err "Add the grants above to the tailnet policy (Tailscale admin console, Access controls); TAILSCALE_POLICY_CHECK=warn in scope.properties overrides"
+        return 1
+      fi
+    fi
+  fi
+
+  if ! $NO_JOIN || $DESTROY; then
+    if [[ ! -f "$CLUSTER_KUBECONFIG" ]]; then
+      if $DRY_RUN; then warn "(--dry-run) ${CLUSTER_KUBECONFIG} not found"
+      elif ! provision::ensure_kubeconfig "$ENV_NAME" >/dev/null; then
+        err "${CLUSTER_KUBECONFIG} not found (restore it: tools/sops/kubeconfig.sh restore ${ENV_NAME}), or use --no-join"; return 1
+      fi
+    fi
+  fi
+}
+
+# Out of the cluster, then out of the project: drain, delete the node object and uninstall the
+# agent (join-worker.sh --remove --uninstall; it tolerates a node already gone or unreachable),
+# delete the server, its tailnet device(s) with the scope tag, and clear EXTERNAL_IP / VLAN_IP in
+# its env.properties. A missing resource only warns. The scope's shared resources are left to
+# scope::cleanup_shared.
+function scope::destroy_node(){
+  local existing server_id
+  existing=$(hcloud::get_server "${HCLOUD_SERVER_NAME}" 2>/dev/null || true)
+  if [[ -n "$existing" ]] && ! tenant::ours "$existing"; then
+    err "Server '${HCLOUD_SERVER_NAME}' lacks the labels ${HCLOUD_LABELS_TEXT}: refusing to delete what this script did not create"
+    return 1
+  fi
+
+  # 1. Out of the cluster.
+  if $DRY_RUN; then
+    tenant::join_worker --remove --uninstall
+  elif tenant::kubectl get node "${NODE_NAME}" >/dev/null 2>&1; then
+    if [[ -f "$ENV_FILE" ]] && grep -q '^VLAN_IP=.' "$ENV_FILE" && grep -q '^EXTERNAL_IP=.' "$ENV_FILE"; then
+      tenant::join_worker --remove --uninstall || { err "join-worker.sh --remove --uninstall failed for ${NODE_NAME}; the server is kept"; return 1; }
+    else
+      warn "${ENV_FILE} has no VLAN_IP / EXTERNAL_IP: draining and deleting node ${NODE_NAME} without join-worker.sh"
+      tenant::kubectl drain "${NODE_NAME}" --ignore-daemonsets --delete-emptydir-data --timeout=120s >/dev/null 2>&1 || warn "Drain of ${NODE_NAME} failed"
+      tenant::kubectl delete node "${NODE_NAME}" >/dev/null 2>&1 || warn "Could not delete node ${NODE_NAME}"
+    fi
+  else
+    info "Node ${NODE_NAME} is not in cluster ${ENV_NAME}"
+  fi
+
+  # 2. The server.
+  if [[ -n "$existing" ]]; then
+    server_id=$(printf '%s' "$existing" | jq -r '.id')
+    hcloud::delete_server "$server_id" || return 1
+    SCOPE_GONE_SERVER_IDS+=" ${server_id}"
+  elif $DRY_RUN && ! provision::is_set HCLOUD_TOKEN; then
+    hcloud::delete_server "<server-id>"
+  else
+    warn "Server '${HCLOUD_SERVER_NAME}' not found in the ops project"
+  fi
+
+  # 3. Its tailnet device(s), with the scope tag only.
+  tailscale::cleanup_stale_devices "${NODE_NAME}"
+
+  # 4. Its env.properties: the addresses are gone (the scope's keys stay for a re-create).
+  if [[ -f "$ENV_FILE" ]]; then
+    env_set VLAN_IP ""
+    env_set EXTERNAL_IP ""
+  fi
+  ok "${NODE_NAME} destroyed$($DRY_RUN && echo ' (dry-run)')"
+}
+
+# Ids from a JSON list of {id} or ids, minus the servers this run deleted.
+function scope::still_there(){
+  jq -r --arg gone "$SCOPE_GONE_SERVER_IDS" '($gone | split(" ") | map(select(. != ""))) as $g
+    | [.[]? | (if type == "object" then (.id // .server.id // .server) else . end) | tostring
+       | select(. as $i | $g | index($i) | not)] | join(" ")' 2>/dev/null <<<"$1"
+}
+
+# Delete a shared resource by id, a few tries (a server's deletion detaches it a moment later).
+function scope::delete_shared(){
+  local kind="$1" id="$2" name="$3" i
+  for i in 1 2 3 4 5 6; do
+    if hcloud::api DELETE "/${kind}/${id}" >/dev/null; then ok "Deleted $(scope::kind_label "$kind") '${name}' (ID: ${id})"; return 0; fi
+    [[ $i -eq 6 ]] && { warn "Could not delete $(scope::kind_label "$kind") '${name}' (ID: ${id}): $(hcloud::last_error)"; return 0; }
+    sleep 5
+  done
+}
+
+# Deletes the scope's placement group, firewall and network once no server of the scope is left
+# (servers deleted by this run count as gone). Only resources with the scope's labels; a missing one
+# only warns. With servers left, everything is kept.
+function scope::cleanup_shared(){
+  local out left kind name item id holders no_token=false
+  provision::is_set HCLOUD_TOKEN || no_token=true
+  out=$(hcloud::api GET "/servers?label_selector=$(scope::selector)") || { warn "Cannot list the scope's servers: $(hcloud::last_error); shared resources kept"; return 0; }
+  left=$(scope::still_there "$(printf '%s' "$out" | jq -c '[.servers[]? | .id]')")
+  if [[ -n "$left" ]]; then
+    info "Kept the scope's placement group, firewall and network: servers of scope ${SCOPE_NAME} remain ($(printf '%s' "$out" | jq -r --arg l " $left " '[.servers[]? | select(. as $s | $l | contains(" \($s.id) ")) | .name] | join(", ")'))"
+    return 0
+  fi
+  info "No server of scope ${SCOPE_NAME} is left: deleting its shared resources..."
+  for kind in placement_groups firewalls networks; do
+    case "$kind" in
+      placement_groups) name="$SCOPE_PLACEMENT_GROUP_NAME" ;;
+      firewalls) name="$HCLOUD_FIREWALL_NAME" ;;
+      networks) name="$SCOPE_NETWORK_NAME" ;;
+    esac
+    item=$(scope::find "$kind" "$name") || { warn "$(scope::kind_label "$kind") '${name}' left in place"; continue; }
+    id=$(printf '%s' "$item" | jq -r '.id // empty' 2>/dev/null)
+    if [[ -z "$id" ]]; then
+      if $DRY_RUN && $no_token; then id="<$(scope::kind_label "$kind" | tr ' ' -)-id>"; else warn "$(scope::kind_label "$kind") '${name}' not found"; continue; fi
+    fi
+    case "$kind" in
+      placement_groups) holders=$(scope::still_there "$(printf '%s' "$item" | jq -c '.servers // []')") ;;
+      firewalls) holders=$(scope::still_there "$(printf '%s' "$item" | jq -c '[.applied_to[]? | select(.type == "server") | .server.id]')") ;;
+      networks) holders=$(scope::still_there "$(printf '%s' "$item" | jq -c '.servers // []')") ;;
+    esac
+    if [[ -n "$holders" ]]; then
+      warn "$(scope::kind_label "$kind") '${name}' still holds servers ${holders} (not labelled with the scope?): left in place"
+      continue
+    fi
+    scope::delete_shared "$kind" "$id" "$name"
+  done
+}
+
+function scope::confirm(){
+  local what="$1" want="$2" confirm="$DESTROY_CONFIRM"
+  echo -e "${RED}WARNING: This will ${what}${NC}" >&2
+  if $DRY_RUN; then plan "confirm: type ${want}"; return 0; fi
+  [[ -z "$confirm" ]] && read -rp "Type ${want} to confirm: " confirm
+  if [[ "$confirm" != "$want" ]]; then err "Confirmation failed. Aborting."; return 1; fi
+}
+
+function scope::destroy(){
+  scope::confirm "remove node '${NODE_NAME}' from cluster ${ENV_NAME} and permanently delete server '${HCLOUD_SERVER_NAME}' (scope ${SCOPE_NAME}) in the ops Hetzner project" \
+    "${HCLOUD_SERVER_NAME}" || return 1
+  scope::destroy_node || return 1
+  scope::cleanup_shared
+  ok "Destroy complete$($DRY_RUN && echo ' (dry-run: nothing was changed)')"
+}
+
+# Every node of the scope: <scope>-1..NODES and any other server labelled with the scope (e.g. left
+# by a lower NODES), then the shared resources. Usable by tools/k3s/scope.sh.
+function scope::destroy_all(){
+  local out names extra n failed=0
+  scope::confirm "remove every node of scope ${SCOPE_NAME} from cluster ${ENV_NAME}, delete their servers and the scope's placement group, firewall and network in the ops Hetzner project" \
+    "${SCOPE_NAME}" || return 1
+  names=$(provision::scope_node_names "$SCOPE_NAME" "$NODES")
+  out=$(hcloud::api GET "/servers?label_selector=$(scope::selector)") || { err "Cannot list the scope's servers: $(hcloud::last_error)"; return 1; }
+  extra=$(printf '%s' "$out" | jq -r '.servers[]? | .name' 2>/dev/null)
+  for n in $extra; do
+    grep -qxF "$n" <<<"$names" || names+=$'\n'"$n"
+  done
+  for n in $names; do
+    info "--- ${n} ---"
+    scope::select_node "$n"
+    scope::destroy_node || failed=$((failed + 1))
+  done
+  if (( failed > 0 )); then
+    err "${failed} node(s) of scope ${SCOPE_NAME} could not be destroyed (above): the shared resources are kept; re-run"
+    return 1
+  fi
+  scope::cleanup_shared
+  ok "Scope ${SCOPE_NAME} destroyed$($DRY_RUN && echo ' (dry-run: nothing was changed)')"
+}
+
+# Server names are unique per Hetzner project and <scope>-<n> is also the k8s node name, so two envs
+# whose nodes share one ops project cannot both have a scope of the same name. A server of that name
+# that is not this env's scope node (label env=<env>, scope=<scope>) is never adopted: stop before
+# anything is created, changed or joined.
+function scope::guard_name(){
+  local existing
+  existing=$(hcloud::get_server "${HCLOUD_SERVER_NAME}" 2>/dev/null || true)
+  [[ -n "$existing" ]] || return 0
+  if ! printf '%s' "$existing" | jq -e --arg env "$ENV_NAME" --arg scope "$SCOPE_NAME" \
+       '.labels.env == $env and .labels.scope == $scope' >/dev/null 2>&1; then
+    err "A server named '${HCLOUD_SERVER_NAME}' already exists in the ops project with labels $(printf '%s' "$existing" | jq -r '.labels // {} | to_entries | map("\(.key)=\(.value)") | join(",") | if . == "" then "(none)" else . end'),"
+    err "  not env=${ENV_NAME}, scope=${SCOPE_NAME}: it is another env's node (or not infra-skills'), and server names are unique per project."
+    err "  Not adopting it. Use another scope name for ${ENV_NAME}, or put this env's nodes in another project (HCLOUD_TOKEN_FILE in ${SCOPE_FILE})."
+    return 1
+  fi
+}
+
+function scope::join(){
+  info "Joining ${NODE_NAME} to ${ENV_NAME} as a platform worker of scope ${SCOPE_NAME} (join-worker.sh, labels ${SCOPE_LABELS}, taint ${SCOPE_TAINT})..."
+  tenant::join_worker --token bootstrap || return 1
+  $DRY_RUN && return 0
+  if tenant::kubectl get node "${NODE_NAME}" -o json 2>/dev/null | jq -e --arg k "$SCOPE_LABEL_KEY" --arg s "$SCOPE_NAME" \
+      '(.metadata.labels[$k] == $s) and any(.spec.taints[]?; .key == $k and .value == $s and .effect == "NoSchedule")' >/dev/null; then
+    ok "${NODE_NAME} carries ${SCOPE_LABEL_KEY}=${SCOPE_NAME} and its NoSchedule taint"
+  else
+    warn "${NODE_NAME} lacks ${SCOPE_LABEL_KEY}=${SCOPE_NAME} or the taint ${SCOPE_TAINT}: kubectl get node ${NODE_NAME} -o yaml"
+  fi
+}
+
+function scope::main(){
+  scope::preflight || exit 1
+  if $SCOPE_DESTROY_ALL; then
+    scope::destroy_all || exit 1
+    exit 0
+  fi
+  scope::select_node "$NODE_NAME"
+  if $DESTROY; then
+    scope::destroy || exit 1
+    exit 0
+  fi
+  scope::guard_name || exit 1
+  if $CREATE_SERVER; then tenant::create || exit 1; fi
+  if $PROVISION_SERVER; then
+    tenant::provision || exit 1
+    if $NO_JOIN; then
+      info "--no-join: join later with: KUBECONFIG=${CLUSTER_KUBECONFIG} ${JOIN_WORKER} ${ENV_NAME} ${WORKER_NAME} --ssh-user admin --token bootstrap"
+    else
+      scope::join || exit 1
+    fi
+  fi
+  ok "Scope worker ${NODE_NAME} done$($DRY_RUN && echo ' (dry-run: nothing was changed)')"
+  info "Server: ${HCLOUD_SERVER_NAME} (${HCLOUD_PUBLIC_IP:-unknown}), Tailscale: ${TAILSCALE_IP:-unknown}, scope network: ${SCOPE_PRIVATE_IP}"
+  exit 0
+}
+
+# ============================================================================
 # MAIN FLOW
 # ============================================================================
 
 # Validate required tools
 provision::require_tools || exit 1
 if ! command -v curl >/dev/null 2>&1; then err "curl is required"; exit 1; fi
+
+# Scope worker: its own flow (shared scope resources, create, provision over Tailscale, join-worker.sh)
+if $SCOPE_MODE; then
+  scope::main
+fi
 
 # Tenant worker: its own flow (create, provision over Tailscale, join-worker.sh --tenant)
 if $TENANT_MODE; then

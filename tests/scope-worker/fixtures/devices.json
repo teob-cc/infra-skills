@@ -1,0 +1,5 @@
+{"devices": [
+  {"id": "1", "hostname": "prod", "tags": ["tag:env-prod"], "addresses": ["100.100.0.1"]},
+  {"id": "7", "hostname": "primary-2", "tags": ["tag:scope-primary"], "addresses": ["100.100.0.77"]},
+  {"id": "8", "hostname": "primary-2", "addresses": ["100.100.0.88"]}
+]}

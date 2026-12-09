@@ -25,7 +25,8 @@ set -uo pipefail
 #   tools/doctor.sh <env-name> [--json] [--strict]
 #
 #   --json     emit findings as a JSON array (for an agent to consume)
-#   --strict   exit non-zero if any check is WARN or CRIT (for CI gating)
+#   --strict   exit non-zero if any check is WARN or CRIT (for CI gating; INFO,
+#              e.g. an entity scope that is down between runs, does not count)
 #
 # Exit code: 0 normally (diagnosis is informational); with --strict, 1 if any
 # WARN/CRIT finding.
@@ -106,7 +107,7 @@ WARN_COUNT=0
 CRIT_COUNT=0
 
 record() {
-  # record <name> <status: OK|WARN|CRIT|SKIP> <detail> <remedy>
+  # record <name> <status: OK|INFO|WARN|CRIT|SKIP|UNKN> <detail> <remedy> (INFO: a fact, not a fault)
   F_NAME+=("$1"); F_STATUS+=("$2"); F_DETAIL+=("$3"); F_REMEDY+=("${4:-}")
   case "$2" in
     WARN) WARN_COUNT=$((WARN_COUNT + 1)) ;;
@@ -630,6 +631,68 @@ check_k3s_server() {
   fi
 }
 
+# --- Check: entity scopes ---------------------------------------------------
+# Each envs/<env>/scopes/<scope>/scope.properties (docs/SCOPES.md): the scope's nodes <scope>-1..NODES
+# carry the labels infra-skills/scope=<scope> and node-restriction.kubernetes.io/scope=<scope> and
+# the taint infra-skills/scope=<scope>:NoSchedule, no quarantine taint lingers, and no pod runs on
+# them that is neither in a namespace of the scope (labelled infra-skills/scope=<scope>) nor owned
+# by a DaemonSet. A scope with no node in the cluster is down between test runs: INFO, not a fault.
+check_scopes() {
+  local root f s nodes_n ns nodes pods nss present expected issues foreign
+  root="$(provision::envs_root)/${ENV_NAME}/scopes"
+  if ! compgen -G "$root/*/scope.properties" >/dev/null; then
+    record "scopes" "SKIP" "no entity scopes configured (envs/${ENV_NAME}/scopes/)" ""
+    return
+  fi
+  require_api "scopes" || return
+  command -v jq >/dev/null 2>&1 || { record "scopes" "SKIP" "jq not available" ""; return; }
+  nodes="$(kc get nodes -o json)"; pods="$(kc get pods -A -o json)"; nss="$(kc get ns -o json)"
+  if [[ -z "$nodes" || -z "$pods" || -z "$nss" ]]; then
+    record "scopes" "UNKN" "could not read nodes, pods or namespaces" "kubectl get nodes,ns; kubectl get pods -A"
+    return
+  fi
+  for f in "$root"/*/scope.properties; do
+    s="$(basename "$(dirname "$f")")"
+    # shellcheck disable=SC1090
+    read -r nodes_n ns < <(unset NODES SCOPE_NAMESPACE; source "$f" >/dev/null 2>&1; echo "${NODES:-3} ${SCOPE_NAMESPACE:-scope-$s}")
+    expected="$(jq -nc --arg s "$s" --argjson n "${nodes_n//[^0-9]/}" '[range(1; $n + 1) | "\($s)-\(.)"]' 2>/dev/null || echo '[]')"
+    # present: nodes with the scope label or a scope node name
+    present="$(jq -c --arg s "$s" --argjson exp "$expected" '[.items[]
+      | select(((.metadata.labels // {})["infra-skills/scope"] // "") == $s or (.metadata.name as $n | $exp | index($n)))]' <<<"$nodes")"
+    if [[ "$(jq length <<<"$present")" == 0 ]]; then
+      record "scope:${s}" "INFO" "down: none of $(jq -r 'join(", ")' <<<"$expected") in the cluster" ""
+      continue
+    fi
+    issues="$(jq -r --arg s "$s" --argjson exp "$expected" '
+      ([.[].metadata.name]) as $have
+      | ($exp - $have | map("\(.) absent")),
+        (.[] | .metadata.name as $n | (.metadata.labels // {}) as $l | (.spec.taints // []) as $t
+         | (if ($l["infra-skills/scope"] // "") != $s or ($l["node-restriction.kubernetes.io/scope"] // "") != $s
+            then "\($n) without the labels infra-skills/scope and node-restriction.kubernetes.io/scope = \($s)" else empty end),
+           (if ($t | any(.key == "infra-skills/scope" and .value == $s and .effect == "NoSchedule")) then empty
+            else "\($n) without the taint infra-skills/scope=\($s):NoSchedule" end),
+           (if ($t | any(.key == "infra-skills/quarantine")) then "\($n) still quarantined (infra-skills/quarantine)" else empty end),
+           (if ([.status.conditions[]? | select(.type == "Ready") | .status == "True"] | any) then empty else "\($n) not Ready" end))
+      | if type == "array" then .[] else . end' <<<"$present" | paste -sd ';' - | sed 's/;/; /g')"
+    foreign="$(jq -r --arg s "$s" --argjson nodes "$(jq -c '[.[].metadata.name]' <<<"$present")" --argjson ns "$nss" '
+      ([$ns.items[] | select(((.metadata.labels // {})["infra-skills/scope"] // "") == $s) | .metadata.name]) as $own
+      | [.items[] | select(.spec.nodeName as $n | $nodes | index($n))
+        | select(.metadata.namespace as $p | $own | index($p) | not)
+        | select(any(.metadata.ownerReferences[]?; .kind == "DaemonSet") | not)
+        | select(.status.phase != "Succeeded" and .status.phase != "Failed")
+        | "\(.metadata.namespace)/\(.metadata.name) on \(.spec.nodeName)"] | join(", ")' <<<"$pods")"
+    if [[ -n "$foreign" ]]; then
+      record "scope:${s}" "CRIT" "pods on scope nodes that are not the scope's: ${foreign}${issues:+; also: ${issues}}" \
+        "a pod that tolerates infra-skills/scope must live in a namespace labelled infra-skills/scope=${s} (wildcard tolerations?); delete or move it"
+    elif [[ -n "$issues" ]]; then
+      record "scope:${s}" "WARN" "${issues}" \
+        "tools/k3s/scope.sh ${ENV_NAME} ${s} up --nodes-only (re-creates missing nodes); status: tools/k3s/scope.sh ${ENV_NAME} ${s} status"
+    else
+      record "scope:${s}" "OK" "$(jq length <<<"$present") node(s) Ready, labelled, tainted; only the scope's pods (namespace ${ns})" ""
+    fi
+  done
+}
+
 # --- Run all checks --------------------------------------------------------
 check_cluster
 check_pods
@@ -646,6 +709,7 @@ check_floating_images
 check_hardening
 check_harbor_privacy
 check_k3s_server
+check_scopes
 
 # --- Output ----------------------------------------------------------------
 json_escape() { jq -n --arg s "$1" '$s'; }

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for ssh in tests/scope-worker/run.sh: no host is contacted. The remote command (the last
+# argument) is logged to $STUB_LOG.ssh. The postinstall upload is kept in $STUB_LOG.postinstall; once
+# it is there, "test -f /etc/infra-postinstall.done" succeeds (the node has been provisioned).
+set -uo pipefail
+cmd="${*: -1}"
+printf '%s\n' "$cmd" >> "${STUB_LOG:?}.ssh"
+case "$cmd" in
+  *"cat > /root/postinstall.sh"*) cat > "${STUB_LOG}.postinstall" ;;
+  *"test -f /etc/infra-postinstall.done"*) [[ -f "${STUB_LOG}.postinstall" ]] || exit 1 ;;
+  *"ufw status"*) echo "Status: active" ;;
+esac
+exit 0
