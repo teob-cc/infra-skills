@@ -72,11 +72,16 @@ def _tailscale_ip():
     There is deliberately no fallback to 0.0.0.0: the daemon speaks plain HTTP, so on any other
     interface the bearer token crosses the home LAN in cleartext (INFRA-272). After a boot the
     unit can start before tailscale0 has its address (it waits for tailscaled.service, which is
-    "started" before it is connected); the caller then exits and systemd retries."""
+    "started" before it is connected); the caller then exits and systemd retries.
+
+    The socket must stay referenced while the ioctl runs. `socket.socket(...).fileno()` closes
+    the throwaway socket as soon as fileno() returns, so the ioctl always failed with EBADF and
+    the old fallback bound 0.0.0.0 on every start."""
     try:
-        s = fcntl.ioctl(socket.socket(socket.AF_INET, socket.SOCK_DGRAM).fileno(),
-                        0x8915, struct.pack('256s', b'tailscale0'))  # SIOCGIFADDR
-        return socket.inet_ntoa(s[20:24])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            ifreq = fcntl.ioctl(sock.fileno(), 0x8915,  # SIOCGIFADDR
+                                struct.pack('256s', b'tailscale0'))
+        return socket.inet_ntoa(ifreq[20:24])
     except OSError:
         return None
 
