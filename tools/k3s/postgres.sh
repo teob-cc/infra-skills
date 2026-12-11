@@ -315,10 +315,10 @@ NAMESPACE_SSO="${NAMESPACE_SSO:-sso}"
 # pgvector, pgaudit, pg_failover_slots, all locales. It carries no Barman binaries and needs
 # none: continuous backup (PG_WAL_ARCHIVE) runs barman-cloud in the Barman Cloud plugin's
 # sidecar, not in the operand image (the in-tree barmanObjectStore would need them).
-# 16.15-202610190958-standard-trixie = sha256:f105e137d731f6ac4f69667383f2373345ce8b72dadcc10ab6d385a7a32d6e7f
-# (pgvector 0.8.7, glibc 2.41). Like the operator, a running cluster keeps its image;
+# 16.16-202612070809-standard-trixie = sha256:2826260e4d4183ea9040b75a81d8771fe0609c4d24011a3c2702c9727aa50446
+# (PostgreSQL 16.16 of 2026-11-12). Like the operator, a running cluster keeps its image;
 # a changed POSTGRES_IMAGE only warns (see create_postgres_cluster).
-: "${POSTGRES_IMAGE:=ghcr.io/cloudnative-pg/postgresql:16.15-202610190958-standard-trixie}"
+: "${POSTGRES_IMAGE:=ghcr.io/cloudnative-pg/postgresql:16.16-202612070809-standard-trixie}"
 
 # CloudNativePG operator settings
 # Note: CNPG_VERSION is the Helm chart version, not the operator version
