@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl in tests/scope-worker/run.sh. The cluster's nodes are the lines of
+# $STUB_STATE/nodes (join-worker.sh's stand-in adds and removes them); a node is shown with the scope
+# label and taint join-worker.sh would set. Writes are logged to $STUB_LOG.kubectl-writes.
+set -uo pipefail
+printf 'kubectl %s\n' "$*" >> "${STUB_LOG:?}.kubectl"
+nodes="${STUB_STATE:?}/nodes"; touch "$nodes"
+args=" $* "
+case "$args" in
+  *" get node "*)
+    n="$(awk '{for (i = 1; i <= NF; i++) if ($i == "node") { print $(i + 1); exit }}' <<<"$*")"
+    grep -qxF "$n" "$nodes" || exit 1
+    if [[ "$args" == *" -o json "* ]]; then
+      s="${n%-*}"
+      printf '{"metadata":{"name":"%s","labels":{"infra-skills/scope":"%s"}},"spec":{"taints":[{"key":"infra-skills/scope","value":"%s","effect":"NoSchedule"}]}}\n' "$n" "$s" "$s"
+    fi
+    exit 0 ;;
+  *" delete node "*|*" drain "*)
+    echo "kubectl $*" >> "${STUB_LOG}.kubectl-writes"; exit 0 ;;
+esac
+exit 1

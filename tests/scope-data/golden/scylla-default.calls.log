@@ -1,0 +1,25 @@
+kubectl config current-context
+kubectl get crd certificates.cert-manager.io
+kubectl get crd scyllaclusters.scylla.scylladb.com
+kubectl -n scylla-operator get deploy scylla-operator
+helm repo list
+helm repo add scylla https://scylla-operator-charts.storage.googleapis.com/stable
+helm repo update scylla
+helm upgrade --install scylla-operator scylla/scylla-operator --namespace scylla-operator --create-namespace --version v1.21.0 --set replicas=1 --wait --timeout 5m
+kubectl get ns scylla
+kubectl -n scylla delete job scylla-storage-init --ignore-not-found=true
+kubectl apply -f -
+kubectl -n scylla wait --for=condition=complete job/scylla-storage-init --timeout=120s
+kubectl apply -f -
+kubectl apply -f -
+kubectl -n scylla get scyllacluster scylla -o jsonpath={.status.racks.rack1.readyMembers}
+kubectl -n scylla exec scylla-dc1-rack1-0 -c scylla -- nodetool status
+kubectl apply -f -
+kubectl -n scylla get secret scylla-superuser -o jsonpath={.data.password}
+kubectl apply -f -
+kubectl -n scylla rollout status deployment/cassandra-web --timeout=180s
+kubectl apply -f -
+kubectl -n sso get secret pomerium-config --ignore-not-found -o jsonpath={.data.config\.yaml}
+kubectl apply -f -
+kubectl -n sso create secret generic pomerium-config --from-file=config.yaml=<mktemp> --dry-run=client -o yaml
+kubectl -n sso get deploy pomerium-proxy --ignore-not-found -o name
