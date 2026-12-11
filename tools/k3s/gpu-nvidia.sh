@@ -24,7 +24,7 @@ err()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 # --- Defaults ---
 SSH_USER=""
 SSH_KEY=""
-DEVICE_PLUGIN_VERSION="v0.17.0"
+DEVICE_PLUGIN_VERSION="v0.17.4"
 SKIP_CTK=false
 SKIP_CONTAINERD=false
 SKIP_DEVICE_PLUGIN=false
@@ -43,7 +43,7 @@ Arguments:
 Flags:
   --ssh-user USER          SSH username (default: auto-detect)
   --ssh-key PATH           SSH private key (default: ~/.ssh/id_ed25519)
-  --device-plugin VER      NVIDIA device plugin version (default: v0.17.0)
+  --device-plugin VER      NVIDIA device plugin version (default: v0.17.4)
   --skip-ctk               Skip nvidia-container-toolkit install
   --skip-containerd        Skip K3s containerd config patch
   --skip-device-plugin     Skip device plugin DaemonSet deployment

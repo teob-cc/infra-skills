@@ -1170,7 +1170,7 @@ spec:
             timeoutSeconds: 20
             failureThreshold: 3
         - name: docker
-          image: docker:29.3-dind${docker_store_container}
+          image: docker:29.10.2-dind@sha256:ea4198646b458d9ba65d6d44df09d10552b16f0daf72d19444efbaa0f1c5728e${docker_store_container}
           livenessProbe:
             exec:
               command:
