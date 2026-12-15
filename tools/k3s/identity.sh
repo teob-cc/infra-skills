@@ -100,8 +100,8 @@ err() { echo "[identity:error] $*" >&2; }
 # --- Configuration ---
 NAMESPACE_CERT_MANAGER="${NAMESPACE_CERT_MANAGER:-cert-manager}"
 # jetstack/cert-manager chart (chart version = app version). Pinned: an unpinned
-# install took whatever was latest that day and then stayed there; hosting sat on
-# v1.19.3 past the 1.19 end of life (2026-07-08) and CVE-2026-62290. An installed
+# install took whatever was latest that day and then stayed there; 1.19 is
+# out of support since 2026-07-08 (CVE-2026-62290 fixed in 1.19.6). An installed
 # cert-manager is never upgraded here; a mismatch only warns (see Phase 1).
 CERT_MANAGER_CHART_VERSION="${CERT_MANAGER_CHART_VERSION:-v1.21.3}"
 NAMESPACE_SSO="${NAMESPACE_SSO:-sso}"
