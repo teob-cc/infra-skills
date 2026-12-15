@@ -508,6 +508,7 @@ check_hardening() {
   img="$(kc get deploy argocd-server -n argocd -o jsonpath='{.spec.template.spec.containers[0].image}')"
   if [[ -n "$img" ]]; then
     checked=$((checked + 1))
+    img="${img%%@*}" # argocd.sh pins tag@digest; the tag is compared
     pin_v="$(pin ARGOCD_IMAGE_TAG argocd.sh)"
     [[ -n "$pin_v" && "${img##*:}" != "$pin_v" ]] && issues+=("argocd ${img##*:} (pin ${pin_v})")
     v="$(kc get cm argocd-cm -n argocd -o jsonpath='{.data.admin\.enabled}')"
