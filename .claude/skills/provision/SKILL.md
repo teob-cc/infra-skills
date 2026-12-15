@@ -139,6 +139,11 @@ Both options write these on a new server before k3s first starts; `tools/doctor.
     | ssh root@<server> 'umask 077; cat > /var/lib/rancher/k3s/server/manifests/traefik-config.yaml'
   ```
   Set the same value in env.properties, so a reprovision keeps it.
+  `TRAEFIK_IMAGE_TAG` (default empty = the Traefik k3s bundles) runs an upstream
+  `docker.io/traefik` patch release over the bundled chart, e.g.
+  `v3.7.22@sha256:<index digest>`, when Traefik fixes an advisory before k3s bundles the fix.
+  Only a patch of the bundled minor; remove it once k3s bundles that version or newer. It goes
+  live the same way: rewrite the file on the server (k3s rolls the Traefik Deployment).
 
 #### Tailnet tag
 `TAILSCALE_TAG` in env.properties (one tag, e.g. `tag:env-prod`) is the device's tailnet tag. Every

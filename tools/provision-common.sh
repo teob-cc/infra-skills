@@ -1734,11 +1734,22 @@ provision::grafana_api() {
 # Knobs (env.properties): TRAEFIK_HTTPS_REDIRECT (default true), TRAEFIK_HSTS_MAX_AGE (seconds,
 # default 300; 0 = no HSTS). Start at 300 and raise in steps (86400, then 31536000) once every
 # host is known to serve HTTPS; see the provision skill, "Traefik edge".
+# TRAEFIK_IMAGE_TAG (default empty = the Traefik k3s bundles): an upstream docker.io/traefik
+# tag, e.g. v3.7.22@sha256:<index digest>, for when Traefik ships a security fix before k3s
+# bundles it (k3s v1.36.7 still ships 3.7.19, while 3.7.20-3.7.22 fix high advisories). Only a
+# patch release of the bundled minor belongs here: the bundled chart's CRDs and templates are
+# made for that minor. Drop the knob once k3s bundles the same version or newer, or it holds
+# Traefik back.
 # Usage: provision::k3s_traefik_config [MAX_AGE] [REDIRECT]
 provision::k3s_traefik_config() {
   local max_age="${1:-${TRAEFIK_HSTS_MAX_AGE:-300}}" redirect="${2:-${TRAEFIK_HTTPS_REDIRECT:-true}}"
+  local image_tag="${TRAEFIK_IMAGE_TAG:-}"
   if ! [[ "$max_age" =~ ^[0-9]+$ ]]; then
     provision::error "TRAEFIK_HSTS_MAX_AGE must be a whole number of seconds (got '${max_age}')"
+    return 1
+  fi
+  if [[ -n "$image_tag" && ! "$image_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(@sha256:[a-f0-9]{64})?$ ]]; then
+    provision::error "TRAEFIK_IMAGE_TAG must be an upstream tag such as v3.7.22, optionally @sha256:<digest> (got '${image_tag}')"
     return 1
   fi
   cat <<YAML
@@ -1756,6 +1767,15 @@ spec:
       spec:
         externalTrafficPolicy: Local
 YAML
+  if [[ -n "$image_tag" ]]; then
+    # k3s renders image.repository rancher/mirrored-library-traefik, which lags upstream
+    # patch releases; registry stays the chart's docker.io.
+    cat <<YAML
+    image:
+      repository: traefik
+      tag: "${image_tag}"
+YAML
+  fi
   if [[ "$redirect" == "true" || "$max_age" -gt 0 ]]; then
     echo "    additionalArguments:"
   fi
