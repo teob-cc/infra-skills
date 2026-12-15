@@ -99,6 +99,11 @@ err() { echo "[identity:error] $*" >&2; }
 
 # --- Configuration ---
 NAMESPACE_CERT_MANAGER="${NAMESPACE_CERT_MANAGER:-cert-manager}"
+# jetstack/cert-manager chart (chart version = app version). Pinned: an unpinned
+# install took whatever was latest that day and then stayed there; 1.19 is
+# out of support since 2026-07-08 (CVE-2026-62290 fixed in 1.19.6). An installed
+# cert-manager is never upgraded here; a mismatch only warns (see Phase 1).
+CERT_MANAGER_CHART_VERSION="${CERT_MANAGER_CHART_VERSION:-v1.21.3}"
 NAMESPACE_SSO="${NAMESPACE_SSO:-sso}"
 
 # Derive hosts from HOSTNAME if not provided
@@ -183,7 +188,14 @@ provision_cert_manager() {
   if kubectl get ns "$NAMESPACE_CERT_MANAGER" >/dev/null 2>&1 && \
      kubectl -n "$NAMESPACE_CERT_MANAGER" get deploy cert-manager >/dev/null 2>&1; then
     info "cert-manager already installed - checking status"
-    
+    local running_cm
+    running_cm=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get deploy cert-manager \
+      -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/.*://; s/@.*//')
+    if [[ -n "$running_cm" && "$running_cm" != "$CERT_MANAGER_CHART_VERSION" ]]; then
+      warn "cert-manager ${running_cm} runs; the pin is ${CERT_MANAGER_CHART_VERSION}. Not upgraded here: run" \
+        "helm upgrade cert-manager jetstack/cert-manager -n ${NAMESPACE_CERT_MANAGER} --version ${CERT_MANAGER_CHART_VERSION} --reset-then-reuse-values"
+    fi
+
     # Verify ClusterIssuer exists
     if kubectl get clusterissuer letsencrypt-prod >/dev/null 2>&1; then
       info "✓ cert-manager and ClusterIssuer already configured"
@@ -212,9 +224,7 @@ provision_cert_manager() {
     --timeout 5m
   )
   
-  if [[ -n "${CERT_MANAGER_CHART_VERSION:-}" ]]; then
-    helm_args+=(--version "$CERT_MANAGER_CHART_VERSION")
-  fi
+  helm_args+=(--version "$CERT_MANAGER_CHART_VERSION")
   
   log "Installing cert-manager via Helm..."
   helm "${helm_args[@]}"
@@ -1074,7 +1084,7 @@ spec:
     spec:
       containers:
       - name: nginx
-        image: nginx:alpine
+        image: nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
         ports:
         - containerPort: 80
         volumeMounts:

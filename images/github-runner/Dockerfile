@@ -50,8 +50,8 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 # Keep this at GitHub's latest release (gh api /repos/actions/runner/releases/latest): a pod whose
 # runner is behind self-updates before its first job, a ~700 MB download and unpack on EVERY
 # ephemeral pod (measured on prod 2026-11-15 with 2.338.0 against 2.338.2: 150 pods a day).
-ARG ACTIONS_RUNNER_VERSION=2.338.2
-ARG ACTIONS_RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
+ARG ACTIONS_RUNNER_VERSION=2.339.0
+ARG ACTIONS_RUNNER_SHA256=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
 RUN test "$(dpkg --print-architecture)" = amd64 \
     && curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 "https://github.com/actions/runner/releases/download/v${ACTIONS_RUNNER_VERSION}/actions-runner-linux-x64-${ACTIONS_RUNNER_VERSION}.tar.gz" -o /tmp/runner.tgz \
     && echo "${ACTIONS_RUNNER_SHA256}  /tmp/runner.tgz" | sha256sum -c - \
@@ -157,8 +157,10 @@ RUN mkdir -p /tmp/sbt-warmup/project \
     && rm -rf /tmp/.sbt && mkdir -p /tmp/.sbt && chmod 1777 /tmp/.sbt
 
 # Install Helm (the deploy workflows lint/package charts and push them as OCI)
-ARG HELM_VERSION=v3.19.0
+ARG HELM_VERSION=v3.19.5
+ARG HELM_SHA256=a0a5e8c592ed3f376ac110715eff214730c7422f9a44d96cf98117d2b8b0e6c0
 RUN curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tgz \
+    && echo "${HELM_SHA256}  /tmp/helm.tgz" | sha256sum -c - \
     && tar -xzf /tmp/helm.tgz -C /tmp \
     && mv /tmp/linux-amd64/helm /usr/local/bin/helm \
     && chmod +x /usr/local/bin/helm \

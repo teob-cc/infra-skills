@@ -300,13 +300,24 @@ ALLOY_CHART_VERSION="${ALLOY_CHART_VERSION:-1.14.2}"
 # (checked with helm template against the live releases). Grafana 12.4 is the last
 # 12.x minor and is supported until 2027-05-24; Loki 3.6.x still gets security
 # patches. Tag and digest move together; the digest is the multi-arch index.
-GRAFANA_IMAGE_TAG="${GRAFANA_IMAGE_TAG:-12.4.13}"
-GRAFANA_IMAGE_SHA="${GRAFANA_IMAGE_SHA:-41bbc1b5e04416f81891806076db2a2ff60a5d4da5f78d36a88b033a8c199185}"
-LOKI_IMAGE_TAG="${LOKI_IMAGE_TAG:-3.6.19}"
-LOKI_IMAGE_DIGEST="${LOKI_IMAGE_DIGEST:-sha256:0f9cbc340cbe33ee498e654075034336962057db072f57b37f253e14d476443a}"
-LOKI_CANARY_IMAGE_DIGEST="${LOKI_CANARY_IMAGE_DIGEST:-sha256:43f68b496f2cdf49177dfa1136cc962afbf43f45ed34393ec345dab3701b0e88}"
-ALLOY_IMAGE_TAG="${ALLOY_IMAGE_TAG:-v1.21.1}"
-ALLOY_IMAGE_DIGEST="${ALLOY_IMAGE_DIGEST:-sha256:4039c971193053a84e53dd9ed3e7d4561c069256b024631cd3498a353ed7ece8}"
+GRAFANA_IMAGE_TAG="${GRAFANA_IMAGE_TAG:-12.4.17}"
+GRAFANA_IMAGE_SHA="${GRAFANA_IMAGE_SHA:-dd99fc996790aa7d70afa503d81df867f5be799277f5b63386a3e94b6f17181b}"
+LOKI_IMAGE_TAG="${LOKI_IMAGE_TAG:-3.6.23}"
+LOKI_IMAGE_DIGEST="${LOKI_IMAGE_DIGEST:-sha256:2ec89e3d043b0d2a869f3db6747a417869cb9ee28b32904615bedc0f4bca87d8}"
+LOKI_CANARY_IMAGE_DIGEST="${LOKI_CANARY_IMAGE_DIGEST:-sha256:3d98c2b7b81a04824d8bf64738ac9a2b289849cc7152c1dce54172a0ebeea650}"
+ALLOY_IMAGE_TAG="${ALLOY_IMAGE_TAG:-v1.21.3}"
+ALLOY_IMAGE_DIGEST="${ALLOY_IMAGE_DIGEST:-sha256:8ab871206bd2d8f89277f53abffee5f452a293980788d52f85fa183a87a505a4}"
+# Prometheus server and Alertmanager, pinned over the prometheus chart's appVersions
+# (chart 29.27.0 ships Prometheus v3.14.0, out of support since 2026-09-30, and
+# Alertmanager v0.34.0, open to GHSA-w5g2-x24w-p3fq: API v2 accepts cross-origin
+# writes, so a page in a signed-in browser could create silences). The 31.x chart
+# carries both, but is two majors on and changes the bundled exporters; the image
+# override keeps every other rendered field the same. The alertmanager subchart has
+# no digest field, so its digest rides in the tag.
+PROMETHEUS_IMAGE_TAG="${PROMETHEUS_IMAGE_TAG:-v3.17.0}"
+PROMETHEUS_IMAGE_DIGEST="${PROMETHEUS_IMAGE_DIGEST:-sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438}"
+ALERTMANAGER_IMAGE_TAG="${ALERTMANAGER_IMAGE_TAG:-v0.34.2}"
+ALERTMANAGER_IMAGE_DIGEST="${ALERTMANAGER_IMAGE_DIGEST:-sha256:39d8bb3966c694a124428a3a88fbcffd40bd069129ecd47c059f8a3f17c55f3b}"
 
 # Log shipper. Promtail reached end of life on 2026-03-02; Grafana Alloy replaces it.
 # promtail (default) keeps the current DaemonSet. alloy installs the Alloy DaemonSet
@@ -1789,6 +1800,9 @@ ${probe_post_target_lines%$'\n'}
   
   cat > "$prometheus_values" <<EOF
 server:
+  image:
+    tag: ${PROMETHEUS_IMAGE_TAG}
+    digest: ${PROMETHEUS_IMAGE_DIGEST}
   # Stamp every alert with the env it came from. When several envs share one
   # Telegram bot and chat, and the notification templates carry no env, an alert
   # from one env is indistinguishable from another's. Alertmanager attaches this
@@ -2003,6 +2017,8 @@ ${BLACKBOX_SCRAPE_JOB_POST}
 
 alertmanager:
   enabled: true
+  image:
+    tag: ${ALERTMANAGER_IMAGE_TAG}@${ALERTMANAGER_IMAGE_DIGEST}
   persistentVolume:
     enabled: true
     size: ${ALERTMANAGER_STORAGE_SIZE}
