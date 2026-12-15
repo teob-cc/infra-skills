@@ -51,6 +51,7 @@
 #   PRIVATE_IP=10.0.0.2/16           # Private network IP
 #   TAILSCALE_TAG=tag:env-<env>      # the device's tailnet tag (auth key + --advertise-tags);
 #                                    #   unset: the device joins untagged (user-owned), with a warning
+#   K3S_AUDIT_LOG=true               # optional: the Kubernetes API audit log, about 1 GB at most (off by default)
 #   # Optional: private worker mode
 #   # MASTER_PRIVATE_IP=10.0.0.1
 #   # MASTER_HOSTNAME=master.example.domain.tld
@@ -476,8 +477,8 @@ else
 
   # bash sets HOSTNAME to the local machine's name; a tenant worker's env.properties need not set it.
   $TENANT_MODE && unset HOSTNAME
-  # The tailnet tag and the tenant come from this file only, never from the operator's shell.
-  unset TAILSCALE_TAG TENANT
+  # The tailnet tag, the tenant and the audit switch come from this file only, never from the operator's shell.
+  unset TAILSCALE_TAG TENANT K3S_AUDIT_LOG
   # shellcheck disable=SC1090
   source "${ENV_FILE}"
 fi
@@ -534,6 +535,7 @@ else
   # the same name, tagged or not.
   if $SKIP_TAILSCALE; then TAILSCALE_TAG=""; else TAILSCALE_TAG=$(provision::tailscale_tag "${ENV_FILE}") || exit 1; fi
   TS_DEVICE_TAG=""
+  K3S_AUDIT_LOG=$(provision::host_switch K3S_AUDIT_LOG "${ENV_FILE}") || exit 1
 
   # Validate required properties
   REQUIRED=(HOSTNAME PRIVATE_IP)
@@ -2137,6 +2139,15 @@ KUBELET_EOF
 TRAEFIK_EOF
     )
     echo "[postinstall] Wrote Traefik HelmChartConfig (server/manifests/traefik-config.yaml)"
+
+    # Kubernetes API audit log, opt-in (env.properties K3S_AUDIT_LOG). The text comes from
+    # provision::k3s_audit_files_script; step 14b checks that k3s starts with it.
+    if [[ "@K3S_AUDIT_LOG@" == "true" ]]; then
+      (
+@K3S_AUDIT_FILES@
+      )
+      echo "[postinstall] Wrote the API audit policy and its k3s drop-in (config.yaml.d/20-infra-audit.yaml)"
+    fi
   else
     echo "[postinstall] Worker mode detected; skipping k3s server config"
   fi
@@ -2175,6 +2186,26 @@ else
       fi
       sleep 5
     done
+
+    # kube-apiserver does not start with an audit policy or flag it cannot use, and the wait above
+    # ends without a word. An audit log is not worth a cluster that stays down: take it out again,
+    # and say so. tools/doctor.sh (k3s-server) keeps warning while K3S_AUDIT_LOG=true has no effect.
+    K3S_AUDIT_DROP_IN=/etc/rancher/k3s/config.yaml.d/20-infra-audit.yaml
+    if [[ -f "$K3S_AUDIT_DROP_IN" && -d /run/systemd/system ]] && ! kubectl get nodes >/dev/null 2>&1; then
+      echo "[postinstall] ERROR: the k3s API did not come up with the API audit log on; turning the audit log off and restarting k3s"
+      journalctl -u k3s --no-pager -n 400 2>/dev/null | grep -i audit | tail -5 || true
+      mv "$K3S_AUDIT_DROP_IN" /etc/rancher/k3s/20-infra-audit.yaml.failed
+      timeout 300 systemctl restart k3s 2>/dev/null || true
+      for i in {1..24}; do
+        if kubectl get nodes >/dev/null 2>&1; then break; fi
+        sleep 5
+      done
+      if kubectl get nodes >/dev/null 2>&1; then
+        echo "[postinstall] ERROR: k3s runs WITHOUT the API audit log; the drop-in is kept as /etc/rancher/k3s/20-infra-audit.yaml.failed"
+      else
+        echo "[postinstall] ERROR: the k3s API is down without the audit log too, so the cause is something else: journalctl -u k3s"
+      fi
+    fi
 
     echo "[postinstall] Waiting for Traefik service..."
     for i in {1..24}; do
@@ -2236,8 +2267,8 @@ else
   mark_step "15-ufw-enable"
 fi
 
-# Step 16: SSH hardening
-if skip_if_done "16-ssh-hardening" "SSH hardening (disable root login)"; then
+# Step 16: SSH hardening - disable root login, password login and X11 forwarding
+if skip_if_done "16-ssh-hardening" "SSH hardening (keys only, no root login)"; then
   :
 else
   echo "[postinstall] Disabling SSH root login ..."
@@ -2253,8 +2284,18 @@ SSHD_EOF
       echo 'PermitRootLogin no' >> /etc/ssh/sshd_config || true
     fi
   fi
-  if command -v sshd >/dev/null 2>&1; then sshd -t || true; fi
-  if command -v systemctl >/dev/null 2>&1; then
+  # Password login and X11 forwarding off, only once 'admin' has a key sshd accepts. The text comes from
+  # provision::sshd_hardening_script; on any doubt it leaves sshd as it was and fails.
+  if ! (
+@SSHD_HARDENING@
+  ); then
+    echo "[postinstall] WARNING: sshd still accepts what it accepted before (see [sshd-hardening] above)"
+  fi
+  # Never reload a configuration sshd rejects.
+  mkdir -p -m 0755 /run/sshd
+  if command -v sshd >/dev/null 2>&1 && ! sshd -t; then
+    echo "[postinstall] ERROR: sshd rejects its configuration (above); NOT reloading it. Fix it before the next reboot."
+  elif command -v systemctl >/dev/null 2>&1; then
     systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
   fi
   mark_step "16-ssh-hardening"
@@ -2665,6 +2706,13 @@ function tenant::provision(){
     content=${content//@TAILSCALE_AUTHKEY@/}
     content=${content//@TAILSCALE_TAG@/${TAILSCALE_TAG}}
     content=${content//@TRAEFIK_CONFIG_YAML@/}
+    # An agent has no API server, so no audit log; `:` keeps the unused branch valid shell.
+    content=${content//@K3S_AUDIT_LOG@/false}
+    content=${content//@K3S_AUDIT_FILES@/:}
+    # Quoted: bash 5.2 turns an unquoted & of the inserted text into the matched placeholder.
+    local sshd_hardening
+    sshd_hardening=$(provision::sshd_hardening_script admin) || return 1
+    content=${content//@SSHD_HARDENING@/"${sshd_hardening}"}
     info "Running postinstall on ${NODE_NAME} (reboots at the end)..."
     if $DRY_RUN; then
       plan "upload postinstall ($(printf '%s\n' "$content" | wc -l | tr -d ' ') lines, role ${NODE_ROLE}) to admin@${TAILSCALE_IP}:/root/postinstall.sh and run it with sudo; it reboots"
@@ -3508,6 +3556,12 @@ if $PROVISION_SERVER; then
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_TAG@/${TAILSCALE_TAG}}
     TRAEFIK_CONFIG_YAML=$(provision::k3s_traefik_config) || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TRAEFIK_CONFIG_YAML@/${TRAEFIK_CONFIG_YAML}}
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_AUDIT_LOG@/${K3S_AUDIT_LOG}}
+    # Quoted: bash 5.2 turns an unquoted & of the inserted text into the matched placeholder.
+    K3S_AUDIT_FILES=$(provision::k3s_audit_files_script) || exit 1
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_AUDIT_FILES@/"${K3S_AUDIT_FILES}"}
+    SSHD_HARDENING=$(provision::sshd_hardening_script admin) || exit 1
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@SSHD_HARDENING@/"${SSHD_HARDENING}"}
     unset TAILSCALE_AUTHKEY
     provision::xtrace_restore
 

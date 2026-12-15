@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl in tests/host-hardening/run.sh: the context matches the fake env. With
+# $STUB_NODE_ARGS (a JSON array) the API answers and its one server node carries these k3s
+# arguments; without it the API is unreachable. Any write fails the test.
+set -uo pipefail
+args=" $* "
+case "$args" in
+  *" apply "*|*" create "*|*" delete "*|*" patch "*|*" label "*|*" annotate "*|*" scale "*|*" exec "*|*" replace "*)
+    echo "WRITE kubectl $*" >> "${STUB_LOG:?}.writes"; exit 97 ;;
+  *" config current-context "*) echo "stub-${STUB_CONTEXT_ENV:-fake}"; exit 0 ;;
+  *" config view "*) echo "https://stub.invalid:6443"; exit 0 ;;
+esac
+[[ -n "${STUB_NODE_ARGS:-}" ]] || exit 1
+case "$args" in
+  *" get --raw"*) echo ok ;;
+  *" get nodes -l node-role"*" -o json "*)
+    jq -cn --arg a "$STUB_NODE_ARGS" '{items: [{metadata: {name: "n1", annotations: {"k3s.io/node-args": $a}}}]}' ;;
+  *) exit 1 ;;
+esac
