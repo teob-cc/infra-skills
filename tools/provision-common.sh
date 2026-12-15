@@ -305,8 +305,8 @@ provision::load_env() {
   local env_file="${envs_root}/${first_arg}/env.properties"
   if [[ -f "$env_file" ]]; then
     ENV_NAME="$first_arg"
-    # A node's tailnet tag comes from its own file only, never from the operator's shell.
-    unset TAILSCALE_TAG
+    # A node's tailnet tag and its host switches come from its own file only, never from the operator's shell.
+    unset TAILSCALE_TAG UFW_ALLOW_MINECRAFT UFW_ALLOW_WG1 K3S_AUDIT_LOG
     # shellcheck disable=SC1090
     source "$env_file"
     export ENV_NAME
@@ -1907,4 +1907,201 @@ provision::tailscale_key_response_summary() {
       {id, expires, tags: .capabilities.devices.create.tags, message} | with_entries(select(.value != null))
     else empty end' <<<"${1:-}" 2>/dev/null) || s=""
   printf '%s\n' "${s:-(no JSON object, ${#1} bytes)}"
+}
+
+# --- Host defaults -------------------------------------------------------------------------------
+# Shared by provision-hetzner-baremetal.sh and provision-hetzner-cloud.sh, whose postinstall scripts
+# embed what the functions below print, and by the procedure for a server that is already running
+# (provision skill, "Bring an existing host to the defaults"), which pipes the same text over SSH.
+# One source, so a new host and an adjusted old one end up the same.
+
+# An on/off key of env.properties: prints true or false; unset or empty means false. Anything else is
+# an error (returns 1), so `UFW_ALLOW_WG1=yes` stops the run instead of silently meaning "off". Like
+# TAILSCALE_TAG, the caller unsets the key before it sources the file: an exported value never counts.
+# Usage: value=$(provision::host_switch UFW_ALLOW_WG1 [what, for messages]) || exit 1
+provision::host_switch() {
+  local name="$1" what="${2:-env.properties}"
+  local value="${!name:-false}"
+  case "$value" in
+    true|false) printf '%s\n' "$value" ;;
+    *) provision::error "${name} must be true or false; got '${value}' (${what})"; return 1 ;;
+  esac
+}
+
+# Prints a root shell script (bash) that turns off password login and X11 forwarding in sshd.
+# sshd takes the FIRST value it reads for a keyword. Ubuntu's sshd_config includes sshd_config.d/*.conf
+# at its top, in lexical order, so a 99-*.conf loses to a drop-in the image or cloud-init ships
+# (50-cloud-init.conf can say `PasswordAuthentication yes`). Hence the 00- prefix, and hence the check
+# of the values sshd really ends up with (sshd -T) instead of trusting the file.
+# KbdInteractiveAuthentication is off too: with UsePAM it is a second way to log in with a password.
+# No lockout: nothing is written unless LOGIN_USER already has a key that sshd would accept, nothing
+# is reloaded unless `sshd -t` passes and the values are in effect, and otherwise the drop-in goes
+# back to what it was and the script exits 1. Safe to run again. PermitRootLogin is left alone.
+# Tailscale SSH does not pass through sshd, so it is not affected either way.
+# Usage: provision::sshd_hardening_script [LOGIN_USER, default admin]
+provision::sshd_hardening_script() {
+  local user="${1:-admin}"
+  if [[ ! "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    provision::error "sshd_hardening_script: not a user name: '${user}'"; return 1
+  fi
+  printf "login_user='%s'\n" "$user"
+  cat <<'SSHD_HARDENING_SCRIPT'
+drop_in=/etc/ssh/sshd_config.d/00-infra-hardening.conf
+say() { echo "[sshd-hardening] $*"; }
+refuse() { say "ERROR: $*"; say "Nothing changed: password login stays as it was."; exit 1; }
+[ "$(id -u)" = 0 ] || refuse "must run as root"
+sshd_bin=$(command -v sshd || echo /usr/sbin/sshd)
+[ -x "$sshd_bin" ] || refuse "no sshd on this host"
+# sshd -t and -T need this directory; with socket activation it is absent while no sshd runs.
+mkdir -p -m 0755 /run/sshd
+# The configuration as it applies to a login of $login_user (Match blocks included).
+effective() { "$sshd_bin" -T -C "user=$login_user,host=localhost,addr=127.0.0.1" 2>/dev/null; }
+
+# 1. Key login must already work for a user who can log in.
+home=$(getent passwd "$login_user" | cut -d: -f6)
+[ -n "$home" ] || refuse "no user $login_user"
+keys="$home/.ssh/authorized_keys"
+ssh-keygen -l -f "$keys" >/dev/null 2>&1 || refuse "$keys holds no valid public key"
+# cloud-init leaves root a key whose forced command only says "log in as someone else"; a copy is no way in.
+grep -vE '^[^#]*command="' "$keys" | ssh-keygen -l -f - >/dev/null 2>&1 || refuse "every key in $keys has a forced command: no shell login"
+# StrictModes: sshd ignores the file when it, .ssh or the home is writable by others or owned by one.
+for path in "$home" "$home/.ssh" "$keys"; do
+  owner=$(stat -L -c %U "$path"); mode=$(stat -L -c %a "$path")
+  [ "$owner" = "$login_user" ] || [ "$owner" = root ] || refuse "$path belongs to $owner: sshd ignores the key"
+  [ $(( 0$mode & 022 )) -eq 0 ] || refuse "$path is writable by group or others ($mode): sshd ignores the key"
+done
+now=$(effective) || refuse "sshd does not accept its current configuration (see: $sshd_bin -t)"
+grep -qix 'pubkeyauthentication yes' <<<"$now" || refuse "public key login is off in sshd"
+grep -qiE '^authorizedkeysfile (.* )?(\.ssh/authorized_keys|%h/\.ssh/authorized_keys)( |$)' <<<"$now" \
+  || refuse "sshd does not read $keys"
+
+# 2. Write the drop-in, keeping the previous one.
+mkdir -p /etc/ssh/sshd_config.d
+previous=$(mktemp); had=false
+if [ -e "$drop_in" ]; then cp -p "$drop_in" "$previous"; had=true; fi
+put_back() {
+  if $had; then cp -p "$previous" "$drop_in"; else rm -f "$drop_in"; fi
+  rm -f "$previous"
+}
+cat >"$drop_in" <<'SSHD_DROP_IN'
+# Managed by infra-skills (provision::sshd_hardening_script). sshd keeps the first value it reads,
+# so this file must sort before every other drop-in.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+X11Forwarding no
+SSHD_DROP_IN
+chmod 0644 "$drop_in"
+
+# 3. Valid, and in effect? Only then reload.
+if ! problem=$("$sshd_bin" -t 2>&1); then
+  put_back; refuse "sshd rejects the new configuration: $problem"
+fi
+now=$(effective)
+for want in 'passwordauthentication no' 'kbdinteractiveauthentication no' 'x11forwarding no'; do
+  grep -qix "$want" <<<"$now" && continue
+  put_back
+  refuse "'$want' is not in effect: something sshd reads before $drop_in sets it (does /etc/ssh/sshd_config include sshd_config.d/*.conf at its top?)"
+done
+rm -f "$previous"
+# A reload keeps open sessions. An sshd that is not running reads the file when it starts.
+if [ -d /run/systemd/system ]; then
+  for unit in ssh sshd; do
+    if systemctl is-active --quiet "$unit"; then
+      systemctl reload "$unit" || { say "ERROR: systemctl reload $unit failed; the drop-in is in place but not loaded"; exit 1; }
+      break
+    fi
+  done
+fi
+say "Password login and X11 forwarding are off ($drop_in)."
+SSHD_HARDENING_SCRIPT
+}
+
+# The Kubernetes API audit log (env.properties K3S_AUDIT_LOG=true, off by default).
+# Two levels only, None and Metadata: who did what to which object, when and with what result. The
+# policy never records a request or response body, so no Secret, ConfigMap or token content is ever
+# written. Rules are tried in order and the first match wins.
+# What metadata does hold is the request URI: the command line of a `kubectl exec` is part of it.
+# The log is /var/lib/rancher/k3s/server/logs/audit.log, root-only. Its size is capped by the API
+# server itself: 100 MB per file, 9 rotated files, so about 1 GB; files older than 30 days go.
+provision::k3s_audit_policy() {
+  cat <<'AUDIT_POLICY'
+# Managed by infra-skills (provision::k3s_audit_policy). Levels None and Metadata only: a body
+# (Request, RequestResponse) would put Secrets and tokens into the log. The first match wins.
+# The API server does not start with a policy it cannot parse.
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages:
+  - RequestReceived
+rules:
+  # Health checks, metrics and API discovery.
+  - level: None
+    nonResourceURLs: ["/healthz*", "/livez*", "/readyz*", "/metrics*", "/version*", "/openapi*", "/api", "/api/*", "/apis", "/apis/*"]
+  # The kubelets and the control plane read constantly, Secrets included.
+  - level: None
+    userGroups: ["system:nodes"]
+    verbs: ["get", "list", "watch"]
+  - level: None
+    users: ["system:apiserver", "system:kube-controller-manager", "system:kube-scheduler", "system:k3s-controller", "system:k3s-supervisor"]
+    verbs: ["get", "list", "watch"]
+  # Anyone else who reads a Secret, or opens a shell or a tunnel into a pod (some clients use GET).
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["secrets", "pods/exec", "pods/attach", "pods/portforward", "pods/ephemeralcontainers", "nodes/proxy", "pods/proxy", "services/proxy"]
+  # All other reads.
+  - level: None
+    verbs: ["get", "list", "watch"]
+  # Writes that happen all the time and say nothing: leader election, events, "may I" questions.
+  - level: None
+    resources:
+      - group: "coordination.k8s.io"
+        resources: ["leases"]
+      - group: ""
+        resources: ["events"]
+      - group: "events.k8s.io"
+        resources: ["events"]
+      - group: "authentication.k8s.io"
+        resources: ["tokenreviews"]
+      - group: "authorization.k8s.io"
+  # Status updates of the kubelets and the control plane.
+  - level: None
+    userGroups: ["system:nodes", "system:serviceaccounts:kube-system"]
+    resources:
+      - group: ""
+        resources: ["*/status"]
+      - group: "apps"
+        resources: ["*/status"]
+      - group: "batch"
+        resources: ["*/status"]
+      - group: "discovery.k8s.io"
+        resources: ["endpointslices"]
+  # Every other write.
+  - level: Metadata
+AUDIT_POLICY
+}
+
+# Prints a root shell script (bash) that writes the audit policy and the k3s drop-in that turns the
+# log on. It does not (re)start k3s; the log begins with the next start. The drop-in is the switch:
+# without /etc/rancher/k3s/config.yaml.d/20-infra-audit.yaml k3s starts as it did before.
+provision::k3s_audit_files_script() {
+  cat <<'AUDIT_FILES_HEAD'
+umask 077
+mkdir -p /etc/rancher/k3s/config.yaml.d /var/lib/rancher/k3s/server/logs
+chmod 0700 /var/lib/rancher/k3s/server/logs
+cat >/etc/rancher/k3s/audit-policy.yaml <<'AUDIT_POLICY_FILE'
+AUDIT_FILES_HEAD
+  provision::k3s_audit_policy
+  cat <<'AUDIT_FILES_TAIL'
+AUDIT_POLICY_FILE
+cat >/etc/rancher/k3s/config.yaml.d/20-infra-audit.yaml <<'AUDIT_K3S_FILE'
+# Managed by infra-skills (provision::k3s_audit_files_script): the Kubernetes API audit log. Remove this
+# file and restart k3s to turn it off. "+" adds to the kube-apiserver-arg list of config.yaml.
+kube-apiserver-arg+:
+  - "audit-policy-file=/etc/rancher/k3s/audit-policy.yaml"
+  - "audit-log-path=/var/lib/rancher/k3s/server/logs/audit.log"
+  - "audit-log-maxsize=100"
+  - "audit-log-maxbackup=9"
+  - "audit-log-maxage=30"
+AUDIT_K3S_FILE
+AUDIT_FILES_TAIL
 }

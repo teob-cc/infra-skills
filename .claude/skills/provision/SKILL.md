@@ -160,6 +160,72 @@ instead): retag it in the admin console (Edit ACL tags). By hand, `tailscale up`
 non-default flag again, `--advertise-tags=<tag>` included. Test without a tailnet:
 `tests/tailscale-tag/run.sh` (stubs for curl, ssh and the Tailscale CLI).
 
+#### Host defaults: firewall and sshd
+Every postinstall sets these on a new host:
+- **UFW** denies incoming traffic except over Tailscale and the private networks, and 443/tcp. The
+  bare-metal script also opens 80/udp, because the VPN gateway can listen there (`AWG_HOST_PORT=80`).
+  Two more ports are opt-in in env.properties, `true` or `false`, off by default:
+  `UFW_ALLOW_MINECRAFT` (25565/tcp) and `UFW_ALLOW_WG1` (81/udp, a second WireGuard interface).
+  UFW filters what a process on the host listens to. A NodePort or hostPort is forwarded to a pod
+  and passes it by, so do not read a missing UFW rule as "this port is closed".
+- **sshd** takes keys only: `PasswordAuthentication`, `KbdInteractiveAuthentication` (the other way
+  to type a password) and `X11Forwarding` are off, in `/etc/ssh/sshd_config.d/00-infra-hardening.conf`.
+  sshd keeps the first value it reads, so the file must sort before what the image ships. It is
+  written only once `admin` has a key that sshd accepts, and loaded only when `sshd -t` passes and
+  `sshd -T` shows the values in effect; otherwise the postinstall prints a WARNING and sshd stays as it was.
+
+`provision-gpu-host.sh` has a firewall of its own and does not touch sshd.
+
+#### Kubernetes API audit log
+Off by default. `K3S_AUDIT_LOG=true` in env.properties makes a new server record who changed what
+through the API, who read a Secret, and who opened a shell or a tunnel into a pod. Only metadata:
+request and response bodies are never recorded, so no Secret, ConfigMap or token content gets into
+the log. One exception to know: the command line of a `kubectl exec` is part of its URL, so a password
+typed there does end up in it. Other reads, leases, events and the status updates of the control plane
+are left out. The log is `/var/lib/rancher/k3s/server/logs/audit.log`, readable by root only, at most
+100 MB per file and 9 rotated files (**about 1 GB**), no older than 30 days. Loki does not collect it.
+
+The API server does not start with a policy it cannot parse. The postinstall therefore takes the
+setting out again when the API does not come up, and prints an ERROR; `doctor.sh` (check
+`k3s-server`) warns while `K3S_AUDIT_LOG=true` and the API server runs without the log.
+
+To turn it on for a running server, take a window: k3s restarts and the API is away for a minute or
+two, while running pods carry on. Set `K3S_AUDIT_LOG=true` in env.properties, then:
+```bash
+bash -c 'source tools/provision-common.sh; provision::k3s_audit_files_script' | ssh admin@<server> sudo bash -s
+ssh admin@<server> 'sudo timeout 300 systemctl restart k3s; sudo k3s kubectl get --raw /readyz; echo; sudo ls -l /var/lib/rancher/k3s/server/logs'
+```
+`/readyz` must answer `ok` and `audit.log` must be there (right after the restart it can take a
+minute). If not, this turns it off again, and `journalctl -u k3s | grep -i audit` says why:
+```bash
+ssh admin@<server> 'sudo rm /etc/rancher/k3s/config.yaml.d/20-infra-audit.yaml; sudo timeout 300 systemctl restart k3s'
+```
+
+#### Bring an existing host to the defaults
+A postinstall runs once per host, so a host that is already running keeps the rules and the sshd
+settings it was born with. `tools/doctor.sh` (checks `host:server`, `host:<worker>`) looks over SSH
+for the two firewall rules without their switch, and for a pending reboot. Each step is safe to repeat:
+1. **Firewall.** See whether anything uses the ports, then delete the rules. A rule that is already
+   gone gives "Could not delete non-existent rule", which is fine.
+   ```bash
+   ssh admin@<host> "sudo ss -lntup | grep -E ':(25565|81) '; sudo ufw status numbered"
+   ssh admin@<host> 'sudo ufw delete allow 25565/tcp; sudo ufw delete allow 81/udp'
+   ```
+   Undo: `sudo ufw allow 25565/tcp comment minecraft`, `sudo ufw allow 81/udp comment wireguard-wg1`.
+2. **sshd.** Keep one SSH session open until a second, new one has worked.
+   ```bash
+   bash -c 'source tools/provision-common.sh; provision::sshd_hardening_script admin' | ssh admin@<host> sudo bash -s
+   ssh -o ControlPath=none admin@<host> true && echo "key login works"
+   ssh -o ControlPath=none -o PubkeyAuthentication=no -o BatchMode=yes admin@<host> true   # must say: Permission denied (publickey)
+   ```
+   The argument is the user whose key is checked first. The script changes nothing and exits 1 when
+   that key would not work. Undo: remove `/etc/ssh/sshd_config.d/00-infra-hardening.conf` and
+   `sudo systemctl reload ssh`. Over Tailscale SSH the last command proves nothing, because that
+   does not go through sshd: use `sudo sshd -T | grep -iE 'passwordauth|kbdinteractive|x11forwarding'`.
+3. **Reboot**, if doctor says one is pending: in a window, one host at a time.
+
+Tests: `tests/host-hardening/run.sh` (no server needed).
+
 Both options write `envs/<env>/kubeconfig.yaml` with the Tailscale IP as the API server address,
 and save an encrypted copy to `envs/<env>/secrets.sops/kubeconfig` (commit it). The plaintext
 file is gitignored; in a fresh clone run `tools/sops/kubeconfig.sh restore <env>`.

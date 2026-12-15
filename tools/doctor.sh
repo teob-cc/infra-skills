@@ -8,15 +8,17 @@ set -uo pipefail
 # doctor — read-only health & drift diagnosis for a Sovereign Stack environment
 # ============================================================================
 # Runs entirely against your own cluster with your own kubeconfig. It NEVER
-# mutates anything (only `kubectl get`, `helm list/get`, `openssl x509` and
-# anonymous HTTPS GETs), needs NO hosted control plane, and every check is
+# mutates anything (only `kubectl get`, `helm list/get`, `openssl x509`,
+# anonymous HTTPS GETs, and over SSH on each node: is a reboot pending, and
+# `ufw show added`), needs NO hosted control plane, and every check is
 # independently guarded so a missing capability degrades to SKIP rather than an
 # error.
 #
 # It reports drift and risk — cluster health, certificate expiry, config drift,
 # backups & restore-test evidence, releases-behind, image scanning, hardening
 # defaults (ArgoCD/Harbor version pins, ArgoCD admin account, private Harbor
-# projects, pgweb NetworkPolicy), tailnet tags of the env's nodes — and prints a
+# projects, pgweb NetworkPolicy), tailnet tags of the env's nodes, nodes waiting
+# for a reboot and firewall rules nobody asked for — and prints a
 # remedy path. The remedies you can act on yourself are free; the managed,
 # orchestrated form of the same remedies is the commercial control plane (see
 # pragmasoft.nl).
@@ -27,6 +29,11 @@ set -uo pipefail
 #   --json     emit findings as a JSON array (for an agent to consume)
 #   --strict   exit non-zero if any check is WARN or CRIT (for CI gating; INFO,
 #              e.g. an entity scope that is down between runs, does not count)
+#
+# The node checks use the SSH access you already have: user admin, then root, to
+# the Tailscale IP of the node's env.properties, else its EXTERNAL_IP, with a host
+# key you have accepted before. NODE_SSH_USER overrides the user, NODE_SSH_HOST the
+# server's address. A node that does not answer is reported as "not checked".
 #
 # Exit code: 0 normally (diagnosis is informational); with --strict, 1 if any
 # WARN/CRIT finding.
@@ -621,11 +628,14 @@ check_k3s_server() {
   else
     issues+=("no HSTS on websecure")
   fi
+  if [[ "${K3S_AUDIT_LOG:-false}" == "true" ]] && ! grep -q 'audit-log-path=' <<<"$args"; then
+    issues+=("K3S_AUDIT_LOG=true, but the API server runs without an audit log")
+  fi
   if [[ ${#issues[@]} -gt 0 ]]; then
     local joined
     joined="$(printf "%s; " "${issues[@]}")"
     record "k3s-server" "WARN" "${joined%; }" \
-      "new servers get both from the provisioners; for a running one see the provision skill, \"k3s server defaults\""
+      "new servers get these from the provisioners; for a running one see the provision skill, \"k3s server defaults\" and \"Kubernetes API audit log\""
   else
     record "k3s-server" "OK" "Secrets encrypted at rest; Traefik redirects to HTTPS and sends HSTS" ""
   fi
@@ -693,6 +703,103 @@ check_scopes() {
   done
 }
 
+# --- Check: the hosts themselves -------------------------------------------
+# What the API does not show: a pending reboot (unattended-upgrades installs kernels, it does not
+# start them) and the firewall rules of hosts provisioned before those ports became opt-in. A
+# postinstall runs once, so a running host keeps its old rules until someone deletes them.
+# shellcheck disable=SC2016  # the host expands it
+HOST_PROBE='
+s=""; [ "$(id -u)" = 0 ] || s="sudo -n"
+echo "probe begin"
+echo "kernel $(uname -r)"
+if [ -e /var/run/reboot-required ]; then echo "reboot $(stat -L -c %Y /var/run/reboot-required)"; fi
+if [ ! -x /usr/sbin/ufw ]; then echo "ufw absent"
+elif rules=$($s /usr/sbin/ufw show added 2>/dev/null); then echo "ufw read"; printf "%s\n" "$rules"
+else echo "ufw denied"; fi
+echo "probe end"
+'
+
+# ConnectTimeout does not bound a connection that opens and then says nothing.
+ssh_deadline() { # <seconds> <cmd...>
+  if command -v timeout >/dev/null 2>&1; then timeout "$@"
+  else perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; fi
+}
+
+# Runs HOST_PROBE on a node. Prints its output, or on failure the reason, and returns 1.
+# StrictHostKeyChecking=yes and UpdateHostKeys=no: not even your known_hosts is written.
+probe_host() { # <address>
+  local address="$1" user out users=(admin root)
+  [[ -n "${NODE_SSH_USER:-}" ]] && users=("$NODE_SSH_USER")
+  for user in "${users[@]}"; do
+    out="$(ssh_deadline 25 ssh -n -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes \
+      -o UpdateHostKeys=no -o ControlPath=none -o LogLevel=ERROR "${user}@${address}" "$HOST_PROBE" 2>&1)"
+    if [[ "$out" == *"probe begin"*"probe end"* ]]; then printf '%s\n' "$out"; return 0; fi
+    # Another user only helps when this one was refused.
+    [[ "$out" == *"Permission denied"* ]] || break
+  done
+  out="$(grep -v '^[[:space:]]*$' <<<"$out" | tail -1)"
+  printf '%s\n' "${out:-no answer from ssh}"
+  return 1
+}
+
+check_hosts() {
+  local root props label name address out issues remedies ts days kernel
+  root="$(provision::envs_root)/${ENV_NAME}"
+  for props in "$root/env.properties" "$root"/*/env.properties; do
+    [[ -f "$props" ]] || continue
+    if [[ "$props" == "$root/env.properties" ]]; then label="server"; else label="$(basename "$(dirname "$props")")"; fi
+    name="host:${label}"
+    address="$(ts_node_address "$props")"; address="${address%% *}"
+    # shellcheck disable=SC1090
+    [[ -n "$address" ]] || address="$(unset EXTERNAL_IP; source "$props" >/dev/null 2>&1; printf '%s' "${EXTERNAL_IP:-}")"
+    [[ "$label" == "server" ]] && address="${NODE_SSH_HOST:-$address}"
+    if [[ -z "$address" ]]; then
+      record "$name" "SKIP" "not checked: no Tailscale IP or EXTERNAL_IP in its env.properties" ""; continue
+    fi
+    command -v ssh >/dev/null 2>&1 || { record "$name" "SKIP" "not checked: ssh not available" ""; continue; }
+    if ! out="$(probe_host "$address")"; then
+      record "$name" "UNKN" "reboot and firewall not checked over SSH (${address}): ${out}" \
+        "needs key login as admin or root (NODE_SSH_USER, NODE_SSH_HOST) and a host key you have accepted; a node that is off is fine"
+      continue
+    fi
+    issues=(); remedies=()
+    kernel="$(awk '$1 == "kernel" {print $2; exit}' <<<"$out")"
+    ts="$(awk '$1 == "reboot" {print $2; exit}' <<<"$out")"
+    if [[ "$ts" =~ ^[0-9]+$ ]]; then
+      days=$(( ($(date +%s) - ts) / 86400 ))
+      issues+=("waits for a reboot (asked for ${days} day(s) ago; runs kernel ${kernel})")
+      remedies+=("reboot it in a maintenance window")
+    fi
+    if grep -q '^ufw read$' <<<"$out"; then
+      stale_rule "$props" "$out" 25565/tcp UFW_ALLOW_MINECRAFT
+      stale_rule "$props" "$out" 81/udp UFW_ALLOW_WG1
+    fi
+    if [[ ${#issues[@]} -gt 0 ]]; then
+      local joined how
+      joined="$(printf "%s; " "${issues[@]}")"; how="$(printf "%s; " "${remedies[@]}")"
+      grep -q '^ufw denied$' <<<"$out" && joined+="firewall rules not checked (needs passwordless sudo); "
+      record "$name" "WARN" "${joined%; }" "${how%; } (provision skill, \"Bring an existing host to the defaults\")"
+    elif grep -q '^ufw read$' <<<"$out"; then
+      record "$name" "OK" "no reboot pending; no leftover firewall rules" ""
+    elif grep -q '^ufw absent$' <<<"$out"; then
+      record "$name" "OK" "no reboot pending; firewall rules not checked (no ufw on this host)" ""
+    else
+      record "$name" "UNKN" "no reboot pending; firewall rules not checked (needs passwordless sudo)" ""
+    fi
+  done
+}
+
+# Adds to issues/remedies of check_hosts when UFW lets a port in that the node's env.properties does not ask for.
+stale_rule() { # <env.properties> <probe output> <port/proto> <switch>
+  local wanted
+  # shellcheck disable=SC1090
+  wanted="$(unset "$4"; source "$1" >/dev/null 2>&1; printf '%s' "${!4:-false}")"
+  [[ "$wanted" == "true" ]] && return
+  grep -qE "^ufw allow ${3}( |\$)" <<<"$2" || return
+  issues+=("UFW allows ${3} but ${4} is not true")
+  remedies+=("if nothing listens there (ss -lntu): ufw delete allow ${3}; else set ${4}=true")
+}
+
 # --- Run all checks --------------------------------------------------------
 check_cluster
 check_pods
@@ -709,6 +816,7 @@ check_floating_images
 check_hardening
 check_harbor_privacy
 check_k3s_server
+check_hosts
 check_scopes
 
 # --- Output ----------------------------------------------------------------

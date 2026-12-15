@@ -66,6 +66,11 @@ ACME_EMAIL=<acme-email>
 # Optional — pin the k3s version the provisioners install on servers and agents (default: the stable
 # channel of the day). Pin it for a reprovision, to the version a sibling env runs well:
 # K3S_VERSION=v1.36.4+k3s1
+# Optional — host switches, true or false, off by default (provision skill, "Host defaults" and "Kubernetes API
+# audit log"): two extra firewall ports on bare-metal, and the API audit log (about 1 GB of disk at most):
+# UFW_ALLOW_MINECRAFT=true   # 25565/tcp
+# UFW_ALLOW_WG1=true         # 81/udp
+# K3S_AUDIT_LOG=true
 # Optional — Hetzner image name prefix for bare-metal (default Ubuntu-2404-noble):
 # BASE_OS_IMAGE=Ubuntu-2604-resolute
 # Optional — CI runner pod sizing (defaults fit JVM builds on a 64 GiB node; two runners):

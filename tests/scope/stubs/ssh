@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stand-in for ssh in tests/scope/run.sh: no host is contacted, every host is unreachable.
+echo "ssh: stub, no host is contacted" >&2
+exit 255
