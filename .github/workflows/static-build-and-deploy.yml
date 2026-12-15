@@ -129,7 +129,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Show user
-        run: id && ls -la /var/run/docker.sock && env
+        run: id && ls -la /var/run/docker.sock
 
       - name: Log in to Harbor
         run: |
@@ -278,6 +278,10 @@ jobs:
         shell: bash
         run: |
           echo "app_id=$GITHUB_APP_ID" >> "$GITHUB_OUTPUT"
+          # Mask every line of the private key so it never appears in logs
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::add-mask::$line"
+          done <<< "$GITHUB_APP_PRIVATE_KEY"
           {
             echo "private_key<<EOF"
             printf '%s\n' "$GITHUB_APP_PRIVATE_KEY"

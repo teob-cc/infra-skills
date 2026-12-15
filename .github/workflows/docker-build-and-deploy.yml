@@ -256,6 +256,10 @@ jobs:
         shell: bash
         run: |
           echo "app_id=$GITHUB_APP_ID" >> "$GITHUB_OUTPUT"
+          # Mask every line of the private key so it never appears in logs
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::add-mask::$line"
+          done <<< "$GITHUB_APP_PRIVATE_KEY"
           {
             echo "private_key<<EOF"
             printf '%s\n' "$GITHUB_APP_PRIVATE_KEY"
