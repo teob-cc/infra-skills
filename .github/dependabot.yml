@@ -1,0 +1,20 @@
+# Keeps the commit pins in .github/workflows current. Dependabot moves the SHA and the
+# trailing version comment together.
+#
+# OFF by default: a limit of 0 disables version updates. To turn it on, raise the limit.
+# Review these pull requests like code: the reusable workflows here are called at @main,
+# so a merge changes the CI of every caller at once.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    # Let a new release age before proposing it, so a compromised one can be caught first.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
