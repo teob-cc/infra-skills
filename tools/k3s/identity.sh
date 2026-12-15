@@ -193,7 +193,7 @@ provision_cert_manager() {
       -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/.*://; s/@.*//')
     if [[ -n "$running_cm" && "$running_cm" != "$CERT_MANAGER_CHART_VERSION" ]]; then
       warn "cert-manager ${running_cm} runs; the pin is ${CERT_MANAGER_CHART_VERSION}. Not upgraded here: run" \
-        "helm upgrade cert-manager jetstack/cert-manager -n ${NAMESPACE_CERT_MANAGER} --version ${CERT_MANAGER_CHART_VERSION} --reuse-values"
+        "helm upgrade cert-manager jetstack/cert-manager -n ${NAMESPACE_CERT_MANAGER} --version ${CERT_MANAGER_CHART_VERSION} --reset-then-reuse-values"
     fi
 
     # Verify ClusterIssuer exists
