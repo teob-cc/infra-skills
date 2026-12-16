@@ -227,7 +227,17 @@ for the two firewall rules without their switch, and for a pending reboot. Each 
    that key would not work. Undo: remove `/etc/ssh/sshd_config.d/00-infra-hardening.conf` and
    `sudo systemctl reload ssh`. Over Tailscale SSH the last command proves nothing, because that
    does not go through sshd: use `sudo sshd -T | grep -iE 'passwordauth|kbdinteractive|x11forwarding'`.
-3. **Reboot**, if doctor says one is pending: in a window, one host at a time.
+3. **NodePorts.** Every Service of type NodePort or LoadBalancer answers on the public address whatever
+   `ufw status` says: Kubernetes redirects the port before UFW sees the packet. This closes 30000-32767
+   on the interface of the default route; Tailscale, VLAN and private networks keep them, and ingress on
+   443 is not affected. A pod's `hostPort` outside that range is still public.
+   ```bash
+   bash -c 'source tools/provision-common.sh; provision::nodeport_guard_script' | ssh admin@<host> sudo bash -s
+   ssh admin@<host> sudo nft list table inet infra_nodeports   # the counter shows what was dropped
+   ```
+   Undo: `sudo systemctl disable --now infra-nodeport-guard`. Do not enable Ubuntu's `nftables.service`:
+   its default configuration flushes the rules of k3s and UFW.
+4. **Reboot**, if doctor says one is pending: in a window, one host at a time.
 
 Tests: `tests/host-hardening/run.sh` (no server needed).
 
