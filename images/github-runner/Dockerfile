@@ -27,6 +27,11 @@ FROM summerwind/actions-runner:v2.336.0-ubuntu-24.04@sha256:ac52790f2737b2ef1be9
 
 USER root
 
+# The build keeps a layer cache between runs, so without a change here the apt layers below are
+# reused and a rebuild ships the OS packages of the previous one. Set this to the day of the
+# rebuild to fetch current packages.
+ARG OS_PACKAGES_DATE=2026-12-16
+
 # Install base dependencies
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     curl \
