@@ -1459,14 +1459,11 @@ validate_deployment() {
   if [[ "$SKIP_DEX" != "true" ]]; then
     info "Validating Dex SSO..."
     
-    # Check Dex pods
-    local dex_ready
-    dex_ready=$(kubectl -n "$NAMESPACE_SSO" get pods -l app=dex -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "")
-    
-    if [[ "$dex_ready" == "True" ]]; then
-      info "  ✓ Dex pod is Ready"
+    # Check the Dex Deployment (no pod label needed, holds for any replica count)
+    if kubectl -n "$NAMESPACE_SSO" rollout status deploy/dex --timeout=120s >/dev/null 2>&1; then
+      info "  ✓ Dex is ready"
     else
-      warn "  ✗ Dex pod status: ${dex_ready:-Not Found}"
+      warn "  ✗ Dex not ready after 120s (kubectl -n ${NAMESPACE_SSO} get pods -l app.kubernetes.io/name=dex)"
       validation_failed=true
     fi
     

@@ -179,7 +179,14 @@ Every postinstall sets these on a new host:
   written only once `admin` has a key that sshd accepts, and loaded only when `sshd -t` passes and
   `sshd -T` shows the values in effect; otherwise the postinstall prints a WARNING and sshd stays as it was.
 
-`provision-gpu-host.sh` has a firewall of its own and does not touch sshd.
+`provision-gpu-host.sh` (a GPU box, often on a LAN) sets the same sshd defaults, for the user it logs
+in as, and a firewall of its own: SSH over Tailscale only. A new host has 22/tcp open on every
+interface until the script has logged in over Tailscale from your machine; it then deletes that rule.
+Without that login the rule stays, and the script prints how to close it. `UFW_ALLOW_SSH_FROM` in the
+worker's env.properties keeps SSH open to more networks, e.g. the LAN (`192.0.2.0/24`, several
+separated by spaces or commas). A re-run uses `VLAN_IP` when `EXTERNAL_IP` no longer answers; it never
+removes a network you take out of `UFW_ALLOW_SSH_FROM`, so delete that rule on the host.
+Test without a host: `tests/gpu-host/run.sh`.
 
 #### Kubernetes API audit log
 Off by default. `K3S_AUDIT_LOG=true` in env.properties makes a new server record who changed what

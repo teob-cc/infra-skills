@@ -158,13 +158,11 @@ validate_prerequisites() {
     err "Dex deployment not found in ${NAMESPACE_SSO}. Run identity.sh first."
     validation_failed=true
   else
-    local dex_ready
-    dex_ready=$(kubectl -n "$NAMESPACE_SSO" get pods -l app=dex -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "")
-    
-    if [[ "$dex_ready" == "True" ]]; then
+    # The Deployment says when it is ready; that needs no pod label and holds for any replica count.
+    if kubectl -n "$NAMESPACE_SSO" rollout status deploy/dex --timeout=60s >/dev/null 2>&1; then
       info "  ✓ Dex is running and ready"
     else
-      warn "  ⚠ Dex pod exists but may not be ready (status: ${dex_ready})"
+      warn "  ⚠ Dex is deployed but not ready (kubectl -n ${NAMESPACE_SSO} get pods -l app.kubernetes.io/name=dex)"
     fi
   fi
   
@@ -386,8 +384,8 @@ provision_argocd() {
   {
     # NetworkPolicies (INFRA-214). Chart 10.x turns global.networkPolicy.create on by default,
     # and its argocd-server policy is always `ingress: [{}]`: it admits every source, past the
-    # default deny of network-policies.sh and past Pomerium (a tenant node reached
-    # argocd-server:8080 directly on test, 2026-11-21). Each component's template creates its
+    # default deny of network-policies.sh and past Pomerium, so any pod or node of the cluster
+    # could reach argocd-server:8080 directly. Each component's template creates its
     # policy when its own flag OR the global one is set, so the global flag stays off, every
     # component except the server gets its own policy back (ARGOCD_NETWORK_POLICIES), and
     # argocd-server is left to network-policies.sh (same namespace, Traefik, Pomerium,
@@ -466,13 +464,6 @@ configs:
 repoServer:
   networkPolicy:
     create: ${ARGOCD_NETWORK_POLICIES}
-  env:
-    - name: ARGOCD_GIT_USE_SSH_AGENT
-      value: "false"
-    - name: GIT_SSH_COMMAND
-      value: "ssh -o IdentityAgent=none -o IdentitiesOnly=yes"
-
-applicationController:
   env:
     - name: ARGOCD_GIT_USE_SSH_AGENT
       value: "false"
@@ -754,13 +745,13 @@ validate_deployment() {
   # Validate Argo CD pods
   info "Validating Argo CD deployment..."
   
-  local argocd_server_ready
-  argocd_server_ready=$(kubectl -n "$NAMESPACE_ARGOCD" get pods -l app.kubernetes.io/name=argocd-server -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "")
-  
-  if [[ "$argocd_server_ready" == "True" ]]; then
-    info "  ✓ Argo CD server pod is Ready"
+  # A bounded wait on the rollout, not one look at the pods: the server was restarted above, and
+  # while the old pod terminates (or with more than one replica) the pod list holds several
+  # Ready conditions.
+  if kubectl -n "$NAMESPACE_ARGOCD" rollout status deploy/argocd-server --timeout=120s >/dev/null 2>&1; then
+    info "  ✓ Argo CD server is ready"
   else
-    warn "  ✗ Argo CD server pod not ready (status: ${argocd_server_ready})"
+    warn "  ✗ Argo CD server not ready after 120s (kubectl -n ${NAMESPACE_ARGOCD} get pods -l app.kubernetes.io/name=argocd-server)"
     validation_failed=true
   fi
   

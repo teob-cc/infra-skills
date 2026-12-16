@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Stand-in for ssh in tests/gpu-host/run.sh: no host is contacted. The host is the directory
+# $STUB_HOST (ufw state, see remote/ufw). A connection comes from the LAN (192.0.2.0/24) to
+# 192.0.2.20 or over the tailnet to 100.100.0.2, and gets through only when the host's firewall
+# admits it, so a lockout shows as a lockout.
+#   STUB_TAILNET  up (default) | down | hang (login waits, as in Tailscale SSH check mode) | other (another host answers)
+#   STUB_SSHD_RC  exit code of the sshd hardening script (default 0)
+set -uo pipefail
+cmd="${*: -1}"; target="${*: -2:1}"; addr="${target#*@}"
+S=${STUB_HOST:?}
+rule() { grep -qE "$1" "$S/rules"; }
+on() { [[ -e "$S/on" && "$(cat "$S/default")" == deny ]]; }
+machine=this-host
+case "$addr" in
+  192.0.2.20)
+    if on && ! rule '^ufw allow 22/tcp( |$)' && ! rule '^ufw allow from 192\.0\.2\.0/24 to any port 22 proto tcp'; then exit 255; fi ;;
+  100.100.0.2)
+    case "${STUB_TAILNET:-up}" in
+      down) exit 255 ;;
+      hang) exec /bin/sleep 60 ;;
+      other) machine=another-host ;;
+    esac
+    if on && ! rule '^ufw allow in on tailscale0'; then exit 255; fi ;;
+  *) echo "ssh stub: unexpected address $addr" >&2; exit 255 ;;
+esac
+case "$cmd" in
+  *BackendState*) echo "${STUB_TS_STATE-Running}" ;;
+  *"tailscale status --peers=false --json"*) echo '{"Self":{"Tags":["tag:gpu-worker"]}}' ;;
+  *"tailscale ip -4"*) [[ "${STUB_TS_STATE-Running}" == Running ]] && echo 100.100.0.2 ;;
+  *"cat /etc/machine-id"*) echo "login $target" >> "$S/events"; echo "$machine" ;;
+  "sudo bash -s")
+    script=$(cat)
+    case "$script" in
+      *00-infra-hardening.conf*)
+        echo "sshd-hardening $(head -1 <<<"$script")" >> "$S/events"; exit "${STUB_SSHD_RC:-0}" ;;
+      *ufw*) PATH="$(cd "$(dirname "$0")/../remote" && pwd):$PATH" bash -s <<<"$script" ;;
+      *) echo "ssh stub: unexpected script" >&2; exit 1 ;;
+    esac ;;
+  true) ;;
+  *) echo "ssh stub: unexpected command: $cmd" >&2; exit 1 ;;
+esac
