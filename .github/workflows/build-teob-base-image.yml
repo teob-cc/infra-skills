@@ -98,10 +98,11 @@ jobs:
 
       - name: Set Harbor registry URL
         id: harbor
+        env:
+          HARBOR_REGISTRY: ${{ inputs.harbor_registry || format('harbor.{0}', inputs.base_domain || vars.BASE_DOMAIN) }}
         run: |
           # Explicit harbor_registry input wins; otherwise derive harbor.<base_domain>
           # (base_domain input on dispatch, BASE_DOMAIN variable on push).
-          HARBOR_REGISTRY="${{ inputs.harbor_registry || format('harbor.{0}', inputs.base_domain || vars.BASE_DOMAIN) }}"
           if [ "$HARBOR_REGISTRY" = "harbor." ]; then
             echo "No base_domain input and no BASE_DOMAIN repository variable set" >&2
             exit 1
@@ -121,10 +122,11 @@ jobs:
 
       - name: Compute tags
         id: meta
+        env:
+          IMAGE_REGISTRY: ${{ steps.harbor.outputs.registry }}
         run: |
           set -euo pipefail
-          IMAGE_REGISTRY="${{ steps.harbor.outputs.registry }}"
-          IMAGE_REPO="${{ env.HARBOR_PROJECT }}/${{ env.IMAGE_NAME }}"
+          IMAGE_REPO="${HARBOR_PROJECT}/${IMAGE_NAME}"
           SHA_TAG=${GITHUB_SHA::12}
           DATE_TAG=$(date -u +%Y%m%d)
 
@@ -162,8 +164,11 @@ jobs:
           fi
 
       - name: Show pushed tags
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          echo "Pushed to: ${{ steps.meta.outputs.image }}"
+          echo "Pushed to: ${IMAGE}"
           echo "Tags:"
-          IFS=',' read -ra T <<< "${{ steps.meta.outputs.tags }}"
+          IFS=',' read -ra T <<< "$IMAGE_TAGS"
           for t in "${T[@]}"; do echo " - $t"; done

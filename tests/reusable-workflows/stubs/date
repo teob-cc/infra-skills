@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# A fixed clock, so that versions and tags can be compared.
+case "$*" in
+  "-u +%Y%m") echo 202601 ;;
+  "-u +%d") echo 02 ;;
+  "-u +%Y%m%d") echo 20260102 ;;
+  *) echo 2026-01-02T03:04:05+00:00 ;;
+esac
