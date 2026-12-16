@@ -21,6 +21,7 @@
 #   intended via Tailscale when enabled. Further ports are opt-in in env.properties: UFW_ALLOW_MINECRAFT=true (25565/tcp),
 #   UFW_ALLOW_WG1=true (81/udp, a second WireGuard interface).
 # - sshd takes keys only: password login and X11 forwarding are turned off (provision::sshd_hardening_script).
+# - The NodePort range (30000-32767) is closed on the uplink, which UFW cannot do (provision::nodeport_guard_script).
 # - K3S_AUDIT_LOG=true in env.properties turns on the Kubernetes API audit log (about 1 GB at most); off by default.
 # - NIC for VLAN link is auto-detected on the remote as the default route's iface.
 # - You can override with REMOTE_IFACE via env.properties if desired.
@@ -1261,7 +1262,7 @@ else
   echo "[postinstall] Installing base packages (kernel, locales, tools) ..."
   OS_RELEASE=$(. /etc/os-release && echo "${VERSION_ID:-24.04}")
   apt install -y --install-recommends "linux-generic-hwe-${OS_RELEASE}" \
-    locales ufw git vlan binutils make \
+    locales ufw nftables git vlan binutils make \
     libcurl4-openssl-dev libsqlite3-dev curl \
     apt-transport-https gnupg2 sudo kubetail tailscale
   mark_step "02-apt-update-packages"
@@ -1902,6 +1903,18 @@ else
     echo "[postinstall] To enable UFW after Tailscale is working: sudo ufw --force enable"
   fi
   mark_step "15-ufw-enable"
+fi
+
+# Step 15a: Close the NodePort range on the uplink. UFW cannot: Kubernetes redirects those ports before
+# UFW sees them. The text comes from provision::nodeport_guard_script.
+if skip_if_done "15a-nodeport-guard" "NodePort range closed on the uplink"; then
+  :
+elif (
+@NODEPORT_GUARD@
+); then
+  mark_step "15a-nodeport-guard"
+else
+  echo "[postinstall] WARNING: NodePorts answer on the public address (see [nodeport-guard] above)"
 fi
 
 # Step 16: SSH hardening - disable root login, password login and X11 forwarding
@@ -2901,6 +2914,8 @@ if $RUN_FOLLOWUP; then
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_AUDIT_FILES@/"${K3S_AUDIT_FILES}"}
     SSHD_HARDENING=$(provision::sshd_hardening_script admin) || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@SSHD_HARDENING@/"${SSHD_HARDENING}"}
+    NODEPORT_GUARD=$(provision::nodeport_guard_script) || exit 1
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@NODEPORT_GUARD@/"${NODEPORT_GUARD}"}
     unset TAILSCALE_AUTHKEY
     provision::xtrace_restore
 

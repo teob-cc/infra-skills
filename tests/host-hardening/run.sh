@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the host defaults of the provisioners (INFRA-285, INFRA-287): firewall ports that are opt-in,
+# Checks the host defaults of the provisioners (INFRA-285, INFRA-286, INFRA-287): firewall ports that are opt-in,
 # sshd without password login, the optional Kubernetes API audit log, and doctor's look at the hosts.
 # Nothing leaves the machine and nothing is changed on it: ssh, kubectl, helm and curl are stand-ins
 # (stubs/), the sshd script runs against a fake root directory with a stand-in sshd, and the
@@ -13,6 +13,7 @@
 #   4. the API audit log: files written only when asked for, levels None and Metadata only, size caps,
 #      and step 14b takes the setting out again when the API does not come up, and only then;
 #   5. the sshd script: what it writes, and every case in which it must change nothing;
+#      and the NodePort guard: its rule, its unit, and the cases it refuses;
 #   6. tools/doctor.sh: pending reboot, leftover rules, switches, unreachable hosts; only reads;
 #   7. shellcheck of the generated scripts, the stubs and this file (when installed).
 #
@@ -114,6 +115,7 @@ render "$CLOUD" "" "" true > "$WORK/cloud-audit.sh"
 render "$CLOUD" "" "" "" tenant > "$WORK/tenant.sh"
 provision::sshd_hardening_script admin > "$WORK/sshd.sh"
 provision::k3s_audit_files_script > "$WORK/audit.sh"
+provision::nodeport_guard_script > "$WORK/guard.sh"
 within() { # <file> <text file>: the text is in the file as one block, unchanged
   local a b; a="$(cat "$1")"; b="$(cat "$2")"
   [[ "$a" == *"$b"* ]]
@@ -125,6 +127,7 @@ for r in bm-default bm-all cloud-default cloud-audit tenant; do
   check "$r: no placeholder left (${left:-none})" [ -z "$left" ]
   check "$r: parses (bash -n)" bash -n "$WORK/$r.sh"
   check "$r: holds the sshd script unchanged" within "$WORK/$r.sh" "$WORK/sshd.sh"
+  check "$r: holds the NodePort guard unchanged" within "$WORK/$r.sh" "$WORK/guard.sh"
 done
 for r in bm-default bm-all cloud-default cloud-audit; do
   check "$r: holds the audit files unchanged" within "$WORK/$r.sh" "$WORK/audit.sh"
@@ -322,6 +325,42 @@ for r in bm-default cloud-default; do
   done
 done
 
+# --- 5a. NodePort guard -------------------------------------------------------------------------
+echo "== 5a. NodePort guard"
+# The script runs against a fake root directory with a stand-in ip, nft and systemctl. The rules
+# themselves need a kernel; what is checked here is their text and every case that must change nothing.
+guard() { # <name> <output of ip -4 route> [ip -6 route] -> $out, $rc, files in $g
+  g="$WORK/g-$1"; mkdir -p "$g/etc/systemd/system" "$g/bin"; : > "$g/calls"; rc=0
+  printf '#!/bin/sh\n[ -e "%s/nft-rejects" ] && [ "$1" = -c ] && { echo "syntax error"; exit 1; }\necho "nft $*" >> "%s/calls"\n' "$g" "$g" > "$g/bin/nft"
+  chmod +x "$g/bin/nft"
+  sed -e "s#/etc/infra-nodeport-guard#$g/etc/infra-nodeport-guard#g" -e "s#/etc/systemd/system#$g/etc/systemd/system#g" "$WORK/guard.sh" > "$g/guard.sh"
+  out="$(G="$g" R4="$2" R6="${3:-}" PATH="$g/bin:$PATH" bash -c '
+    id(){ echo "${FAKE_UID:-0}"; }; ip(){ if [ "$1" = -4 ]; then echo "$R4"; else echo "$R6"; fi; }
+    systemctl(){ echo "systemctl $*" >> "$G/calls"; [ ! -e "$G/unit-fails" ] || [ "$1" != restart ]; }
+    source "$G/guard.sh"' 2>&1)" || rc=$?
+}
+untouched() { [[ "$rc" != 0 && ! -e "$g/etc/infra-nodeport-guard.nft" && ! -e "$g/etc/systemd/system/infra-nodeport-guard.service" ]] && ! grep -q systemctl "$g/calls"; }
+guard plain "default via 192.0.2.1 dev enp1s0 proto static onlink" "default via fe80::1 dev enp1s0 metric 1024 pref medium"
+check "one uplink: exit 0" [ "$rc" = 0 ]
+check "drops new TCP and UDP connections to the range, on the uplink only" grep -qxF \
+  '    iifname { "enp1s0" } ct state new meta l4proto { tcp, udp } th dport 30000-32767 counter drop' "$g/etc/infra-nodeport-guard.nft"
+check "before the redirect of kube-proxy (nat, priority -100)" grep -q 'hook prerouting priority mangle' "$g/etc/infra-nodeport-guard.nft"
+check "never flushes the ruleset of others" bash -c '! grep -rq "flush" "$1/etc"' _ "$g"
+check "unit: starts before the network, without a cycle through sysinit" \
+  bash -c 'grep -qx "DefaultDependencies=no" "$1" && grep -q "^Before=network-pre.target" "$1"' _ "$g/etc/systemd/system/infra-nodeport-guard.service"
+check "unit enabled and started" bash -c 'grep -q "systemctl enable .*infra-nodeport-guard" "$1" && grep -q "systemctl restart infra-nodeport-guard" "$1"' _ "$g/calls"
+guard plain "default via 192.0.2.1 dev enp1s0"; check "again: exit 0" [ "$rc" = 0 ]
+guard two "default via 192.0.2.1 dev enp1s0" "default via fe80::1 dev eth1"
+check "IPv4 and IPv6 on different interfaces: both" grep -qF 'iifname { "enp1s0", "eth1" }' "$g/etc/infra-nodeport-guard.nft"
+guard none ""; check "no default route: refused, nothing written" untouched
+guard tailnet "default dev tailscale0"; check "default route through Tailscale: refused, nothing written" untouched
+guard odd 'default via 192.0.2.1 dev a"b'; check "odd interface name: refused, nothing written" untouched
+mkdir -p "$WORK/g-rejects"; touch "$WORK/g-rejects/nft-rejects"
+guard rejects "default via 192.0.2.1 dev enp1s0"; check "nft rejects the rules: refused, nothing written" untouched
+FAKE_UID=1000; export FAKE_UID; guard user "default via 192.0.2.1 dev enp1s0"; unset FAKE_UID; check "not root: refused, nothing written" untouched
+mkdir -p "$WORK/g-unit"; touch "$WORK/g-unit/unit-fails"
+guard unit "default via 192.0.2.1 dev enp1s0"; check "the unit does not start: exit code says so" [ "$rc" != 0 ]
+
 # --- 6. doctor ----------------------------------------------------------------------------------
 echo "== 6. tools/doctor.sh: hosts and the audit switch"
 probe() { # <file> <reboot epoch or ""> <ufw state> [rule...]: a host's answer
@@ -394,7 +433,7 @@ check "doctor made no writing call" [ ! -e "$WORK/doctor.log.writes" ]
 # --- 7. shellcheck ------------------------------------------------------------------------------
 echo "== 7. shellcheck"
 if command -v shellcheck >/dev/null 2>&1; then
-  check "generated scripts, stubs and this file" shellcheck -S warning -s bash -e SC2174 "$WORK/sshd.sh" "$WORK/audit.sh" "$HERE"/stubs/* "$HERE/run.sh"
+  check "generated scripts, stubs and this file" shellcheck -S warning -s bash -e SC2174 "$WORK/sshd.sh" "$WORK/audit.sh" "$WORK/guard.sh" "$HERE"/stubs/* "$HERE/run.sh"
 else
   echo "skip  shellcheck not installed"
 fi

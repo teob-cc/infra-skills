@@ -2036,6 +2036,91 @@ say "Password login and X11 forwarding are off ($drop_in)."
 SSHD_HARDENING_SCRIPT
 }
 
+# Prints a root shell script (bash) that closes the Kubernetes NodePort range (30000-32767, TCP and UDP)
+# on the uplink, the interface of the default route.
+# Why not UFW: kube-proxy redirects a NodePort in the nat table, before UFW's INPUT rules see the packet, so
+# every Service of type NodePort or LoadBalancer answers on the public address whatever `ufw status` says.
+# The rule sits in a table of its own, after connection tracking and before that redirect. Only NEW
+# connections that arrive on the uplink are dropped: replies to connections the host or a pod opened
+# pass, also when their source port falls in the range. Ingress on 80/443 is not affected (the service
+# load balancer's traffic to Traefik's NodePort comes from inside the host), nor are Tailscale, a VLAN
+# or private network interface, and traffic between pods.
+# A pod's hostPort is published the same way and is NOT covered: it is outside the range.
+# The table is loaded by a systemd unit of its own. Ubuntu's nftables.service stays off on purpose: its
+# configuration starts with `flush ruleset`, which would wipe the rules of k3s and UFW.
+# Nothing else is touched, and it is safe to run again. Undo: systemctl disable --now infra-nodeport-guard
+# Usage: provision::nodeport_guard_script
+provision::nodeport_guard_script() {
+  cat <<'NODEPORT_GUARD_SCRIPT'
+rules=/etc/infra-nodeport-guard.nft
+unit=/etc/systemd/system/infra-nodeport-guard.service
+say() { echo "[nodeport-guard] $*"; }
+refuse() { say "ERROR: $*"; say "Nothing changed."; exit 1; }
+[ "$(id -u)" = 0 ] || refuse "must run as root"
+nft_bin=$(command -v nft || true)
+[ -n "$nft_bin" ] || refuse "nft is not installed (package nftables)"
+
+# 1. The uplink: where the default routes of IPv4 and IPv6 leave.
+uplinks=$( { ip -4 -o route show default; ip -6 -o route show default; } 2>/dev/null \
+  | sed -n 's/.* dev \([^ ]*\).*/\1/p' | sort -u)
+[ -n "$uplinks" ] || refuse "no default route, so the uplink is unknown"
+names=""
+for dev in $uplinks; do
+  case "$dev" in
+    lo|tailscale*|wg*|cni*|flannel*|veth*) refuse "the default route leaves through $dev, which is not an uplink" ;;
+    *[!A-Za-z0-9._-]*) refuse "unexpected interface name: $dev" ;;
+  esac
+  names="$names${names:+, }\"$dev\""
+done
+
+# 2. The rules. The first two lines make loading it again replace the table in one transaction.
+new=$(mktemp)
+cat >"$new" <<NODEPORT_RULES
+# Managed by infra-skills (provision::nodeport_guard_script): no NodePorts from the Internet.
+table inet infra_nodeports
+delete table inet infra_nodeports
+table inet infra_nodeports {
+  chain prerouting {
+    type filter hook prerouting priority mangle; policy accept;
+    iifname { $names } ct state new meta l4proto { tcp, udp } th dport 30000-32767 counter drop
+  }
+}
+NODEPORT_RULES
+if ! problem=$("$nft_bin" -c -f "$new" 2>&1); then
+  rm -f "$new"; refuse "nft rejects the rules: $problem"
+fi
+install -m 0644 "$new" "$rules"; rm -f "$new"
+
+# 3. Load them now and at every boot, before the network comes up.
+cat >"$unit" <<NODEPORT_UNIT
+# Managed by infra-skills (provision::nodeport_guard_script).
+[Unit]
+Description=Close the Kubernetes NodePort range on the uplink
+DefaultDependencies=no
+RequiresMountsFor=/etc /usr
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$nft_bin -f $rules
+ExecStop=$nft_bin delete table inet infra_nodeports
+
+[Install]
+WantedBy=sysinit.target
+NODEPORT_UNIT
+chmod 0644 "$unit"
+systemctl daemon-reload \
+  && systemctl enable --quiet infra-nodeport-guard.service \
+  && systemctl restart infra-nodeport-guard.service \
+  || { say "ERROR: the unit did not start (see: systemctl status infra-nodeport-guard)"; exit 1; }
+"$nft_bin" list table inet infra_nodeports >/dev/null 2>&1 || { say "ERROR: the table is not loaded"; exit 1; }
+say "Ports 30000-32767 are closed on $(echo $uplinks) (unit infra-nodeport-guard)."
+NODEPORT_GUARD_SCRIPT
+}
+
 # The Kubernetes API audit log (env.properties K3S_AUDIT_LOG=true, off by default).
 # Two levels only, None and Metadata: who did what to which object, when and with what result. The
 # policy never records a request or response body, so no Secret, ConfigMap or token content is ever
