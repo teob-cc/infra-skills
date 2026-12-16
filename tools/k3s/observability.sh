@@ -318,6 +318,18 @@ PROMETHEUS_IMAGE_TAG="${PROMETHEUS_IMAGE_TAG:-v3.17.0}"
 PROMETHEUS_IMAGE_DIGEST="${PROMETHEUS_IMAGE_DIGEST:-sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438}"
 ALERTMANAGER_IMAGE_TAG="${ALERTMANAGER_IMAGE_TAG:-v0.34.2}"
 ALERTMANAGER_IMAGE_DIGEST="${ALERTMANAGER_IMAGE_DIGEST:-sha256:39d8bb3966c694a124428a3a88fbcffd40bd069129ecd47c059f8a3f17c55f3b}"
+# The exporters and the curl image of Grafana's dashboard download, pinned over the same
+# charts for the same reason (charts carry node-exporter v1.12.1, kube-state-metrics v2.20.0,
+# blackbox-exporter v0.28.0 and curl 8.9.1). No metric that the alert rules here read is renamed.
+# Grafana's chart wants its sha without the "sha256:" prefix, the others with it.
+NODE_EXPORTER_IMAGE_TAG="${NODE_EXPORTER_IMAGE_TAG:-v1.13.1}"
+NODE_EXPORTER_IMAGE_DIGEST="${NODE_EXPORTER_IMAGE_DIGEST:-sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7}"
+KUBE_STATE_METRICS_IMAGE_TAG="${KUBE_STATE_METRICS_IMAGE_TAG:-v2.21.0}"
+KUBE_STATE_METRICS_IMAGE_DIGEST="${KUBE_STATE_METRICS_IMAGE_DIGEST:-sha256:f087de8d12aa88c73469aaec9e72371c299bab95ee662144ba7a31ce848b0b47}"
+BLACKBOX_IMAGE_TAG="${BLACKBOX_IMAGE_TAG:-v0.30.0}"
+BLACKBOX_IMAGE_DIGEST="${BLACKBOX_IMAGE_DIGEST:-sha256:d3ba6493692667093eba46635d7ab4ea31bc462825572990faac0bb824bdbd95}"
+CURL_IMAGE_TAG="${CURL_IMAGE_TAG:-8.24.0}"
+CURL_IMAGE_SHA="${CURL_IMAGE_SHA:-7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c}"
 
 # Log shipper. Promtail reached end of life on 2026-03-02; Grafana Alloy replaces it.
 # promtail (default) keeps the current DaemonSet. alloy installs the Alloy DaemonSet
@@ -622,6 +634,61 @@ ensure_grafana_admin_login() {
     warn "Could not align Grafana's admin password; the mcp-grafana step will fail until it is."
     warn "  kubectl -n ${ns} exec deploy/grafana -c grafana -- sh -c 'grafana cli admin reset-admin-password \"\$GF_SECURITY_ADMIN_PASSWORD\"'"
   fi
+}
+
+# --- Remove dashboard files that are no longer in the values ---
+#
+# The chart downloads the dashboards: entries to /var/lib/grafana/dashboards/<provider>/, on
+# Grafana's volume, and never deletes one. So an entry dropped from the values stayed on disk
+# and Grafana went on loading it: an empty file of a dashboard that is gone upstream logged
+# "failed to load dashboard ... error=EOF" at every start, and a second copy of a dashboard
+# tripped "the same UID is used more than once", which stops updates of the whole provider.
+# Prints an extraInitContainers entry (the chart runs these after its download) that deletes
+# the *.json files of those provider folders that the values file does not list. A listed file
+# that is empty is kept, with a warning in the container log: its download failed this time, and
+# without the file Grafana would also drop the copy in its database. Dashboards saved in the UI
+# and the sidecar's folder (shared) are not touched. A failed delete never blocks Grafana.
+grafana_prune_init_container() {
+  local values_file="$1" dirs keep
+  dirs=$(yq eval '.dashboards | keys | .[]' "$values_file" | tr '\n' ' ')
+  keep=$(yq eval '.dashboards | to_entries | .[] | .key as $p | .value | keys | .[] | $p + "/" + . + ".json"' \
+    "$values_file" | tr '\n' ' ')
+  # No list = nothing to compare with: never render a container that would delete every file.
+  if [[ -z "${dirs// /}" || -z "${keep// /}" ]]; then
+    warn "No dashboards in the Grafana values; old dashboard files are not cleaned up"
+    return 0
+  fi
+  cat <<EOF
+
+extraInitContainers:
+  - name: prune-dashboards
+    image: "docker.io/curlimages/curl:${CURL_IMAGE_TAG}@sha256:${CURL_IMAGE_SHA}"
+    imagePullPolicy: IfNotPresent
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        keep=" ${keep}"
+        cd /var/lib/grafana/dashboards || exit 0
+        for dir in ${dirs% }; do
+          for f in "\$dir"/*.json; do
+            [ -e "\$f" ] || continue
+            case "\$keep" in
+              *" \$f "*) [ -s "\$f" ] || echo "WARNING: \$f is empty, its download failed" ;;
+              *) echo "removing \$f: not in the Helm values"; rm -f -- "\$f" ;;
+            esac
+          done
+        done
+        exit 0
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+      seccompProfile:
+        type: RuntimeDefault
+    volumeMounts:
+      - name: storage
+        mountPath: /var/lib/grafana
+EOF
 }
 
 # --- Refuse to drop what the live Grafana release has ---
@@ -3896,6 +3963,9 @@ prometheus-pushgateway:
 
 kube-state-metrics:
   enabled: true
+  image:
+    tag: ${KUBE_STATE_METRICS_IMAGE_TAG}
+    sha: ${KUBE_STATE_METRICS_IMAGE_DIGEST}
   # Node labels are not exported unless listed here. The on-demand marker becomes
   # kube_node_labels{label_infra_skills_on_demand="true"}, which the node:on_demand_parked
   # rule (infra-node group) reads to tell a parked worker from a dead one.
@@ -3904,6 +3974,9 @@ kube-state-metrics:
 
 prometheus-node-exporter:
   enabled: true
+  image:
+    tag: ${NODE_EXPORTER_IMAGE_TAG}
+    digest: ${NODE_EXPORTER_IMAGE_DIGEST}
   # Every node, tenant workers included (INFRA-227): the chart's own NoSchedule wildcard, plus the
   # tenant taint. tenant-admission.sh lets exactly this DaemonSet (observability/
   # prometheus-prometheus-node-exporter, TENANT_NODE_DAEMONSETS) tolerate it; promtail stays off
@@ -4013,6 +4086,8 @@ BBEOF
     helm upgrade --install prometheus-blackbox-exporter prometheus-community/prometheus-blackbox-exporter \
       --version "$BLACKBOX_CHART_VERSION" \
       --namespace "$NAMESPACE_OBSERVABILITY" \
+      --set "image.tag=${BLACKBOX_IMAGE_TAG}" \
+      --set "image.digest=${BLACKBOX_IMAGE_DIGEST}" \
       --wait \
       --timeout 5m \
       -f "$blackbox_values"
@@ -4450,6 +4525,10 @@ image:
   tag: "${GRAFANA_IMAGE_TAG}"
   sha: "${GRAFANA_IMAGE_SHA}"
 
+downloadDashboardsImage:
+  tag: "${CURL_IMAGE_TAG}"
+  sha: "${CURL_IMAGE_SHA}"
+
 ${grafana_env_value_from}
 
 # Fix permission issues with local-path storage
@@ -4819,6 +4898,9 @@ EOF
     warn "  so auth.jwt has no effect (sign-in stays Dex SSO)."
   fi
   
+  grafana_prune_block="$(grafana_prune_init_container "$grafana_values")"
+  printf '%s\n' "$grafana_prune_block" >> "$grafana_values"
+
   # The values above are rebuilt from scratch on every run, so anything this run could
   # not re-derive would silently vanish from the release (Dex SSO, the Postgres-UCE
   # datasource). Refuse to upgrade when the live release has something the new values

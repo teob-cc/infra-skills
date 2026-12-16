@@ -9,8 +9,8 @@
 # so a leaked device key gives read-only Nexus access and no network foothold.
 
 images:
-  awg: amneziavpn/amneziawg-go:3.1.20260828
-  nginx: nginxinc/nginx-unprivileged:1.28-alpine
+  awg: amneziavpn/amneziawg-go:3.1.20260828@sha256:cbafc02b8373a83f428272db6d8001b37bc02e6211cbd8c0cb4e2e3759b12b72
+  nginx: nginxinc/nginx-unprivileged:1.28.2-alpine@sha256:7377697a821c131a924a7105fafbe7414db4e9fcc77a6f08f776f33f141ec3f8
   portal: node:22.24.0-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
   pullPolicy: IfNotPresent
 
