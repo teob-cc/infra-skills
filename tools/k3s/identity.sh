@@ -665,7 +665,7 @@ provision_pomerium() {
   
   # Display configured routes count from secret
   local route_count
-  route_count=$(kubectl -n "$NAMESPACE_SSO" get secret pomerium-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | base64 -d 2>/dev/null | grep -c "^  - from:" || echo "0")
+  route_count=$(kubectl -n "$NAMESPACE_SSO" get secret pomerium-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | base64 -d 2>/dev/null | grep -c "^  - from:" || true)
   info "  Routes configured: ${route_count}"
 }
 
@@ -1443,7 +1443,7 @@ validate_deployment() {
     
     # Check cert-manager pods
     local cert_manager_ready
-    cert_manager_ready=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -l app.kubernetes.io/instance=cert-manager -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | tr ' ' '\n' | grep -c "True" || echo "0")
+    cert_manager_ready=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -l app.kubernetes.io/instance=cert-manager -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | tr ' ' '\n' | grep -c "True" || true)
     local cert_manager_total
     cert_manager_total=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -l app.kubernetes.io/instance=cert-manager --no-headers 2>/dev/null | wc -l | tr -d ' ')
     

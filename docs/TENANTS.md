@@ -444,9 +444,9 @@ tools/cloudflare/email-route.sh <env> acme --remove
   not interception: `public-ip` is pinned).
 - **Charts' own allow-all policies.** NetworkPolicies add up: a policy that admits ingress
   from anywhere overrides the default deny for its pods. The Argo CD chart's `argocd-server`
-  policy is `ingress: [{}]`, so a tenant worker reached argocd-server directly, past Pomerium
-  (found on test, 2026-11-21, INFRA-225); Argo CD's own login still applied. `argocd.sh` no
-  longer creates that policy (teob-cc/infra-skills#36): re-run it on clusters with chart 10.x.
+  policy is `ingress: [{}]`, so a tenant worker can reach argocd-server directly, past Pomerium
+  (INFRA-225); Argo CD's own login still applies. `argocd.sh` no longer creates that policy
+  (teob-cc/infra-skills#36): re-run it on clusters with chart 10.x.
   `network-policies.sh` names every such policy in its namespaces.
 - **The `postgres` database** stays open to every role. It holds no application data.
 - **Logs and metrics.** node-exporter runs on tenant workers (INFRA-227): the ops org owns

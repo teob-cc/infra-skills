@@ -9,7 +9,8 @@
 #      fails the validation; a Dex that is not ready is only a warning;
 #   3. the Helm values have no key the chart does not know; the repo server keeps its git settings;
 #   4. lint: no script selects Dex pods by a label the Dex chart does not set; no yq call uses `empty`,
-#      which only jq has.
+#      which only jq has;
+#   5. identity.sh counts the ready cert-manager pods as one number, also when none is ready.
 # Usage: tests/argocd/run.sh   (needs yq, jq; one check of 4 needs the real helm, skipped without it)
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -109,6 +110,23 @@ else
 fi
 check "no script selects pods by app=dex" bash -c '! grep -rnE -- "(-l|--selector)[ =]*[\"'\'']?app=dex" "$1/tools" --include="*.sh"' _ "$REPO"
 check "no yq expression uses jq's empty" bash -c '! grep -rnE "yq .*// *empty" "$1/tools" --include="*.sh" | grep -v "jq .*// *empty"' _ "$REPO"
+
+echo "== 5. identity.sh: cert-manager pod count"
+sed -n '/^validate_deployment() {/,/^}/p' "$REPO/tools/k3s/identity.sh" >"$WORK/validate.sh"
+pods() { # pods <Ready statuses>: the count line validate_deployment prints for these cert-manager pods
+  STATUSES=$1 bash -euo pipefail -c '
+    info() { echo "$*"; }; warn() { echo "$*"; }; log() { :; }
+    kubectl() { case "$*" in
+      "get clusterissuer"*) echo True ;;
+      *jsonpath*) printf %s "$STATUSES" ;;
+      *--no-headers*) for s in $STATUSES; do echo "pod $s"; done ;; esac; }
+    source "$1"
+    NAMESPACE_CERT_MANAGER=cert-manager SKIP_CERT_MANAGER=false SKIP_DEX=true SKIP_POMERIUM=true
+    validate_deployment' _ "$WORK/validate.sh" 2>&1 | grep -A1 "cert-manager pods ready"
+}
+check "none ready: one number, not two lines" grep -q "pods ready: 0/2$" <<<"$(pods "False False")"
+check "no pods: 0/0 is not ready" grep -q "✗ cert-manager pods ready: 0/0$" <<<"$(pods "")"
+check "all ready" grep -q "✓ cert-manager pods ready: 2/2$" <<<"$(pods "True True")"
 
 echo
 if (( fails )); then echo "$fails check(s) failed" >&2; exit 1; fi

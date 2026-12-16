@@ -6,7 +6,7 @@ set -euo pipefail
 # Installs: NVIDIA driver + CUDA, Docker CE + nvidia-ctk, UFW, Tailscale; then closes SSH down.
 #
 # Usage: provision-gpu-host.sh <env> <worker-name> [flags]
-#   e.g.: provision-gpu-host.sh cit gpu-worker --ssh-user tim
+#   e.g.: provision-gpu-host.sh <env> gpu-worker --ssh-user <user>
 #
 # Reads env.properties from envs/<env>/<worker-name>/env.properties
 # Expects: EXTERNAL_IP (reachable SSH address before Tailscale is up)
@@ -48,13 +48,14 @@ Usage: $(basename "$0") <env> <worker-name> [flags]
 Provision a GPU host for K3s worker duty.
 
 Arguments:
-  env           Environment name (e.g. cit)
+  env           Environment name (a directory under envs/)
   worker-name   Worker subdirectory under envs/<env>/ (e.g. gpu-worker)
 
 Flags:
   --ssh-user USER       SSH username (default: auto-detect or 'admin')
   --ssh-key PATH        SSH private key (default: ~/.ssh/id_ed25519)
-  --nvidia-driver VER   NVIDIA driver branch to install (default: 580)
+  --nvidia-driver VER   NVIDIA driver branch to install, as ubuntu-drivers names it:
+                        580, 580-open, 580-server, 580-server-open (default: 580)
   --skip-nvidia         Skip NVIDIA driver + CUDA installation
   --skip-docker         Skip Docker CE installation
   --skip-ufw            Skip UFW firewall setup (SSH stays reachable as it is)
@@ -100,6 +101,11 @@ done
 if [[ -z "$ENV_ARG" || -z "$WORKER_ARG" ]]; then
   err "Both <env> and <worker-name> are required."
   usage
+fi
+# It ends up in a root script on the host.
+if [[ ! "$NVIDIA_DRIVER" =~ ^[0-9]+(-server)?(-open)?$ ]]; then
+  err "--nvidia-driver: '${NVIDIA_DRIVER}' is not a driver branch such as 580 or 580-server"
+  exit 1
 fi
 
 # --- Load environment ---
@@ -199,7 +205,7 @@ if ! $SKIP_NVIDIA; then
     ok "NVIDIA driver already installed (version ${DRIVER_VER})"
   else
     info "Installing NVIDIA driver ${NVIDIA_DRIVER} + CUDA toolkit..."
-    remote_script "$(cat <<'SCRIPT'
+    nvidia_script="$(cat <<'SCRIPT'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -223,7 +229,8 @@ apt-get install -y -qq cuda-toolkit
 rm -f /tmp/cuda-keyring.deb
 echo "NVIDIA driver + CUDA installed. A reboot may be required."
 SCRIPT
-)" | sed "s/NVIDIA_DRIVER_PLACEHOLDER/${NVIDIA_DRIVER}/g"
+)"
+    remote_script "${nvidia_script//NVIDIA_DRIVER_PLACEHOLDER/$NVIDIA_DRIVER}"
     warn "NVIDIA driver installed. If this is a fresh install, reboot the host and re-run with --skip-nvidia."
   fi
 else

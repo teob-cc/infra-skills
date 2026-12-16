@@ -11,7 +11,8 @@
 #   4. UFW_ALLOW_SSH_FROM: rules for each network; a value that is no network, or an exported one, is
 #      not used; a network ufw refuses stops the run before the firewall is on;
 #   5. an sshd that cannot be hardened is a warning; --skip-ufw leaves the firewall alone; another
-#      rule that opens SSH is reported.
+#      rule that opens SSH is reported;
+#   6. --nvidia-driver reaches the script sent to the host; a value that is no driver branch is refused.
 # Usage: tests/gpu-host/run.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -120,6 +121,27 @@ check "--skip-ufw: exits 0, no ufw call" bash -c '[[ $1 == 0 ]] && ! grep -q "^u
 check "--skip-ufw: sshd is hardened all the same" grep -q "^sshd-hardening" "$STUB_HOST/events"
 fresh other; running "ufw allow 22/tcp" "ufw limit OpenSSH"; run other
 check "another rule opens SSH: kept and reported" bash -c 'grep -q "^ufw limit OpenSSH" "$1" && grep -q "another rule opens SSH" "$2"' _ "$STUB_HOST/rules" "$WORK/other.out"
+
+echo "== 6. --nvidia-driver"
+nvidia() { # nvidia <tag> [flags]: like run, with the driver step
+  local tag=$1 rc=0; shift
+  bash "$SCRIPT" fake gpu-worker --ssh-user stub --ssh-key /dev/null --skip-docker "$@" >"$WORK/$tag.out" 2>&1 </dev/null || rc=$?
+  echo "$rc" >"$WORK/$tag.rc"
+}
+for v in "" 575 580-server 580-open 580-server-open; do
+  fresh "drv$v"; nvidia "drv$v" ${v:+--nvidia-driver "$v"}
+  check "driver ${v:-default}: exits 0, the host installs ${v:-580}" \
+    bash -c '[[ $1 == 0 ]] && grep -qx "ubuntu-drivers install nvidia:$2" "$3"' _ "$(rc "drv$v")" "${v:-580}" "$STUB_HOST/nvidia.sh"
+  check "driver ${v:-default}: no placeholder, valid bash" \
+    bash -c '! grep -q PLACEHOLDER "$1" && bash -n "$1"' _ "$STUB_HOST/nvidia.sh"
+done
+# shellcheck disable=SC2016  # literal text, not an expansion
+for bad in '' server 580-foo '580 ' '580;reboot' '$(id)' '580/x' '580,amdgpu'; do
+  fresh bad; nvidia bad --nvidia-driver "$bad"
+  check "refused before any change: '$bad'" \
+    bash -c '[[ $1 != 0 && ! -s "$2/events" && ! -e "$2/nvidia.sh" ]] && grep -q -- "--nvidia-driver: " "$3"' _ "$(rc bad)" "$STUB_HOST" "$WORK/bad.out"
+  rm -rf "$STUB_HOST" "$INFRA_ENVS_ROOT"
+done
 
 echo
 if (( fails )); then echo "$fails check(s) failed" >&2; exit 1; fi

@@ -5,6 +5,7 @@
 # admits it, so a lockout shows as a lockout.
 #   STUB_TAILNET  up (default) | down | hang (login waits, as in Tailscale SSH check mode) | other (another host answers)
 #   STUB_SSHD_RC  exit code of the sshd hardening script (default 0)
+# The host has no NVIDIA driver; the script that would install one is kept in $STUB_HOST/nvidia.sh.
 set -uo pipefail
 cmd="${*: -1}"; target="${*: -2:1}"; addr="${target#*@}"
 S=${STUB_HOST:?}
@@ -24,6 +25,7 @@ case "$addr" in
   *) echo "ssh stub: unexpected address $addr" >&2; exit 255 ;;
 esac
 case "$cmd" in
+  *nvidia-smi*) exit 127 ;;
   *BackendState*) echo "${STUB_TS_STATE-Running}" ;;
   *"tailscale status --peers=false --json"*) echo '{"Self":{"Tags":["tag:gpu-worker"]}}' ;;
   *"tailscale ip -4"*) [[ "${STUB_TS_STATE-Running}" == Running ]] && echo 100.100.0.2 ;;
@@ -33,6 +35,7 @@ case "$cmd" in
     case "$script" in
       *00-infra-hardening.conf*)
         echo "sshd-hardening $(head -1 <<<"$script")" >> "$S/events"; exit "${STUB_SSHD_RC:-0}" ;;
+      *ubuntu-drivers*) printf "%s\n" "$script" > "$S/nvidia.sh" ;;
       *ufw*) PATH="$(cd "$(dirname "$0")/../remote" && pwd):$PATH" bash -s <<<"$script" ;;
       *) echo "ssh stub: unexpected script" >&2; exit 1 ;;
     esac ;;
