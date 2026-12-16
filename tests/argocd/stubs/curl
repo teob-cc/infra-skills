@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Stand-in for curl in tests/argocd/run.sh: Dex answers as its issuer, everything else is empty.
+case "$*" in *dex.fake.example.com/.well-known*) echo '{"issuer":"https://dex.fake.example.com"}' ;; esac

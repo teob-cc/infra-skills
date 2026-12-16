@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl in tests/argocd/run.sh. State in $STUB_STATE: dex-config.yaml (Dex's
+# config.yaml) and secrets/<name> (the value of one key). Calls go to $STUB_LOG, applied objects to
+# $STUB_LOG.applied.
+#   STUB_ROLLOUT_FAIL  a Deployment whose rollout never finishes
+#   A pod list answers like a Deployment in the middle of a restart: two pods, one not ready.
+set -uo pipefail
+S=${STUB_STATE:?}
+printf 'kubectl %s\n' "$*" >> "${STUB_LOG:?}"
+[[ "${1:-}" == -n ]] && shift 2
+case "$*" in
+  "config current-context") echo stub-fake ;;
+  "rollout status "*)
+    [[ "$*" == *--timeout=* ]] || { echo "kubectl stub: rollout status without --timeout" >&2; exit 1; }
+    [[ -z "${STUB_ROLLOUT_FAIL:-}" || "$*" != *"/${STUB_ROLLOUT_FAIL} "* ]] || { echo "error: timed out waiting for the condition" >&2; exit 1; } ;;
+  "rollout restart "*) ;;
+  "get pods "*) printf 'True False' ;;
+  "get configmap dex-config -o yaml") C=$(cat "$S/dex-config.yaml") yq -n '.data."config.yaml" = strenv(C)' ;;
+  "get secret dex-client-"*)
+    f="$S/secrets/$3"; [[ -f "$f" ]] || exit 1
+    [[ "$*" != *jsonpath* ]] || base64 < "$f" | tr -d '\n' ;;
+  "get secret harbor-node-pull "*) exit 1 ;;
+  "get secret argocd-secret "*) printf 'stub-value' | base64 ;;
+  "get certificate "*jsonpath*) printf True ;;
+  get\ *) ;;
+  "create secret generic "*)
+    v=""; for a in "$@"; do [[ "$a" == --from-literal=secret=* ]] && v=${a#--from-literal=secret=}; done
+    N=$4 V=$v yq -n '.kind = "Secret" | .metadata.name = strenv(N) | .stringData.secret = strenv(V)' ;;
+  "apply -f "*)
+    if [[ "$3" == - ]]; then doc=$(cat); else doc=$(cat "$3"); fi
+    printf -- '---\n%s\n' "$doc" >> "$STUB_LOG.applied"
+    name=$(yq '.metadata.name' <<<"$doc")
+    case "$(yq '.kind' <<<"$doc")/$name" in
+      Secret/dex-client-*) mkdir -p "$S/secrets"; yq '.stringData.secret' <<<"$doc" | tr -d '\n' > "$S/secrets/$name" ;;
+      ConfigMap/dex-config) yq '.data."config.yaml"' <<<"$doc" > "$S/dex-config.yaml" ;;
+    esac ;;
+  "delete "*) ;;
+  *) echo "kubectl stub: unexpected: $*" >&2; exit 1 ;;
+esac

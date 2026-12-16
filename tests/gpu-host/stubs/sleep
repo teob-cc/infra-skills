@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Stand-in for sleep: short, so the bounded waits of the script take moments.
+exec /bin/sleep 0.1

@@ -925,7 +925,7 @@ provision::dex_register_client() {
   fi
   
   # Generate or retrieve client secret
-  local client_secret
+  local client_secret=""
   if kubectl -n "$namespace_sso" get secret "dex-client-${client_id}" >/dev/null 2>&1; then
     provision::info "Using existing Dex client secret for '${client_id}'"
     client_secret=$(kubectl -n "$namespace_sso" get secret "dex-client-${client_id}" -o jsonpath='{.data.secret}' 2>/dev/null | base64 -d 2>/dev/null || true)
@@ -971,7 +971,7 @@ provision::dex_register_client() {
   client_present=$(printf '%s' "$current_config" | yq eval ".staticClients[] | select(.id == \"${client_id}\") | .id" - 2>/dev/null || true)
   if [[ -n "$client_present" && "$client_present" != "null" ]]; then
     provision::info "Dex client '${client_id}' already defined - ensuring redirect URIs and secret"
-    existing_secret=$(printf '%s' "$current_config" | yq eval -r ".staticClients[] | select(.id == \"${client_id}\") | .secret // empty" - 2>/dev/null || true)
+    existing_secret=$(printf '%s' "$current_config" | yq eval -r ".staticClients[] | select(.id == \"${client_id}\") | .secret // \"\"" - 2>/dev/null || true)
     if [[ -z "$existing_secret" || "$existing_secret" == "null" ]]; then
       provision::warn "Existing Dex client '${client_id}' has no secret in config; will reuse/create Kubernetes secret value"
       # 'client_secret' may already be set from dex-client-<id> secret check above

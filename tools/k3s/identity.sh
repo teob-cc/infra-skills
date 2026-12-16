@@ -665,7 +665,7 @@ provision_pomerium() {
   
   # Display configured routes count from secret
   local route_count
-  route_count=$(kubectl -n "$NAMESPACE_SSO" get secret pomerium-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | base64 -d 2>/dev/null | grep -c "^  - from:" || echo "0")
+  route_count=$(kubectl -n "$NAMESPACE_SSO" get secret pomerium-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | base64 -d 2>/dev/null | grep -c "^  - from:" || true)
   info "  Routes configured: ${route_count}"
 }
 
@@ -1443,7 +1443,7 @@ validate_deployment() {
     
     # Check cert-manager pods
     local cert_manager_ready
-    cert_manager_ready=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -l app.kubernetes.io/instance=cert-manager -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | tr ' ' '\n' | grep -c "True" || echo "0")
+    cert_manager_ready=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -l app.kubernetes.io/instance=cert-manager -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | tr ' ' '\n' | grep -c "True" || true)
     local cert_manager_total
     cert_manager_total=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -l app.kubernetes.io/instance=cert-manager --no-headers 2>/dev/null | wc -l | tr -d ' ')
     
@@ -1459,14 +1459,11 @@ validate_deployment() {
   if [[ "$SKIP_DEX" != "true" ]]; then
     info "Validating Dex SSO..."
     
-    # Check Dex pods
-    local dex_ready
-    dex_ready=$(kubectl -n "$NAMESPACE_SSO" get pods -l app=dex -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "")
-    
-    if [[ "$dex_ready" == "True" ]]; then
-      info "  ✓ Dex pod is Ready"
+    # Check the Dex Deployment (no pod label needed, holds for any replica count)
+    if kubectl -n "$NAMESPACE_SSO" rollout status deploy/dex --timeout=120s >/dev/null 2>&1; then
+      info "  ✓ Dex is ready"
     else
-      warn "  ✗ Dex pod status: ${dex_ready:-Not Found}"
+      warn "  ✗ Dex not ready after 120s (kubectl -n ${NAMESPACE_SSO} get pods -l app.kubernetes.io/name=dex)"
       validation_failed=true
     fi
     
