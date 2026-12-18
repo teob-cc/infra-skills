@@ -322,13 +322,20 @@ NAMESPACE_SSO="${NAMESPACE_SSO:-sso}"
 
 # CloudNativePG operator settings
 # Note: CNPG_VERSION is the Helm chart version, not the operator version
-# Chart 0.29.1 = Operator 1.30.1 (supports Kubernetes 1.34-1.36, Postgres 14-18).
+# Chart 0.29.2 = Operator 1.30.2 (supports Kubernetes 1.34-1.36).
+# No chart ships the last 1.30 patches (the next chart, 0.30.0, carries 1.31.0), so
+# CNPG_IMAGE_TAG sets the operator image over the chart, through its documented image.tag value.
+# That is safe only within one minor, after comparing the two release manifests: 1.30.3 has the
+# RBAC of 1.30.2 and the same CRDs, less one default that the operator now applies itself.
+# The chart has no digest field, so the digest rides in the tag. Empty = the chart's appVersion.
+# Set both together: CNPG_VERSION alone would leave this image on another minor's chart.
 # Earlier pairs: 0.22.0 = 1.24.0 (EOL May 2025), 0.27.0 = 1.28.0, 0.28.0 = 1.29.0.
 # Only the latest CNPG minor is supported (plus 3 months); bump this every quarter.
 # This script installs the operator but never upgrades a running one; to upgrade,
 # see the warning printed by install_cnpg_operator below.
 CNPG_NAMESPACE="${CNPG_NAMESPACE:-cnpg-system}"
-CNPG_VERSION="${CNPG_VERSION:-0.29.1}"
+CNPG_VERSION="${CNPG_VERSION:-0.29.2}"
+CNPG_IMAGE_TAG="${CNPG_IMAGE_TAG-1.30.3@sha256:9f17767e19b273220953f92a5554da7ed6b4aef8c99eae64340c3f8215136357}"
 
 # Optional read-only login on postgres-cluster (e.g. for an operator's or an
 # agent's Postgres MCP server): set PG_READONLY_ROLE (e.g. claude_ro) in
@@ -354,11 +361,11 @@ fi
 # Unset (or "off") = nothing of it is installed, created or patched, and the cluster
 # manifest renders without a plugins block.
 #   BARMAN_PLUGIN_CHART_VERSION  Helm chart of the Barman Cloud plugin (CNPG-I), installed next
-#                                to the operator in $CNPG_NAMESPACE. Chart 0.8.1 = plugin v0.15.1,
-#                                which needs CloudNativePG >= 1.26 and cert-manager (identity.sh
+#                                to the operator in $CNPG_NAMESPACE. Chart 0.9.0 = plugin v0.16.0,
+#                                which needs CloudNativePG >= 1.30 and cert-manager (identity.sh
 #                                installs it). Like the operator, a running plugin is never
 #                                upgraded here: a new plugin version changes the sidecar image
-#                                and so restarts every instance.
+#                                and so restarts every instance. Upgrade the operator first.
 #   PG_BACKUP_BUCKET             MinIO bucket (default cnpg-backups); objects land under
 #                                s3://<bucket>/<cluster name>/{base,wals}
 #   PG_BACKUP_OBJECTSTORE        name of the ObjectStore CR in $NAMESPACE_POSTGRES
@@ -374,7 +381,7 @@ if [[ -n "$PG_WAL_ARCHIVE" && "$PG_WAL_ARCHIVE" != "minio" ]]; then
   err "PG_WAL_ARCHIVE='${PG_WAL_ARCHIVE}' is not supported (use minio, or leave it unset)"
   exit 1
 fi
-BARMAN_PLUGIN_CHART_VERSION="${BARMAN_PLUGIN_CHART_VERSION:-0.8.1}"
+BARMAN_PLUGIN_CHART_VERSION="${BARMAN_PLUGIN_CHART_VERSION:-0.9.0}"
 BARMAN_PLUGIN_NAME="barman-cloud.cloudnative-pg.io"
 NAMESPACE_MINIO="${NAMESPACE_MINIO:-minio}"
 PG_BACKUP_BUCKET="${PG_BACKUP_BUCKET:-cnpg-backups}"
@@ -2571,15 +2578,23 @@ ensure_dns_records
 # ============================================================================
 # A running operator is left alone: an operator upgrade restarts every Postgres
 # instance (a single-instance cluster has no switchover), so it is a planned step,
-# not a side effect of re-running this script. Say so when the live chart differs.
+# not a side effect of re-running this script. Say so when the live chart or image differs.
 warn_cnpg_chart_drift() {
-  local live_chart
+  local live_chart live_image live_tag set_tag=""
   live_chart=$(kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
     -o jsonpath='{.metadata.labels.helm\.sh/chart}' 2>/dev/null || true)
-  if [[ -n "$live_chart" && "$live_chart" != "cloudnative-pg-${CNPG_VERSION}" ]]; then
-    warn "CloudNativePG operator runs ${live_chart}; CNPG_VERSION is ${CNPG_VERSION}. Not upgrading it here."
+  live_image=$(kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
+    -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+  # The tag without registry, repository and digest: a registry port has a colon too.
+  live_tag="${live_image%%@*}"
+  live_tag="${live_tag##*/}"
+  live_tag="${live_tag##*:}"
+  if [[ -n "$live_chart" && "$live_chart" != "cloudnative-pg-${CNPG_VERSION}" ]] \
+     || [[ -n "$live_image" && -n "$CNPG_IMAGE_TAG" && "$live_tag" != "${CNPG_IMAGE_TAG%%@*}" ]]; then
+    [[ -n "$CNPG_IMAGE_TAG" ]] && set_tag=" --set image.tag=${CNPG_IMAGE_TAG}"
+    warn "CloudNativePG operator runs ${live_chart:-an unknown chart}, image tag ${live_tag:-unknown}; the pins are chart ${CNPG_VERSION}, image tag ${CNPG_IMAGE_TAG:-from the chart}. Not upgrading it here."
     warn "  Read the CNPG release notes, back up, then (restarts every instance):"
-    warn "  helm upgrade cnpg cnpg/cloudnative-pg -n ${CNPG_NAMESPACE} --version ${CNPG_VERSION} --reset-values --wait"
+    warn "  helm upgrade cnpg cnpg/cloudnative-pg -n ${CNPG_NAMESPACE} --version ${CNPG_VERSION}${set_tag} --reset-values --wait"
     warn "  (--reuse-values fails across chart versions: the new templates need values the old chart lacks)"
   fi
 }
@@ -2631,11 +2646,12 @@ install_cnpg_operator() {
   helm repo update
 
   # Install CloudNativePG operator
-  info "Installing CloudNativePG operator v${CNPG_VERSION}..."
+  info "Installing CloudNativePG operator (chart ${CNPG_VERSION}, image tag ${CNPG_IMAGE_TAG:-from the chart})..."
   helm upgrade --install cnpg cnpg/cloudnative-pg \
     --namespace "$CNPG_NAMESPACE" \
     --create-namespace \
     --version "$CNPG_VERSION" \
+    --set "image.tag=${CNPG_IMAGE_TAG}" \
     --wait \
     --timeout 5m
 
@@ -2685,9 +2701,9 @@ install_barman_plugin() {
   local minor
   minor=$(cnpg_operator_minor)
   if [[ -z "$minor" ]]; then
-    warn "Could not read the CloudNativePG operator version; the plugin needs 1.26 or later"
-  elif (( ${minor%%.*} == 1 && ${minor#*.} < 26 )); then
-    err "CloudNativePG operator ${minor} is too old for the Barman Cloud plugin (needs 1.26+)."
+    warn "Could not read the CloudNativePG operator version; the plugin needs 1.30 or later"
+  elif (( ${minor%%.*} == 1 && ${minor#*.} < 30 )); then
+    err "CloudNativePG operator ${minor} is too old for the Barman Cloud plugin (needs 1.30+)."
     err "Upgrade the operator first (see the CNPG_VERSION note above), or unset PG_WAL_ARCHIVE."
     exit 1
   fi
@@ -2699,8 +2715,8 @@ install_barman_plugin() {
     info "Barman Cloud plugin already installed (${live_chart})"
     if [[ "$live_chart" != "plugin-barman-cloud-${BARMAN_PLUGIN_CHART_VERSION}" ]]; then
       warn "Barman Cloud plugin runs ${live_chart}; BARMAN_PLUGIN_CHART_VERSION is ${BARMAN_PLUGIN_CHART_VERSION}. Not upgrading it here."
-      warn "  A new plugin version changes the sidecar image, so every instance restarts. Read the"
-      warn "  plugin's upgrade notes (0.8.x renamed its RBAC objects), then:"
+      warn "  A new plugin version changes the sidecar image, so every instance restarts. Upgrade the"
+      warn "  operator first, read the plugin's upgrade notes (0.8.x renamed its RBAC objects), then:"
       warn "  helm upgrade plugin-barman-cloud cnpg/plugin-barman-cloud -n ${CNPG_NAMESPACE} --version ${BARMAN_PLUGIN_CHART_VERSION} --wait"
     fi
     return 0
@@ -3517,13 +3533,15 @@ spec:
     spec:
       containers:
       - name: postgres-exporter
-        image: quay.io/prometheuscommunity/postgres-exporter:v0.15.0
+        image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1@sha256:a88794758ad461c75f3825b51cde4bde730bdff04b3b24d00efe14217e41f615
+        imagePullPolicy: IfNotPresent
+        args:
+        # DATA_SOURCE_URI is deprecated since v0.21; the user and password stay in the environment.
+        - --datasource.uri=${pg_host}:${pg_port}/${pg_db}?sslmode=disable
         ports:
         - containerPort: 9187
           name: metrics
         env:
-        - name: DATA_SOURCE_URI
-          value: "${pg_host}:${pg_port}/${pg_db}?sslmode=disable"
         - name: DATA_SOURCE_USER
           valueFrom:
             secretKeyRef:
