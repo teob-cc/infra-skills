@@ -90,6 +90,8 @@ env:
 
 jobs:
   build-and-push:
+    # A push has no inputs. Skip it in repositories without a configured runner.
+    if: inputs.environment != '' || vars.RUNNER_ENVIRONMENT != ''
     concurrency:
       group: runner-image-${{ inputs.environment || vars.RUNNER_ENVIRONMENT }}
       cancel-in-progress: false
@@ -159,9 +161,11 @@ jobs:
             TAGS="${TAGS},${IMAGE_REGISTRY}/${IMAGE_REPO}:${DATE_TAG},${IMAGE_REGISTRY}/${IMAGE_REPO}:latest"
           fi
 
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
-          echo "image=${IMAGE_REGISTRY}/${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
-          echo "date=$(date -u --iso-8601=seconds)" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags=${TAGS}"
+            echo "image=${IMAGE_REGISTRY}/${IMAGE_REPO}"
+            echo "date=$(date -u --iso-8601=seconds)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and verify candidate
         run: |
@@ -169,13 +173,15 @@ jobs:
           # The host cache mount is root-owned. Use a dedicated runner-owned
           # subdirectory so unrelated application caches stay untouched.
           sudo install -d -o "$(id -u)" -g "$(id -g)" /tmp/.buildx-cache/runner-image
-          docker buildx build --platform linux/amd64 --cache-from type=local,src=/tmp/.buildx-cache/runner-image/current --load -t runner-candidate:${GITHUB_RUN_ID} "$CONTEXT"
+          docker buildx build --platform linux/amd64 --cache-from type=local,src=/tmp/.buildx-cache/runner-image/current --load -t "runner-candidate:${GITHUB_RUN_ID}" "$CONTEXT"
           # The runner version the image must carry is the one the Dockerfile pins, so a bump is one edit.
           RUNNER_VERSION=$(sed -n "s/^ARG ACTIONS_RUNNER_VERSION=//p" "$DOCKERFILE")
+          RUST_VERSION=$(sed -n "s/^ENV RUST_VERSION=//p" "$DOCKERFILE")
           test -n "$RUNNER_VERSION"
-          docker run --rm --network none -e RUNNER_VERSION="$RUNNER_VERSION" --entrypoint bash runner-candidate:${GITHUB_RUN_ID} -ec '
+          test -n "$RUST_VERSION"
+          docker run --rm --network none -e RUNNER_VERSION="$RUNNER_VERSION" -e RUST_VERSION="$RUST_VERSION" --entrypoint bash "runner-candidate:${GITHUB_RUN_ID}" -ec '
             test "$(/runnertmp/bin/Runner.Listener --version)" = "$RUNNER_VERSION"
-            test "$(rustc --version | cut -d" " -f2)" = 1.99.0
+            test "$(rustc --version | cut -d" " -f2)" = "$RUST_VERSION"
             cargo audit --version
             protoc --version
             docker buildx version
