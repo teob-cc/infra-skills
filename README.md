@@ -133,6 +133,7 @@ The seams and how to add a provider: [docs/VERTICALS.md](docs/VERTICALS.md).
 - [Evaluator key intake](docs/EVALUATOR-KEYS.md)
 - [Kafka-journal operations (Apache Kafka + ScyllaDB)](docs/KAFKA-JOURNAL-OPS.md)
 - [Grafana across clusters (metrics export, remote datasources, framing)](docs/GRAFANA-ACROSS-CLUSTERS.md)
+- [KVM guests (virtual machines on a host: create, back up, boot-test, restore)](docs/KVM-GUESTS.md)
 
 ## License
 

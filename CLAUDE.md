@@ -44,6 +44,8 @@ envs/
     alerts/                 # optional Prometheus alert-group fragments (merged by observability.sh)
     kafka-users/            # optional Strimzi KafkaUsers from kafka.sh --provision-credentials
                             #   (no secrets in them; re-applied by every kafka.sh run)
+    guests/<guest>/         # optional KVM guests on the host: guest.properties + authorized_keys
+                            #   or user-data.yml (public keys only; tools/kvm/guest.sh)
     secrets.plain/          # plaintext secrets — gitignored, NEVER committed
     secrets.sops/           # age-encrypted secrets — committed
                             #   (incl. `kubeconfig`: sops-binary copy, tools/sops/kubeconfig.sh)
@@ -71,6 +73,10 @@ service hostname is derived from it: `dex.<HOSTNAME>`, `harbor.<HOSTNAME>`, `arg
    an environment lists the ones it needs in `env.properties` `UP_OPTIONAL_STEPS`; `tools/up.sh <env>`
    runs steps 2–8 in order, resumable. Env-specific leftovers live in `envs/<env>/CLAUDE.md`
    under "Post-provision checklist".
+
+Outside this sequence: `tools/kvm/guest.sh <env> <guest> <command>` runs a virtual machine on a
+host next to (or instead of) Kubernetes — `up`, `status`, `backup`, `boot-test`, `restore`, `down`
+(docs/KVM-GUESTS.md). `down` needs `--confirm <guest>`; it keeps the disk and the backup sets.
 
 ## Conventions all scripts follow
 
