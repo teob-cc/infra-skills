@@ -1,0 +1,4 @@
+#cloud-config
+# Characters a shell would act on: they must reach the host unchanged.
+runcmd:
+  - echo "$(id) `hostname` $HOME 'single' \"double\" \\ & ; | > /dev/null"

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for virsh in tests/kvm-guest/run.sh, for the functions of the host script that are run
+# here: answers from files in $STUB_VIRSH and logs every call that changes something.
+set -uo pipefail
+d="${STUB_VIRSH:?}"
+case "$1" in
+  net-dumpxml) cat "$d/net.xml" ;;
+  net-dhcp-leases) cat "$d/leases" ;;
+  net-update) printf '%s\n' "$*" >> "$d/changes" ;;
+  dumpxml) cat "$d/xpath" ;;
+  domblklist) cat "$d/blk" ;;
+  *) echo "virsh stub: unexpected $*" >&2; exit 1 ;;
+esac

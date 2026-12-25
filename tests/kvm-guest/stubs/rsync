@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Stand-in for rsync in tests/kvm-guest/run.sh: logs its arguments to $STUB_LOG.rsync. When the
+# destination is a local directory, copies $STUB_SET (a canned backup set) into it.
+set -uo pipefail
+printf '%s\n' "$*" >> "${STUB_LOG:?}.rsync"
+dest="${*: -1}"
+if [[ "$dest" != *:* && -n "${STUB_SET:-}" ]]; then cp -R "$STUB_SET"/. "$dest"; fi
