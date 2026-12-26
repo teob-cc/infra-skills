@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the CI pool (docs/CI-POOL.md) without a cluster, a server or GitHub: kubectl, helm and the rest are
-# stand-ins in stubs/. Runs scale-sets.sh (tools/k3s/runner-scale-sets.sh), autoscaler.sh
+# stand-ins in stubs/, host/ (the k3s server) and up/. Runs scale-sets.sh (tools/k3s/runner-scale-sets.sh), autoscaler.sh
 # (tools/k3s/ci-autoscaler.sh) and keeper.sh (tools/k3s/ci-pool/keeper.sh).
 #
 # Usage: tests/ci-pool/run.sh   (needs bash, jq, openssl)
@@ -12,4 +12,5 @@ for part in "$HERE"/[a-z]*.sh; do
   echo "== $(basename "$part" .sh)"
   bash "$part" || status=1
 done
+if command -v promtool >/dev/null; then echo "== alerts"; promtool test rules "$HERE/alerts-test.yml" || status=1; else echo "== alerts: skipped, no promtool"; fi
 exit "$status"

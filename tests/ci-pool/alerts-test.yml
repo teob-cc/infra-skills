@@ -1,0 +1,46 @@
+# promtool test rules tests/ci-pool/alerts-test.yml (run.sh does it when promtool is there)
+rule_files: [../../tools/k3s/ci-pool/alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: a healthy pool and a healthy keeper are silent
+    interval: 1m
+    input_series:
+      - {series: 'kube_namespace_status_phase{namespace="ci-apps",phase="Active"}', values: 1x60}
+      - {series: 'kube_pod_status_ready{namespace="arc-systems",pod="fake-ci-apps-754b578d-listener",condition="true"}', values: 1x60}
+      - {series: 'infra_ci_pool_last_run_seconds{env="fake"}', values: 0+60x60}
+      - {series: 'infra_ci_pool_servers{env="fake"}', values: 1x60}
+      - {series: 'infra_ci_pool_paused{env="fake"}', values: 0x60}
+      - {series: 'infra_ci_pool_problems{env="fake"}', values: 0x60}
+      - {series: 'infra_ci_pool_servers_without_node{env="fake"}', values: 1x29 0x30}
+      - {series: 'infra_ci_pool_nodes_quarantined{env="fake"}', values: 1x3 0x56}
+      - {series: 'infra_ci_pool_budget_stop{env="fake"}', values: 0x60}
+      - {series: 'infra_ci_pool_join_token_age_seconds{env="fake"}', values: 80000+60x60}
+      - {series: 'infra_ci_pool_oldest_server_seconds{env="fake"}', values: 0+60x60}
+    promql_expr_test:
+      - {expr: 'count(ALERTS{alertstate="firing"}) or vector(0)', eval_time: 50m, exp_samples: [{labels: '{}', value: 0}]}
+  - name: only the pool whose listener is gone fires
+    interval: 1m
+    input_series:
+      - {series: 'kube_namespace_status_phase{namespace="ci-apps",phase="Active"}', values: 1x60}
+      - {series: 'kube_namespace_status_phase{namespace="ci-my-apps",phase="Active"}', values: 1x60}
+      - {series: 'kube_pod_status_ready{namespace="arc-systems",pod="fake-ci-my-apps-754b578d-listener",condition="true"}', values: 1x60}
+      - {series: 'kube_pod_status_ready{namespace="arc-systems",pod="fake-ci-apps-754b578d-listener",condition="true"}', values: 0x60}
+      - {series: 'kube_pod_status_ready{namespace="arc-systems",pod="arc-gha-rs-controller-5b8c-x2",condition="true"}', values: 1x60}
+    promql_expr_test:
+      - expr: 'count by (alertname, pool) (ALERTS{alertstate="firing"})'
+        eval_time: 30m
+        exp_samples: [{labels: '{alertname="CIPoolWithoutListener",pool="apps"}', value: 1}]
+  - name: everything that can go wrong with rented servers
+    interval: 1m
+    input_series:
+      - {series: 'infra_ci_pool_last_run_seconds{env="fake"}', values: 0x120}
+      - {series: 'infra_ci_pool_servers{env="fake"}', values: 1x120}
+      - {series: 'infra_ci_pool_paused{env="fake"}', values: 1x120}
+      - {series: 'infra_ci_pool_problems{env="fake"}', values: 2x120}
+      - {series: 'infra_ci_pool_servers_without_node{env="fake"}', values: 1x120}
+      - {series: 'infra_ci_pool_nodes_quarantined{env="fake"}', values: 1x120}
+      - {series: 'infra_ci_pool_budget_stop{env="fake"}', values: 1x120}
+      - {series: 'infra_ci_pool_join_token_age_seconds{env="fake"}', values: 130000x120}
+      - {series: 'infra_ci_pool_oldest_server_seconds{env="fake"}', values: 50000x120}
+    promql_expr_test:
+      - {expr: 'count(count by (alertname) (ALERTS{alertstate="firing"}))', eval_time: 100m, exp_samples: [{labels: '{}', value: 8}]}

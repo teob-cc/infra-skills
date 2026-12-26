@@ -42,6 +42,7 @@ envs/
     pomerium-routes.yaml    # auth-proxy routing rules
     apps/                   # ArgoCD Application manifests + Helm charts
     alerts/                 # optional Prometheus alert-group fragments (merged by observability.sh)
+    ci-pools/<pool>.properties, ci-autoscaler.properties   # optional CI pools (docs/CI-POOL.md)
     kafka-users/            # optional Strimzi KafkaUsers from kafka.sh --provision-credentials
                             #   (no secrets in them; re-applied by every kafka.sh run)
     guests/<guest>/         # optional KVM guests on the host: guest.properties + authorized_keys
@@ -82,6 +83,11 @@ host next to (or instead of) Kubernetes — `up`, `status`, `backup`, `boot-test
 outside Kubernetes, that operators' devices, worker nodes and backup targets dial, with a firewall
 table that says what each kind of peer may reach (docs/GATE.md). Peers are a committed file,
 `envs/<env>/gate/peers`; `down` needs `--confirm <env>`.
+
+`tools/k3s/runner-scale-sets.sh <env> <command> [<pool>]` runs CI pools as GitHub runner scale sets, one
+pod per job, beside or instead of `github-action-runner.sh`; pools are committed files,
+`envs/<env>/ci-pools/<pool>.properties`. `tools/k3s/ci-autoscaler.sh <env> <command>` rents Hetzner servers
+for jobs that wait (docs/CI-POOL.md): `up` allows spending, `down --confirm <env>` deletes the rented servers.
 
 ## Conventions all scripts follow
 

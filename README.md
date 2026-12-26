@@ -134,6 +134,7 @@ The seams and how to add a provider: [docs/VERTICALS.md](docs/VERTICALS.md).
 - [Kafka-journal operations (Apache Kafka + ScyllaDB)](docs/KAFKA-JOURNAL-OPS.md)
 - [Grafana across clusters (metrics export, remote datasources, framing)](docs/GRAFANA-ACROSS-CLUSTERS.md)
 - [KVM guests (virtual machines on a host: create, back up, boot-test, restore)](docs/KVM-GUESTS.md)
+- [CI pools (a pod per job, rented servers for jobs that wait)](docs/CI-POOL.md)
 
 ## License
 
