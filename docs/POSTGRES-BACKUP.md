@@ -43,8 +43,8 @@ PG_WAL_ARCHIVE=minio
 then `tools/k3s/postgres.sh <env>`. postgres.sh then sets up the following:
 
 1. It installs the **Barman Cloud plugin** with Helm into the operator's namespace (`cnpg-system`).
-   - The chart version is `BARMAN_PLUGIN_CHART_VERSION`, default 0.8.1, which is plugin v0.15.1.
-   - The plugin needs CloudNativePG 1.26 or later, and cert-manager for the TLS between operator and
+   - The chart version is `BARMAN_PLUGIN_CHART_VERSION`, default 0.9.0, which is plugin v0.16.0.
+   - The plugin needs CloudNativePG 1.30 or later, and cert-manager for the TLS between operator and
      plugin; `identity.sh` installs cert-manager.
    - A plugin that is already running is never upgraded: the new sidecar image would restart every
      instance. The script prints the upgrade command instead.
@@ -86,7 +86,7 @@ in-tree `spec.backup.barmanObjectStore`, the script says so. Follow the plugin's
 [migration guide](https://cloudnative-pg.io/plugin-barman-cloud/docs/migration/) first: two archivers
 must never run at once.
 
-If the operator is older than 1.26, the script stops with an error. Upgrade the operator first (see the
+If the operator is older than 1.30, the script stops with an error. Upgrade the operator first (see the
 `CNPG_VERSION` note in postgres.sh).
 
 ## Checking that it works

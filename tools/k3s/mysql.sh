@@ -1048,12 +1048,16 @@ deploy_mysql_exporter() {
   local mysql_pod
   mysql_pod=$(get_mysql_pod)
   if [[ -n "$mysql_pod" ]]; then
+    # The Secret's password when there is one: the exporter reads it only at start, so a new one
+    # on every run would lock out a pod that this run does not restart. CREATE USER IF NOT EXISTS
+    # keeps the password of a user that is already there; ALTER USER makes it the Secret's.
     local exporter_pass
-    exporter_pass=$(openssl rand -base64 16 | tr -d '\n')
+    exporter_pass=$(kubectl -n "$NAMESPACE_MYSQL" get secret mysql-exporter-credentials -o jsonpath='{.data.MYSQL_PASSWORD}' 2>/dev/null | base64 -d 2>/dev/null || true)
+    [[ -n "$exporter_pass" ]] || exporter_pass=$(openssl rand -base64 16 | tr -d '\n')
 
     info "Creating mysqld-exporter user..."
     printf '%s\n' \
-      "CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" 2>/dev/null || {
+      "CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; ALTER USER 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" 2>/dev/null || {
       warn "Failed to create exporter user (may already exist)"
       # Try to retrieve existing password from secret
       exporter_pass=$(kubectl -n "$NAMESPACE_MYSQL" get secret mysql-exporter-credentials -o jsonpath='{.data.MYSQL_PASSWORD}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
@@ -1106,7 +1110,7 @@ spec:
     spec:
       containers:
       - name: mysqld-exporter
-        image: prom/mysqld-exporter:v0.16.0@sha256:617b7244a31922c30eeddb0e3b39b4c125e890d46179be4a30561b20f111ca6c
+        image: prom/mysqld-exporter:v0.21.0@sha256:afad0c59a154fea24ca5ea0e6f95f2b0b168601b111266963dc8a347715b5318
         imagePullPolicy: IfNotPresent
         args:
         - --config.my-cnf=/etc/mysql-exporter/.my.cnf
