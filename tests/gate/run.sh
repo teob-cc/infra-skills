@@ -253,7 +253,7 @@ refused "--rotate-key with --params-from" "does not go with it" fake init --rota
 fresh_envs; rm -f "$WORK/envs/other/secrets.sops/gate.conf"
 git -C "$WORK/envs" init -q
 refused "secrets.plain not ignored by git: refused" "is not git-ignored" other init
-check "... and nothing written" [ ! -e "$WORK/envs/other/secrets.plain/gate.conf" ] && [ ! -e "$WORK/envs/other/secrets.sops/gate.conf" ]
+check "... and nothing written" bash -c '[ ! -e "$1/secrets.plain/gate.conf" ] && [ ! -e "$1/secrets.sops/gate.conf" ]' _ "$WORK/envs/other"
 rm -rf "$WORK/envs/.git"
 printf 'not a key file\nPrivateKey = %s\n' "$PRIVATE" > "$WORK/envs/fake/secrets.sops/gate.conf"
 refused "a secret with a line that is not a setting" "neither the key nor an obfuscation setting" fake up
@@ -368,7 +368,7 @@ log="$(cat "$STUB_LOG.host")"
 check "first up: the new table is checked before anything is written" contains "$(head -n 1 "$STUB_LOG.host")" "nft -c -f"
 check "first up: the settings are for root only" [ "$(mode "$STUB_HOST/etc/gate.conf")$(mode "$STUB_HOST/etc")" = 600700 ]
 check "first up: the settings hold the key and the peers" bash -c '[[ "$(cat "$1")" == *"PrivateKey = $2"* && "$(grep -c "^\[Peer\]" "$1")" = 5 ]]' _ "$STUB_HOST/etc/gate.conf" "$PRIVATE"
-check "first up: helper and unit are in place" [ -x "$STUB_HOST/lib/gate-apply" ] && [ -s "$STUB_HOST/systemd/infra-gate.service" ]
+check "first up: helper and unit are in place" bash -c '[ -x "$1/lib/gate-apply" ] && [ -s "$1/systemd/infra-gate.service" ]' _ "$STUB_HOST"
 check "first up: the unit is enabled and started, not restarted" bash -c '[[ "$1" == *"systemctl daemon-reload"* && "$1" == *"systemctl enable infra-gate.service"* && "$1" == *"systemctl start infra-gate.service"* && "$1" != *"systemctl restart"* ]]' _ "$log"
 check "first up: forwarding is switched on and kept" bash -c '[[ "$1" == *"sysctl -q -w net.ipv4.ip_forward=1"* && "$(cat "$2")" == "net.ipv4.ip_forward = 1" ]]' _ "$log" "$STUB_HOST/sysctl.conf"
 check "first up: ufw opens the port and the interface" bash -c '[[ "$1" == *"ufw allow 51900/udp comment infra-gate"* && "$1" == *"ufw allow in on gate0 comment infra-gate"* && "$1" == *"ufw route allow in on gate0 out on gate0 comment infra-gate"* ]]' _ "$log"

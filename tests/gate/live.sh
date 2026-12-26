@@ -60,7 +60,7 @@ docker network create "$P-net" >/dev/null
 for c in server laptop w1 w2 store; do
   fwd=0; [[ $c != server ]] || fwd=1
   docker run -d --platform linux/amd64 --name "$P-$c" --network "$P-net" --cpus 1 --memory 256m \
-    --cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv4.ip_forward=$fwd \
+    --cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv4.ip_forward=$fwd --init \
     --entrypoint sleep "$IMAGE" 3600 >/dev/null
   in_c "$c" apk add --no-cache -q nftables iproute2 netcat-openbsd coreutils >/dev/null
   # Something answers on every port the checks try, so a refusal is the firewall's and not a closed port.

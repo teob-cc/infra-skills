@@ -163,6 +163,70 @@ exits 1 on any difference, so it fits a cron job or `doctor`. `up` repairs what 
 `down --confirm <env>` stops the gate and removes the unit, the settings, the key and the
 firewall table. The binaries stay. Workers that reach the cluster over the gate lose it.
 
+## The peer's side on a Linux machine
+
+`tools/gate/peer.sh` sets up the other end on a Linux machine with systemd: a worker node, or a
+server that must dial one or more gates. A laptop, a phone or a NAS uses `client-config` and the
+AmneziaWG app or `awg-quick` instead.
+
+```bash
+tools/gate/peer.sh worker1 host-setup --env prod --binaries ~/gate-binaries --ssh-host <address>
+tools/gate/gate.sh prod add-peer worker1 --role node --public-key <the key host-setup printed>
+tools/gate/peer.sh worker1 up --env prod --ssh-host <address>
+tools/gate/peer.sh worker1 status --ssh-host <address>
+tools/gate/peer.sh worker1 down --confirm worker1 --ssh-host <address>
+```
+
+The first argument is the peer's name in `gate/peers`. `--ssh-host` is always needed: the
+machine's address is in no environment's files. `--ssh-user` and `--ssh-key` work as in `gate.sh`.
+
+`host-setup` checks the TUN device and, with `--binaries DIR`, installs the same two programs the
+same way as on the gate's host. It makes the machine's private key in `/etc/infra-gate-peer/key`
+when there is none, and prints the public key. The private key is made on the machine and never
+leaves it; a second run keeps it. For every `--env` that does not have the peer with this key yet,
+`host-setup` prints the `add-peer` call that is still to run.
+
+`up` asks the machine for its public key and refuses unless every `--env` has the peer with that
+key. The tunnel settings are what `client-config` prints, so the gate's files say what the peer
+may send to. They go to the machine with a placeholder for the private key, and the machine puts
+its own key in. `up` puts these on the machine and replaces only what differs:
+
+| Path | What |
+| --- | --- |
+| `/etc/infra-gate-peer/key` | the machine's private key, from `host-setup` |
+| `/etc/infra-gate-peer/peer.conf` | the key, the obfuscation settings, one `[Peer]` section a gate |
+| `/etc/infra-gate-peer/peer.env` | interface, address, MTU, routes |
+| `/usr/local/lib/infra-gate-peer/peer-apply` | the helper the unit calls |
+| `/etc/systemd/system/infra-gate-peer.service` | the unit |
+
+The interface is `gatep0`; `up --iface` gives it another name, and `up` refuses a name that
+another interface on the machine has. It has the peer's address and one
+route for every network a gate lets the peer send to. The unit starts before k3s, so a worker
+finds the interface when its agent starts. The peer listens on no fixed port. There is no firewall
+table on this side: the gate decides what reaches the peer. When ufw is active, `up` lets the
+interface through it, and `down` takes that back.
+
+A second `up` changes nothing: no restart, no new handshake. Changed settings are applied to the
+running tunnel, and a gate that stays keeps its session. Only a changed unit restarts it, as
+another interface name does.
+
+**Several gates.** Repeat `--env`. The machine has one interface and one address, and a `[Peer]`
+section for every gate:
+
+- The peer has the same address in the file of every gate. That is an address in
+  `GATE_DEVICE_SUBNET`, so the peer is an operator or a target there. A node dials one gate.
+- The gates have the same obfuscation settings (`init --params-from`). `up` reads them from
+  every gate and refuses when they differ: one tunnel has one set.
+- Every environment has a `GATE_SUBNET` of its own. `up` refuses when two gates name one network.
+- `up` with fewer `--env` takes the gate that is no longer named out of the tunnel.
+
+`status` prints the unit, the interface with its address, and for every gate its endpoint, the age
+of the last handshake and the bytes that passed.
+
+`down --confirm <name>` stops the tunnel and removes the unit, the helper and the settings. The
+private key and the binaries stay, so a later `up` needs no new `add-peer`. With `--forget-key`
+the key goes too; then take the peer out of every gate with `remove-peer`.
+
 ## What the gate does not do
 
 - No access by identity: a peer is a key. Who holds the key is the peer. Keep the list short and
@@ -181,3 +245,5 @@ firewall table. The binaries stay. Workers that reach the cluster over the gate 
   `ip` in containers, a server and four peers. It checks who reaches what, that adding, removing
   and re-keying one peer leaves the others up, and that `check` finds a peer changed by hand.
   Not covered there: systemd itself (a stand-in runs the unit's lines) and ufw.
+- `tests/gate/peer-run.sh` (stand-ins) and `tests/gate/peer-live.sh` (docker: two gates and a
+  machine that dials both) — the same two for `tools/gate/peer.sh`.
