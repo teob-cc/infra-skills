@@ -77,16 +77,18 @@ APP_UID="${BACKUP_APP_UID:-}"
 DATA_DIR="/data/users"
 # k3s local-path PVC root (where Harbor registry, Nexus, Grafana, etc. live).
 # Live Postgres PGDATA is excluded — back that up via pg_dump instead.
-K3S_STORAGE_DIR="/data/k3s-storage"
-# Glob fragments matched against PVC dir names under $K3S_STORAGE_DIR.
-# rdiff-backup --exclude takes shell globs against the source root.
+# The sweep takes the first of these that exists on the node: the redirect to /data that
+# provision-hetzner-baremetal.sh sets up, or k3s's own default on a node that never got it.
+K3S_STORAGE_DIRS="/data/k3s-storage /var/lib/rancher/k3s/storage"
+# Globs matched against PVC dir names; the sweep puts the PVC root in front of them
+# (rdiff-backup --exclude takes shell globs against the source root).
 # CloudNativePG volumes (live PGDATA) are not listed here: the sweep looks them up
 # by their cnpg.io/cluster label at run time, whatever the cluster is called. A name
 # glob covered only postgres-cluster and swept every other CNPG cluster's PGDATA.
 K3S_STORAGE_EXCLUDES=(
-  "${K3S_STORAGE_DIR}/*_observability_storage-loki-*" # logs are recreatable
-  "${K3S_STORAGE_DIR}/*_harbor_data-harbor-trivy-*"   # CVE-DB cache
-  "${K3S_STORAGE_DIR}/*_harbor_harbor-registry*"      # images rebuild from source in CI
+  "*_observability_storage-loki-*" # logs are recreatable
+  "*_harbor_data-harbor-trivy-*"   # CVE-DB cache
+  "*_harbor_harbor-registry*"      # images rebuild from source in CI
 )
 
 # --- Parse arguments ---
@@ -144,7 +146,7 @@ REMOTE_BACKUP_BASE="${BACKUP_REMOTE_BASE:-}"    # base dir for backup repos, e.g
 REMOTE_RDIFF_BIN="${BACKUP_REMOTE_RDIFF:-rdiff-backup}"
 read -r -a extra_excludes <<< "${BACKUP_K3S_EXCLUDES:-}"   # read -a splits without globbing
 for pattern in ${extra_excludes[@]+"${extra_excludes[@]}"}; do
-  K3S_STORAGE_EXCLUDES+=("${K3S_STORAGE_DIR}/${pattern}")
+  K3S_STORAGE_EXCLUDES+=("${pattern}")
 done
 
 # --- Resolve SSH target ---
@@ -233,7 +235,7 @@ if $RUN_NOW; then
     err "${K3S_SWEEP} is not installed; run $0 ${ENV_NAME} first."
     exit 1
   fi
-  log "  ${K3S_STORAGE_DIR} -> ${REMOTE_K3S_BACKUP_DIR}"
+  log "  k3s volumes -> ${REMOTE_K3S_BACKUP_DIR}"
   remote "${K3S_SWEEP}"
   log "Backup complete."
   exit 0
@@ -367,13 +369,18 @@ sweep=$(cat << 'SWEEP'
 # nas-backup-k3s-storage — rdiff the k3s PVC root to the backup host.
 # Installed by infra-skills/tools/backup.sh; run by root's crontab.
 set -euf
-src="@SRC@"
-[ -d "$src" ] || { echo "$src not present, nothing to back up"; exit 0; }
+src=
+for d in @SRCS@; do
+  if [ -d "$d" ]; then src=$(readlink -f "$d"); break; fi
+done
+# A failure, not "nothing to back up": a sweep that looks in the wrong place must not pass for a
+# good one. It stamps nothing, so NasBackupStale fires.
+[ -n "$src" ] || { echo "no k3s volume dir on this node (looked for: @SRCS@)" >&2; exit 1; }
 cnpg=$(k3s kubectl get pvc -A -l cnpg.io/cluster \
   -o jsonpath='{range .items[*]}{.spec.volumeName}_{.metadata.namespace}_{.metadata.name}{"\n"}{end}')
 set --
 for d in $cnpg; do set -- "$@" --exclude "$src/$d"; done
-for g in @EXCLUDES@; do set -- "$@" --exclude "$g"; done
+for g in @EXCLUDES@; do set -- "$@" --exclude "$src/$g"; done
 rc=0
 rdiff-backup "$@" --remote-schema '@SCHEMA@' "$src" '@DEST@' || rc=$?
 # Exit 2 is "warnings only": a file changed while it was read (a live PVC: Prometheus' WAL, a request
@@ -382,7 +389,7 @@ rdiff-backup "$@" --remote-schema '@SCHEMA@' "$src" '@DEST@' || rc=$?
 /usr/local/bin/nas-backup-stamp '@REPO@'
 SWEEP
 )
-sweep=${sweep//@SRC@/$K3S_STORAGE_DIR}
+sweep=${sweep//@SRCS@/$K3S_STORAGE_DIRS}
 sweep=${sweep//@EXCLUDES@/$static_excludes}
 sweep=${sweep//@SCHEMA@/$RDIFF_SCHEMA}
 sweep=${sweep//@DEST@/${BACKUP_TARGET_USER}@${BACKUP_TARGET_HOST}::${REMOTE_K3S_BACKUP_DIR}}
@@ -467,7 +474,7 @@ CRON_BLOCK="${CRON_BEGIN}
 # Backup ${DATA_DIR} to the backup host over the VPN at 06:00
 0 6 * * * rdiff-backup --remote-schema '${RDIFF_SCHEMA_CRON}' ${DATA_DIR} ${BACKUP_TARGET_USER}@${BACKUP_TARGET_HOST}::${REMOTE_BACKUP_DIR} && /usr/local/bin/nas-backup-stamp ${ENV_NAME}
 
-# Backup ${K3S_STORAGE_DIR} (Nexus, Grafana, app volumes, etc.) at 06:15.
+# Backup the k3s volumes (Nexus, Grafana, app volumes, etc.) at 06:15.
 # Excludes live PGDATA (use pg_dump), Loki logs, Trivy cache, and Harbor blobs.
 15 6 * * * ${K3S_SWEEP}
 
@@ -493,13 +500,20 @@ kept=$( (crontab -l 2>/dev/null || true) | awk -v b="$begin" -v e="$end" -v t="$
   $0 == e { skip = 0; next }
   skip { next }
   index($0, t) || index($0, s) { next }
-  /^# (Backup \/data\/|Excludes live PGDATA|Remove increments older than)/ { next }
+  /^# (Backup \/data\/|Backup the k3s volumes|Excludes live PGDATA|Remove increments older than)/ { next }
   { print }' | cat -s | sed '/./,$!d')
 { if [ -n "$kept" ]; then printf '%s\n\n' "$kept"; fi; printf '%s\n' "$block"; } | crontab -
 MERGE
 } > "$CRON_MERGE_TMP"
 remote "bash -s" < "$CRON_MERGE_TMP"
 rm -f "$CRON_MERGE_TMP"
+
+# NasBackupStale compares a stamp with the clock, so a repo that never had a good run has no
+# stamp and never alerts. Give such a repo one now: if its first runs fail, the alert fires
+# after 26h. An existing stamp is left alone.
+for repo in "$ENV_NAME" "${ENV_NAME}-k3s-storage" "${ENV_NAME}-k3s-server-state"; do
+  remote "test -e ${TEXTFILE_DIR}/nas_backup_${repo}.prom || /usr/local/bin/nas-backup-stamp ${repo}"
+done
 
 info "Cron jobs installed."
 remote crontab -l
@@ -519,7 +533,7 @@ fi
 echo
 log "Backup provisioning complete for ${ENV_NAME}."
 log "  Backup user:    ${BACKUP_USER} (UID ${BACKUP_UID})"
-log "  Sources:        ${DATA_DIR} (incl. ${K3S_STATE_DIR}), ${K3S_STORAGE_DIR} (excl. live PGDATA, Loki, Trivy)"
+log "  Sources:        ${DATA_DIR} (incl. ${K3S_STATE_DIR}), k3s volumes (excl. live PGDATA, Loki, Trivy)"
 log "  Remote (users): ${BACKUP_TARGET_USER}@${BACKUP_TARGET_HOST}:${REMOTE_BACKUP_DIR}"
 log "  Remote (k3s):   ${BACKUP_TARGET_USER}@${BACKUP_TARGET_HOST}:${REMOTE_K3S_BACKUP_DIR}"
 log "  Schedule:       daily 05:45 (k3s server state), 06:00 (users), 06:15 (k3s-storage), 06:30/35 (cleanup users ${BACKUP_USERS_RETENTION}, k3s ${BACKUP_RETENTION})"

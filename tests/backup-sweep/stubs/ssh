@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for ssh in tests/backup-sweep/run.sh: no host is contacted. Logs every remote command and
+# keeps what would have been written to the sweep's path.
+set -uo pipefail
+cmd="${*: -1}"
+printf '%s\n' "$*" >> "${STUB_LOG:?}"
+case "$cmd" in
+  *"cat > /usr/local/bin/nas-backup-k3s-storage"*) cat > "${STUB_SWEEP:?}" ;;
+  "cat > "*|"tee "*|"bash -s") cat > /dev/null ;;
+  *"-o name | wc -l"*) echo 1 ;;
+  *" test backup@"*) echo "Server OK" ;;
+esac
+exit 0
