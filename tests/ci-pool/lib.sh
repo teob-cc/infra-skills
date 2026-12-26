@@ -1,6 +1,7 @@
 # Shared by the parts of run.sh.
 # shellcheck shell=bash
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC2034  # used by the parts
 REPO="$(cd "$HERE/../.." && pwd)"
 WORK="$(mktemp -d -t ci-pool-test-XXXX)"
 trap 'rm -rf "$WORK"' EXIT
