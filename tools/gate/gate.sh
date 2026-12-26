@@ -4,7 +4,8 @@
 set -euo pipefail
 
 # The gate of an environment's server (docs/GATE.md): an AmneziaWG tunnel end on the host itself,
-# outside Kubernetes, that operators' devices, worker nodes and backup targets dial. It is a
+# outside Kubernetes, that operators' devices, servers, worker nodes and backup targets dial. Gates
+# can be linked: a device that dials one gate then reaches the machines of every gate. It is a
 # userspace amneziawg-go process under systemd, so it needs no kernel module and survives kernel
 # updates. A firewall table of its own says what each kind of peer may reach; everything else that
 # enters or leaves the tunnel is dropped. There is no controller and no page that hands out keys:
@@ -36,7 +37,9 @@ Commands:
                        them into secrets.sops/gate.conf and write the public key to gate/server.pub.
                        Refuses when they exist.
   render               Print what "up" would put on the host: the tunnel's peers, the firewall
-                       table, the systemd unit. Reads no secret and contacts nothing.
+                       table, the systemd unit. Reads no secret and contacts nothing. With --out
+                       DIR the files are written there instead, for a host that something other
+                       than "up" sets up.
   host-setup           Check the host (TUN device, nftables) and, with --binaries, install
                        amneziawg-go and awg there.
   up                   Put the settings, the peers and the firewall table on the host and start the
@@ -48,15 +51,25 @@ Commands:
   add-peer NAME        Add a peer to gate/peers and apply. The same peer again changes nothing.
   remove-peer NAME     Take a peer out of gate/peers and apply: its tunnel ends at once.
   client-config NAME   Print the tunnel settings for the peer's own side, without a private key.
+                       For a link: the add-peer call that makes this gate a link of the other one.
   down                 Stop the gate and remove its unit, settings, key and firewall table from the
                        host. The binaries stay.
 
 Flags:
-  --role ROLE          add-peer: operator, node or target (see docs/GATE.md)
+  --role ROLE          add-peer: operator, node, host, target or link (see docs/GATE.md)
   --public-key KEY     add-peer: the peer's public key; its private key never leaves the peer
+  --networks LIST      add-peer, link: the networks behind the other gate, its own range first,
+                       e.g. 10.91.0.0/24
+  --endpoint HOST:PORT add-peer, link: where this gate dials the other one. Without it this gate
+                       waits for the other to dial
+  --behind LINK        add-peer, target: the machine is a peer of the gate behind that link; in
+                       place of --public-key
+  --lan ADDRESS        add-peer, target: the machine has no tunnel; it is at this address of the
+                       gate's own network and the gate passes the ports on; in place of --public-key
   --address ADDR       add-peer: the peer's tunnel address (default: the lowest free one,
-                       .50-.250 for a node, .10-.49 otherwise)
-  --ports LIST         add-peer: what the server may open on the peer, e.g. tcp/22,udp/53
+                       .50-.250 for a node or a host, .10-.49 otherwise; a link and a target
+                       behind a link need it)
+  --ports LIST         add-peer: what may be opened on the peer, e.g. tcp/22,udp/53
                        (target: required; node: in addition to the cluster's ports)
   --replace            add-peer: the name exists with another key, address, role or ports: take
                        the new ones
@@ -70,6 +83,11 @@ Flags:
                        when the unit itself changed
   --peer-only          client-config: print only the [Peer] section, to add to an interface the
                        device already has
+  --exit               client-config, operator: settings that send all traffic of the device
+                       through the gate (needs GATE_EXIT=yes)
+  --out DIR            render: write the files for the host into DIR
+  --with-secret        render --out: put the private key and the obfuscation settings into
+                       gate.conf (reads the secret); without it gate.conf lacks them
   --confirm ENV        down: required, the environment's name
   --ssh-host ADDR      Address of the host (default: EXTERNAL_IP)
   --ssh-user USER      Login on the host (default: root; another login needs sudo without password)
@@ -92,6 +110,7 @@ case "$COMMAND" in
 esac
 
 ROLE=""; PUBLIC_KEY=""; ADDRESS_FLAG=""; PORTS_FLAG=""; REPLACE=false; APPLY=true; PARAMS_FROM=""; ROTATE_KEY=false
+NETWORKS_FLAG=""; ENDPOINT_FLAG=""; BEHIND_FLAG=""; LAN_FLAG=""; EXIT_FLAG=false; OUT_DIR=""; WITH_SECRET=false
 BINARIES_DIR=""; RESTART=false; PEER_ONLY=false; CONFIRM=""; SSH_HOST_FLAG=""; SSH_USER="root"; SSH_KEY=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -99,6 +118,13 @@ while [[ $# -gt 0 ]]; do
     --public-key) PUBLIC_KEY="${2:?--public-key needs a key}"; shift 2 ;;
     --address) ADDRESS_FLAG="${2:?--address needs an address}"; shift 2 ;;
     --ports) PORTS_FLAG="${2:?--ports needs a list}"; shift 2 ;;
+    --networks) NETWORKS_FLAG="${2:?--networks needs a list}"; shift 2 ;;
+    --endpoint) ENDPOINT_FLAG="${2:?--endpoint needs host:port}"; shift 2 ;;
+    --behind) BEHIND_FLAG="${2:?--behind needs the name of a link}"; shift 2 ;;
+    --lan) LAN_FLAG="${2:?--lan needs an address}"; shift 2 ;;
+    --exit) EXIT_FLAG=true; shift ;;
+    --out) OUT_DIR="${2:?--out needs a directory}"; shift 2 ;;
+    --with-secret) WITH_SECRET=true; shift ;;
     --replace) REPLACE=true; shift ;;
     --no-apply) APPLY=false; shift ;;
     --params-from) PARAMS_FROM="${2:?--params-from needs an environment}"; shift 2 ;;
@@ -128,7 +154,7 @@ SOPS_FILE="${ENV_DIR}/secrets.sops/${SECRET_NAME}"
 PLAIN_FILE="${ENV_DIR}/secrets.plain/${SECRET_NAME}"
 
 # The gate's settings come from the environment's file only, never from the operator's shell.
-GATE_KEYS=(EXTERNAL_IP GATE_PORT GATE_SUBNET GATE_DEVICE_SUBNET GATE_ADDRESS GATE_MTU GATE_IFACE GATE_ENDPOINT)
+GATE_KEYS=(EXTERNAL_IP GATE_PORT GATE_SUBNET GATE_DEVICE_SUBNET GATE_ADDRESS GATE_MTU GATE_IFACE GATE_ENDPOINT GATE_EXIT GATE_EXIT_IFACE GATE_EXIT_DNS)
 # shellcheck disable=SC1090
 ENV_VALUES="$(unset "${GATE_KEYS[@]}"; source "$ENV_FILE" >/dev/null 2>&1; for k in "${GATE_KEYS[@]}"; do printf '%s\n' "${!k:-}"; done)"
 i=0
@@ -154,6 +180,31 @@ ports_list() { # <value>: tcp/22,udp/53
     proto="${item%%/*}"; number="${item#*/}"
     [[ "$item" == */* && ( "$proto" == tcp || "$proto" == udp ) ]] && port "$number" || return 1
   done
+}
+ip_number() { # <address>: as one number
+  local a b c d IFS=.
+  read -r a b c d <<<"$1"
+  echo $(((10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d))
+}
+network() { # <value>: a.b.c.d/n, n from 8 to 32, written as its first address
+  local bits="${1#*/}"
+  [[ "$1" == */* && "$bits" =~ ^[0-9]{1,2}$ ]] && ipv4 "${1%/*}" && ((10#$bits >= 8 && 10#$bits <= 32)) || return 1
+  (($(ip_number "${1%/*}") % (1 << (32 - 10#$bits)) == 0))
+}
+overlaps() { # <network> <network>: they share an address
+  local lo1 lo2 hi1 hi2
+  lo1="$(ip_number "${1%/*}")"; hi1=$((lo1 + (1 << (32 - 10#${1#*/})) - 1))
+  lo2="$(ip_number "${2%/*}")"; hi2=$((lo2 + (1 << (32 - 10#${2#*/})) - 1))
+  ((lo1 <= hi2 && lo2 <= hi1))
+}
+networks_list() { # <value>: 10.91.0.0/24,10.92.0.0/16
+  local item items
+  [[ "$1" =~ ^[0-9./,]+$ ]] || return 1
+  IFS=',' read -r -a items <<<"$1"
+  for item in "${items[@]}"; do network "$item" || return 1; done
+}
+endpoint() { # <value>: host:port
+  [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?:[0-9]+$ ]] && port "${1##*:}"
 }
 
 [[ -n "$GATE_PORT" ]] || die "GATE_PORT is not set in ${ENV_FILE}: the UDP port that peers dial"
@@ -186,6 +237,27 @@ GATE_IFACE="${GATE_IFACE:-gate0}"
 [[ "$GATE_IFACE" =~ ^[a-z][a-z0-9]{1,13}$ ]] || die "GATE_IFACE: lower-case letters and digits, at most 14 characters: $GATE_IFACE"
 GATE_ENDPOINT="${GATE_ENDPOINT:-$EXTERNAL_IP}"
 [[ -z "$GATE_ENDPOINT" || "$GATE_ENDPOINT" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "GATE_ENDPOINT: an address or a host name: $GATE_ENDPOINT"
+# Optional: operators' devices may send their Internet traffic out through this host.
+case "$GATE_EXIT" in
+  yes) GATE_EXIT=true ;;
+  ""|no) GATE_EXIT=false ;;
+  *) die "GATE_EXIT: yes or no, not '$GATE_EXIT'" ;;
+esac
+if $GATE_EXIT; then
+  # Without GATE_EXIT_IFACE the host's own routes say where such a packet leaves.
+  [[ -z "$GATE_EXIT_IFACE" || "$GATE_EXIT_IFACE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || die "GATE_EXIT_IFACE: the name of a network interface: $GATE_EXIT_IFACE"
+  [[ "$GATE_EXIT_IFACE" != "$GATE_IFACE" ]] || die "GATE_EXIT_IFACE is the tunnel interface itself: $GATE_EXIT_IFACE"
+  # The resolvers a device uses while it sends everything through the gate. Its usual one is
+  # often an address of the network it sits in, which the gate does not pass on.
+  GATE_EXIT_DNS="${GATE_EXIT_DNS:-1.1.1.1,9.9.9.9}"
+  for a in ${GATE_EXIT_DNS//,/ }; do ipv4 "$a" || die "GATE_EXIT_DNS: IPv4 addresses with commas between them: $GATE_EXIT_DNS"; done
+  [[ "$GATE_EXIT_DNS" =~ ^[0-9.,]+$ ]] || die "GATE_EXIT_DNS: IPv4 addresses with commas between them: $GATE_EXIT_DNS"
+else
+  [[ -z "$GATE_EXIT_IFACE" && -z "$GATE_EXIT_DNS" ]] || die "GATE_EXIT_IFACE and GATE_EXIT_DNS need GATE_EXIT=yes"
+fi
+# Where a packet of an exit must not go: private, shared, link-local, multicast and reserved
+# addresses. The server's own network, the pods and the services are among them.
+PRIVATE_RANGES="0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3"
 [[ -z "$PEER_ARG" ]] || peer_name "$PEER_ARG" || die "Peer name: lower-case letters, digits and '-', at most 40 characters: $PEER_ARG"
 
 # What the cluster needs between its server and a node, and nothing else: the API and the ingress
@@ -205,29 +277,67 @@ TUN_DEV="/dev/net/tun"
 ROUTE_PROTO=186
 
 # --- Peers ----------------------------------------------------------------------------------
-# gate/peers: one peer a line, "name role address public-key [ports]"; '#' starts a comment.
-#   operator  a person's device: reaches the server and every node; nothing opens a connection to it
+# gate/peers: one peer a line; '#' starts a comment.
+#   name operator address public-key
+#   name node     address public-key [ports]
+#   name host     address public-key [ports]
+#   name target   address public-key|@link|lan:address ports
+#   name link     address public-key networks [endpoint]
+#   operator  a person's device: reaches the server, every other kind of peer of this gate and
+#             everything behind a link; nothing opens a connection to it
 #   node      a worker of the cluster: reaches the API, the ingress and flannel on the server;
 #             the server and operators reach it; nodes reach each other for flannel only
-#   target    a machine the server opens connections to, on the listed ports only (a backup
-#             store); it reaches nothing
-PEER_NAMES=(); PEER_ROLES=(); PEER_ADDRS=(); PEER_KEYS=(); PEER_PORTS=()
-check_peer() { # <name> <role> <address> <key> <ports> <where>
-  local name="$1" role="$2" addr="$3" key="$4" ports="$5" where="$6"
+#   host      a server that is a device of this gate: operators reach it; it reaches targets on
+#             their ports and nothing else
+#   target    a machine that others open connections to, on the listed ports only (a backup
+#             store): the server, hosts and nodes do; it reaches nothing. "@link" in place of the
+#             key: it is a peer of the gate behind that link. "lan:address": it has no tunnel, it
+#             is in the server's own network and the gate passes the ports on to it
+#   link      another gate. Its networks are routed to it, and what comes from them is let in
+PEER_NAMES=(); PEER_ROLES=(); PEER_ADDRS=(); PEER_KEYS=(); PEER_PORTS=(); PEER_ENDS=()
+# PEER_KEYS holds the fourth field as written; PEER_PORTS the fifth, which is a link's networks.
+has_tunnel() { [[ "${PEER_KEYS[$1]}" != @* && "${PEER_KEYS[$1]}" != lan:* ]]; } # <index>
+check_peer() { # <name> <role> <address> <key> <ports> <where> [<endpoint>]
+  local name="$1" role="$2" addr="$3" key="$4" ports="$5" where="$6" end="${7:-}" net inside=false
   peer_name "$name" || die "${where}: not a peer name: $name"
-  case "$role" in operator|node|target) ;; *) die "${where}: role of ${name}: operator, node or target, not '${role}'" ;; esac
+  case "$role" in operator|node|host|target|link) ;; *) die "${where}: role of ${name}: operator, node, host, target or link, not '${role}'" ;; esac
   ipv4 "$addr" || die "${where}: address of ${name} is not IPv4: $addr"
   [[ "$addr" != "$GATE_ADDRESS" ]] || die "${where}: ${name} has the server's address ${addr}"
-  wg_key "$key" || die "${where}: public key of ${name}: 44 characters of base64"
+  [[ -z "$end" || "$role" == link ]] || die "${where}: more than five fields"
+  case "$key" in
+    @*)
+      [[ "$role" == target ]] || die "${where}: ${name} is behind a link (${key}): only a target can be"
+      peer_name "${key#@}" || die "${where}: ${name}: not the name of a link: ${key#@}" ;;
+    lan:*)
+      [[ "$role" == target ]] || die "${where}: ${name} has no tunnel (${key}): only a target can be such a machine"
+      ipv4 "${key#lan:}" || die "${where}: ${name}: not an IPv4 address: ${key#lan:}" ;;
+    *) wg_key "$key" || die "${where}: public key of ${name}: 44 characters of base64" ;;
+  esac
+  if [[ "$role" == link ]]; then
+    [[ -n "$ports" ]] || die "${where}: ${name} is a link: name the networks behind the other gate, like 10.91.0.0/24"
+    networks_list "$ports" || die "${where}: networks of ${name}: like 10.91.0.0/24,10.92.0.0/16, each written as its first address, not '${ports}'"
+    for net in ${ports//,/ }; do
+      ! overlaps "$net" "$GATE_SUBNET" || die "${where}: ${net} behind ${name} overlaps this gate's own network ${GATE_SUBNET}: every gate has a network of its own"
+      [[ -z "$GATE_DEVICE_SUBNET" ]] || ! overlaps "$net" "$GATE_DEVICE_SUBNET" || die "${where}: ${net} behind ${name} overlaps GATE_DEVICE_SUBNET ${GATE_DEVICE_SUBNET}: a device that dials this gate itself is not behind another one"
+      ! overlaps "${addr}/32" "$net" || inside=true
+    done
+    $inside || die "${where}: ${name} is a link: its address ${addr}, the other gate's own, must be in one of its networks (${ports})"
+    [[ -z "$end" ]] || endpoint "$end" || die "${where}: endpoint of ${name}: host:port, not '${end}'"
+    return 0
+  fi
   case "$role" in
     operator) [[ -z "$ports" ]] || die "${where}: ${name} is an operator: nothing opens a connection to it, so it has no ports" ;;
-    node) in_subnet "$addr" || die "${where}: ${name} is a node: its address must be a host address of ${GATE_SUBNET}, not $addr" ;;
+    node|host) in_subnet "$addr" || die "${where}: ${name} is a ${role}: its address must be a host address of ${GATE_SUBNET}, not $addr" ;;
   esac
-  # Nodes answer only addresses of these two networks, so a peer from anywhere else could not
-  # reach one; and a route to a stray address must not appear on the server.
-  in_subnet "$addr" || in_device_subnet "$addr" || die "${where}: address of ${name}: a host address of ${GATE_SUBNET}${GATE_DEVICE_SUBNET:+ or ${GATE_DEVICE_SUBNET}}, not $addr"
+  case "$key" in
+    @*) ;; # its address is in a network of the link: check_layout
+    lan:*) in_subnet "$addr" || die "${where}: ${name} has no tunnel: the address the gate answers for it must be a host address of ${GATE_SUBNET}, not $addr" ;;
+    # Nodes answer only addresses of these two networks, so a peer from anywhere else could not
+    # reach one; and a route to a stray address must not appear on the server.
+    *) in_subnet "$addr" || in_device_subnet "$addr" || die "${where}: address of ${name}: a host address of ${GATE_SUBNET}${GATE_DEVICE_SUBNET:+ or ${GATE_DEVICE_SUBNET}}, not $addr" ;;
+  esac
   case "$role" in
-    target) [[ -n "$ports" ]] || die "${where}: ${name} is a target: say what the server may open on it (ports)" ;;
+    target) [[ -n "$ports" ]] || die "${where}: ${name} is a target: say what may be opened on it (ports)" ;;
   esac
   [[ -z "$ports" ]] || ports_list "$ports" || die "${where}: ports of ${name}: like tcp/22,udp/53, not '${ports}'"
 }
@@ -237,33 +347,74 @@ check_free() { # <name> <address> <key> <where> <index to skip, or "">: no other
     [[ "$j" != "$5" ]] || continue
     [[ "${PEER_NAMES[j]}" != "$1" ]] || die "$4: the name $1 is there twice"
     [[ "${PEER_ADDRS[j]}" != "$2" ]] || die "$4: $1 would have the address of ${PEER_NAMES[j]}"
-    [[ "${PEER_KEYS[j]}" != "$3" ]] || die "$4: $1 would have the key of ${PEER_NAMES[j]}"
+    [[ "$3" == @* || "$3" == lan:* || "${PEER_KEYS[j]}" != "$3" ]] || die "$4: $1 would have the key of ${PEER_NAMES[j]}"
+  done
+}
+# What only the whole file shows: one network behind two links, a target behind a link that is
+# not there, a machine of the server's network with an address of a tunnel network.
+check_layout() { # <where>
+  local j k l net other lan found
+  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
+    if [[ "${PEER_ROLES[j]}" == link ]]; then
+      for ((k = j + 1; k < ${#PEER_NAMES[@]}; k++)); do
+        [[ "${PEER_ROLES[k]}" == link ]] || continue
+        for net in ${PEER_PORTS[j]//,/ }; do
+          for other in ${PEER_PORTS[k]//,/ }; do
+            ! overlaps "$net" "$other" || die "$1: ${net} behind ${PEER_NAMES[j]} overlaps ${other} behind ${PEER_NAMES[k]}: a network is behind one gate only"
+          done
+        done
+      done
+    fi
+    case "${PEER_KEYS[j]}" in
+      @*)
+        l="$(peer_index "${PEER_KEYS[j]#@}")" || die "$1: ${PEER_NAMES[j]} is behind ${PEER_KEYS[j]#@}, and no peer has that name"
+        [[ "${PEER_ROLES[l]}" == link ]] || die "$1: ${PEER_NAMES[j]} is behind ${PEER_KEYS[j]#@}, which is not a link"
+        found=false
+        for net in ${PEER_PORTS[l]//,/ }; do ! overlaps "${PEER_ADDRS[j]}/32" "$net" || found=true; done
+        $found || die "$1: ${PEER_NAMES[j]} is behind ${PEER_NAMES[l]}, and its address ${PEER_ADDRS[j]} is in none of the networks of that link (${PEER_PORTS[l]})" ;;
+      lan:*)
+        lan="${PEER_KEYS[j]#lan:}"
+        ! overlaps "${lan}/32" "$GATE_SUBNET" || die "$1: ${PEER_NAMES[j]} is at ${lan}, an address of the tunnel's network ${GATE_SUBNET}: lan: names its address in the server's own network"
+        [[ -z "$GATE_DEVICE_SUBNET" ]] || ! overlaps "${lan}/32" "$GATE_DEVICE_SUBNET" || die "$1: ${PEER_NAMES[j]} is at ${lan}, an address of GATE_DEVICE_SUBNET ${GATE_DEVICE_SUBNET}: lan: names its address in the server's own network"
+        for ((k = 0; k < ${#PEER_NAMES[@]}; k++)); do
+          [[ "${PEER_ROLES[k]}" == link ]] || continue
+          for net in ${PEER_PORTS[k]//,/ }; do
+            ! overlaps "${lan}/32" "$net" || die "$1: ${PEER_NAMES[j]} is at ${lan}, an address of ${net} behind ${PEER_NAMES[k]}: lan: names its address in the server's own network"
+          done
+        done ;;
+    esac
   done
 }
 read_peers() {
-  local line n=0 name role addr key ports extra
-  PEER_NAMES=(); PEER_ROLES=(); PEER_ADDRS=(); PEER_KEYS=(); PEER_PORTS=()
+  local line n=0 name role addr key ports end extra
+  PEER_NAMES=(); PEER_ROLES=(); PEER_ADDRS=(); PEER_KEYS=(); PEER_PORTS=(); PEER_ENDS=()
   [[ -f "$PEERS_FILE" ]] || return 0
   while IFS= read -r line || [[ -n "$line" ]]; do
     n=$((n + 1))
     line="${line%%#*}"
     [[ "$line" =~ [^[:space:]] ]] || continue
-    name=""; role=""; addr=""; key=""; ports=""; extra=""
-    read -r name role addr key ports extra <<<"$line"
-    [[ -z "$extra" ]] || die "${PEERS_FILE}:${n}: more than five fields"
-    check_peer "$name" "$role" "$addr" "$key" "$ports" "${PEERS_FILE}:${n}"
+    name=""; role=""; addr=""; key=""; ports=""; end=""; extra=""
+    read -r name role addr key ports end extra <<<"$line"
+    [[ -z "$extra" ]] || die "${PEERS_FILE}:${n}: more than six fields"
+    check_peer "$name" "$role" "$addr" "$key" "$ports" "${PEERS_FILE}:${n}" "$end"
     check_free "$name" "$addr" "$key" "${PEERS_FILE}:${n}" ""
-    PEER_NAMES+=("$name"); PEER_ROLES+=("$role"); PEER_ADDRS+=("$addr"); PEER_KEYS+=("$key"); PEER_PORTS+=("$ports")
+    PEER_NAMES+=("$name"); PEER_ROLES+=("$role"); PEER_ADDRS+=("$addr"); PEER_KEYS+=("$key"); PEER_PORTS+=("$ports"); PEER_ENDS+=("$end")
   done < "$PEERS_FILE"
+  check_layout "$PEERS_FILE"
 }
 peer_index() { # <name>: prints the index, or returns 1
   local j
   for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do [[ "${PEER_NAMES[j]}" == "$1" ]] && { echo "$j"; return 0; }; done
   return 1
 }
-addrs_of() { # <role>: the addresses, comma separated
+addrs_of() { # <role>: the addresses of its peers that have a tunnel to this gate, comma separated
   local j out=""
-  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do [[ "${PEER_ROLES[j]}" == "$1" ]] && out+="${out:+, }${PEER_ADDRS[j]}"; done
+  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do [[ "${PEER_ROLES[j]}" == "$1" ]] && has_tunnel "$j" && out+="${out:+, }${PEER_ADDRS[j]}"; done
+  echo "$out"
+}
+link_networks() { # the networks behind every link, comma separated
+  local j out=""
+  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do [[ "${PEER_ROLES[j]}" == link ]] && out+="${out:+, }${PEER_PORTS[j]//,/, }"; done
   echo "$out"
 }
 ports_of() { # <ports> <proto>: the numbers, comma separated
@@ -278,9 +429,9 @@ write_peers() { # rewrites gate/peers from the arrays, keeping the comment lines
   mkdir -p "$(dirname "$PEERS_FILE")"
   tmp="$(mktemp "${PEERS_FILE}.XXXXXX")"
   if [[ -f "$PEERS_FILE" ]]; then sed -n '/^#/!q;p' "$PEERS_FILE" > "$tmp"; fi
-  [[ -s "$tmp" ]] || printf '# Peers of the gate of %s: name role address public-key [ports]. Public keys only.\n# Managed with tools/gate/gate.sh add-peer and remove-peer; docs/GATE.md has the roles.\n' "$ENV_ARG" > "$tmp"
+  [[ -s "$tmp" ]] || printf '# Peers of the gate of %s: name role address public-key [ports]; a link has its\n# networks in place of ports, then the address to dial if this gate dials. Public keys only.\n# Managed with tools/gate/gate.sh add-peer and remove-peer; docs/GATE.md has the roles.\n' "$ENV_ARG" > "$tmp"
   for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
-    printf '%s %s %s %s%s\n' "${PEER_NAMES[j]}" "${PEER_ROLES[j]}" "${PEER_ADDRS[j]}" "${PEER_KEYS[j]}" "${PEER_PORTS[j]:+ ${PEER_PORTS[j]}}"
+    printf '%s %s %s %s%s%s\n' "${PEER_NAMES[j]}" "${PEER_ROLES[j]}" "${PEER_ADDRS[j]}" "${PEER_KEYS[j]}" "${PEER_PORTS[j]:+ ${PEER_PORTS[j]}}" "${PEER_ENDS[j]:+ ${PEER_ENDS[j]}}"
   done >> "$tmp"
   mv -f "$tmp" "$PEERS_FILE"
 }
@@ -292,19 +443,62 @@ b64() { base64 | tr -d '\n'; }
 render_peers_conf() {
   local j
   for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
-    printf '\n[Peer]\n# %s (%s)\nPublicKey = %s\nAllowedIPs = %s/32\n' "${PEER_NAMES[j]}" "${PEER_ROLES[j]}" "${PEER_KEYS[j]}" "${PEER_ADDRS[j]}"
+    has_tunnel "$j" || continue
+    if [[ "${PEER_ROLES[j]}" == link ]]; then
+      # What the other gate may send from, and what is sent to it: its networks and nothing more.
+      printf '\n[Peer]\n# %s (link)\nPublicKey = %s\nAllowedIPs = %s\n' "${PEER_NAMES[j]}" "${PEER_KEYS[j]}" "${PEER_PORTS[j]//,/, }"
+      # The side that knows where the other one is dials, and keeps the path open.
+      [[ -z "${PEER_ENDS[j]}" ]] || printf 'Endpoint = %s\nPersistentKeepalive = 25\n' "${PEER_ENDS[j]}"
+    else
+      printf '\n[Peer]\n# %s (%s)\nPublicKey = %s\nAllowedIPs = %s/32\n' "${PEER_NAMES[j]}" "${PEER_ROLES[j]}" "${PEER_KEYS[j]}" "${PEER_ADDRS[j]}"
+    fi
   done
 }
 
+# Does anything pass from the tunnel to another interface of the host: an exit, or a machine of
+# the server's network that the gate answers for.
+has_lan() { local j; for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do [[ "${PEER_KEYS[j]}" != lan:* ]] || return 0; done; return 1; }
+leaves_tunnel() { $GATE_EXIT || has_lan; }
+# Does the host pass packets on at all. A gate with operators only does not.
+forwards() {
+  local j
+  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do [[ "${PEER_ROLES[j]}" == operator ]] || return 0; done
+  $GATE_EXIT
+}
+
+# One line for each protocol of a peer's ports. <index> <text before "tcp dport"> <text after the ports>
+port_rules() {
+  local tcp udp
+  tcp="$(ports_of "${PEER_PORTS[$1]}" tcp)"; udp="$(ports_of "${PEER_PORTS[$1]}" udp)"
+  [[ -z "$tcp" ]] || printf '\t\t%s tcp dport { %s } %s comment "%s"\n' "$2" "$tcp" "$3" "${PEER_NAMES[$1]}"
+  [[ -z "$udp" ]] || printf '\t\t%s udp dport { %s } %s comment "%s"\n' "$2" "$udp" "$3" "${PEER_NAMES[$1]}"
+}
 # The rules, without the line that carries their digest.
 render_rules() {
-  local operators nodes j tcp udp
-  operators="$(addrs_of operator)"; nodes="$(addrs_of node)"
+  local operators nodes hosts targets links j out_if="oifname != \"${GATE_IFACE}\""
+  operators="$(addrs_of operator)"; nodes="$(addrs_of node)"; hosts="$(addrs_of host)"; targets="$(addrs_of target)"; links="$(link_networks)"
   [[ -z "$operators" ]] || operators="elements = { ${operators} }; "
   [[ -z "$nodes" ]] || nodes="elements = { ${nodes} }; "
+  [[ -z "$hosts" ]] || hosts="elements = { ${hosts} }; "
+  [[ -z "$targets" ]] || targets="elements = { ${targets} }; "
+  [[ -z "$links" ]] || links="elements = { ${links} }; "
+  [[ -z "$GATE_EXIT_IFACE" ]] || out_if="oifname \"${GATE_EXIT_IFACE}\""
   cat <<EOF
 	set operators { type ipv4_addr; ${operators}}
 	set nodes { type ipv4_addr; ${nodes}}
+	set hosts { type ipv4_addr; ${hosts}}
+	# Targets that have a tunnel to this gate.
+	set targets { type ipv4_addr; ${targets}}
+	# The networks behind the other gates.
+	set links { type ipv4_addr; flags interval; ${links}}
+EOF
+  if $GATE_EXIT; then
+    cat <<EOF
+	# Where a packet of the exit does not go: no network of this host, its pods or its services.
+	set private { type ipv4_addr; flags interval; elements = { ${PRIVATE_RANGES} }; }
+EOF
+  fi
+  cat <<EOF
 
 	chain input {
 		type filter hook input priority filter; policy accept;
@@ -318,6 +512,13 @@ render_rules() {
 		type filter hook forward priority filter; policy accept;
 		iifname "${GATE_IFACE}" oifname "${GATE_IFACE}" jump peer_to_peer
 		iifname "${GATE_IFACE}" ct state established,related accept
+EOF
+  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
+    [[ "${PEER_KEYS[j]}" == lan:* ]] || continue
+    port_rules "$j" "iifname \"${GATE_IFACE}\" ct original ip daddr ${PEER_ADDRS[j]} ip daddr ${PEER_KEYS[j]#lan:}" "jump to_lan"
+  done
+  ! $GATE_EXIT || printf '\t\tiifname "%s" %s ip saddr @operators ip daddr != @private accept\n' "$GATE_IFACE" "$out_if"
+  cat <<EOF
 		iifname "${GATE_IFACE}" counter drop
 		oifname "${GATE_IFACE}" jump to_peer
 	}
@@ -326,6 +527,7 @@ render_rules() {
 	chain from_peer {
 		ct state established,related accept
 		ip saddr @operators accept
+		ip saddr @links accept
 		ip saddr @nodes tcp dport { ${NODE_TO_SERVER_TCP} } accept
 		ip saddr @nodes udp dport ${VXLAN_UDP} accept
 		icmp type echo-request limit rate 5/second accept
@@ -338,30 +540,92 @@ render_rules() {
 		ip daddr @nodes tcp dport { ${SERVER_TO_NODE_TCP} } accept
 EOF
   for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
-    [[ -n "${PEER_PORTS[j]}" ]] || continue
-    tcp="$(ports_of "${PEER_PORTS[j]}" tcp)"; udp="$(ports_of "${PEER_PORTS[j]}" udp)"
-    [[ -z "$tcp" ]] || printf '\t\tip daddr %s tcp dport { %s } accept comment "%s"\n' "${PEER_ADDRS[j]}" "$tcp" "${PEER_NAMES[j]}"
-    [[ -z "$udp" ]] || printf '\t\tip daddr %s udp dport { %s } accept comment "%s"\n' "${PEER_ADDRS[j]}" "$udp" "${PEER_NAMES[j]}"
+    [[ -n "${PEER_PORTS[j]}" && "${PEER_ROLES[j]}" != link ]] || continue
+    if [[ "${PEER_KEYS[j]}" == lan:* ]]; then
+      # The server to a machine of its own network by the tunnel's address: the packet set out
+      # for the tunnel, so it is judged here although it leaves by another interface.
+      port_rules "$j" "ct original ip daddr ${PEER_ADDRS[j]} ip daddr ${PEER_KEYS[j]#lan:}" "accept"
+    else
+      port_rules "$j" "ip daddr ${PEER_ADDRS[j]}" "accept"
+    fi
   done
   cat <<EOF
 		icmp type echo-request accept
 		counter reject with icmpx type admin-prohibited
 	}
-	# One peer to another, through the server.
+	# One peer to another through the server, and to and from the other gates. What comes from
+	# another gate was judged there: that gate knows which of its peers is an operator.
 	chain peer_to_peer {
 		ct state established,related accept
 		ip saddr @operators ip daddr @nodes accept
+		ip saddr @operators ip daddr @hosts accept
+		ip saddr @operators ip daddr @targets accept
+		ip saddr @operators ip daddr @links accept
+		ip saddr @links ip daddr @nodes accept
+		ip saddr @links ip daddr @hosts accept
+		ip saddr @links ip daddr @targets accept
 		ip saddr @nodes ip daddr @nodes udp dport ${VXLAN_UDP} accept
+EOF
+  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
+    [[ "${PEER_ROLES[j]}" == target && "${PEER_KEYS[j]}" != lan:* ]] || continue
+    port_rules "$j" "ip saddr @hosts ip daddr ${PEER_ADDRS[j]}" "accept"
+    port_rules "$j" "ip saddr @nodes ip daddr ${PEER_ADDRS[j]}" "accept"
+  done
+  cat <<EOF
 		counter drop
 	}
 EOF
+  if has_lan; then
+    cat <<EOF
+	# A peer to a machine of the server's own network, after its address was put in.
+	chain to_lan {
+		ip saddr @operators accept
+		ip saddr @hosts accept
+		ip saddr @nodes accept
+		ip saddr @links accept
+		counter drop
+	}
+	# The gate answers for the address of such a machine and passes the listed ports on.
+	chain lan_from_peer {
+		type nat hook prerouting priority dstnat; policy accept;
+EOF
+    for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
+      [[ "${PEER_KEYS[j]}" == lan:* ]] || continue
+      port_rules "$j" "iifname \"${GATE_IFACE}\" ip daddr ${PEER_ADDRS[j]}" "dnat ip to ${PEER_KEYS[j]#lan:}"
+    done
+    cat <<EOF
+	}
+	chain lan_from_server {
+		type nat hook output priority -100; policy accept;
+EOF
+    for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
+      [[ "${PEER_KEYS[j]}" == lan:* ]] || continue
+      port_rules "$j" "oifname \"${GATE_IFACE}\" ip daddr ${PEER_ADDRS[j]}" "dnat ip to ${PEER_KEYS[j]#lan:}"
+    done
+    printf '\t}\n'
+  fi
+  if leaves_tunnel; then
+    cat <<EOF
+	# What leaves the tunnel for another interface goes out with the server's address there, so
+	# the answer comes back to the server.
+	chain leave {
+		type nat hook postrouting priority srcnat; policy accept;
+EOF
+    for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
+      [[ "${PEER_KEYS[j]}" == lan:* ]] || continue
+      port_rules "$j" "oifname != \"${GATE_IFACE}\" ct original ip daddr ${PEER_ADDRS[j]} ip daddr ${PEER_KEYS[j]#lan:}" "masquerade"
+    done
+    ! $GATE_EXIT || printf '\t\tiifname "%s" %s ip saddr @operators ip daddr != @private masquerade\n' "$GATE_IFACE" "$out_if"
+    printf '\t}\n'
+  fi
 }
 rules_digest() { render_rules | sha256 | cut -c1-16; }
 # The file "nft -f" loads: the table is replaced in one transaction, other tables are not touched.
 render_nft() {
   cat <<EOF
-# Managed by infra-skills tools/gate/gate.sh. What may pass the tunnel interface ${GATE_IFACE}; packets
-# of other interfaces are not judged here. Changes made on the host are lost at the next "up".
+# Managed by infra-skills tools/gate/gate.sh. What may pass the tunnel interface ${GATE_IFACE}, and the
+# address changes for what the gate lets out of it; other packets are not judged here. Changes
+# made on the host are lost at the next "up".
 table inet ${TABLE}
 delete table inet ${TABLE}
 table inet ${TABLE} {
@@ -398,18 +662,29 @@ WantedBy=multi-user.target
 EOF
 }
 
-# Peers with an address outside the gate's own network need a route to the interface.
+# A route to the interface for what is not in the gate's own network: a peer with another
+# address, and the networks behind a link.
 routes() {
   local j out=""
-  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do in_subnet "${PEER_ADDRS[j]}" || out+="${out:+ }${PEER_ADDRS[j]}"; done
+  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
+    has_tunnel "$j" || continue
+    if [[ "${PEER_ROLES[j]}" == link ]]; then out+="${out:+ }${PEER_PORTS[j]//,/ }"
+    elif ! in_subnet "${PEER_ADDRS[j]}"; then out+="${out:+ }${PEER_ADDRS[j]}"; fi
+  done
   echo "$out"
 }
 render_env() {
   printf 'IFACE=%s\nADDRESS=%s/24\nMTU=%s\nPORT=%s\nROUTES="%s"\nROUTE_PROTO=%s\n' "$GATE_IFACE" "$GATE_ADDRESS" "$GATE_MTU" "$GATE_PORT" "$(routes)" "$ROUTE_PROTO"
 }
-peers_table() { # "name role address key" a line: what status and check compare the host with
-  local j
-  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do printf '%s %s %s %s\n' "${PEER_NAMES[j]}" "${PEER_ROLES[j]}" "${PEER_ADDRS[j]}" "${PEER_KEYS[j]}"; done
+# "name role address key allowed-ips" a line, for the peers that have a tunnel to this gate: what
+# status and check compare the host with.
+peers_table() {
+  local j allowed
+  for ((j = 0; j < ${#PEER_NAMES[@]}; j++)); do
+    has_tunnel "$j" || continue
+    allowed="${PEER_ADDRS[j]}/32"; [[ "${PEER_ROLES[j]}" != link ]] || allowed="${PEER_PORTS[j]}"
+    printf '%s %s %s %s %s\n' "${PEER_NAMES[j]}" "${PEER_ROLES[j]}" "${PEER_ADDRS[j]}" "${PEER_KEYS[j]}" "$allowed"
+  done
 }
 
 # The helper the unit calls on the host. Also run by "up" on a running gate (sync).
@@ -427,11 +702,16 @@ interface() {
     ip -4 address add "$ADDRESS" dev "$IFACE"
   fi
   ip link set dev "$IFACE" mtu "$MTU" up
-  local r have
-  for r in $ROUTES; do ip -4 route replace "$r/32" dev "$IFACE" proto "$ROUTE_PROTO"; done
+  # A route is one address, or a network written with its length.
+  local r have want=""
+  for r in $ROUTES; do
+    case "$r" in */*) ;; *) r="$r/32" ;; esac
+    want="$want $r"
+    ip -4 route replace "$r" dev "$IFACE" proto "$ROUTE_PROTO"
+  done
   ip -4 route show dev "$IFACE" proto "$ROUTE_PROTO" | while read -r have _; do
-    have="${have%/32}"
-    case " $ROUTES " in *" $have "*) ;; *) ip -4 route del "$have/32" dev "$IFACE" proto "$ROUTE_PROTO" ;; esac
+    case "$have" in */*) ;; *) have="$have/32" ;; esac
+    case "$want " in *" $have "*) ;; *) ip -4 route del "$have" dev "$IFACE" proto "$ROUTE_PROTO" ;; esac
   done
 }
 case "${1:-}" in
@@ -552,9 +832,52 @@ do_init() {
   echo "$public"
 }
 
+# gate.conf as it is on the host, from the secret's lines and the peers.
+render_conf() { # <the secret's text>
+  printf '[Interface]\n'; grep -v '^\[Interface\]$' <<<"$1" | grep -v '^$'; printf 'ListenPort = %s\n' "$GATE_PORT"; render_peers_conf
+}
+# The files of the host in a directory of this machine, for a host that "up" does not reach.
+render_out() {
+  local where
+  [[ ! -e "$OUT_DIR" || -d "$OUT_DIR" ]] || die "--out: not a directory: $OUT_DIR"
+  mkdir -p "$OUT_DIR"
+  where="$(cd "$OUT_DIR" && pwd -P)"
+  if $WITH_SECRET; then
+    [[ "${where}/" != "$(cd "$ENVS_ROOT" && pwd -P)/"* ]] || die "--with-secret writes the gate's private key: not into the environments' repository (${where})"
+    load_secret
+    { set +x; } 2>/dev/null
+    (umask 077; render_conf "$SECRET_CONF" > "${where}/gate.conf")
+  else
+    (umask 077; { printf '# The private key and the obfuscation settings are not here: put the lines of secrets.sops/%s\n# under [Interface], or render with --with-secret.\n[Interface]\nListenPort = %s\n' "$SECRET_NAME" "$GATE_PORT"; render_peers_conf; } > "${where}/gate.conf")
+  fi
+  (umask 077; render_nft > "${where}/gate.nft"; render_env > "${where}/gate.env")
+  printf '%s\n' "$GATE_APPLY" > "${where}/gate-apply"; chmod 0755 "${where}/gate-apply"
+  render_unit > "${where}/${UNIT}"
+  {
+    echo "# The gate of ${ENV_ARG}, rendered by infra-skills tools/gate/gate.sh: file, its place on the host, mode."
+    echo "gate.conf ${ETC_DIR}/gate.conf 0600"
+    echo "gate.nft ${ETC_DIR}/gate.nft 0600"
+    echo "gate.env ${ETC_DIR}/gate.env 0600"
+    echo "gate-apply ${LIB_DIR}/gate-apply 0755"
+    echo "${UNIT} ${UNIT_PATH} 0644"
+    echo "# The host also needs: amneziawg-go and awg in /usr/local/bin, nft, ip, ${TUN_DEV}, ${GATE_PORT}/udp open."
+    if forwards; then echo "# net.ipv4.ip_forward = 1: the gate passes packets on."; else echo "# No forwarding is needed."; fi
+    ! leaves_tunnel || echo "# Packets leave the tunnel for another interface: another firewall of the host must let them pass."
+    echo "# Where the files are in another directory, gate-apply finds them with GATE_ETC_DIR."
+  } > "${where}/FILES"
+  info "Wrote gate.conf$($WITH_SECRET && echo ' (with the private key)' || echo ' (without the private key)'), gate.nft, gate.env, gate-apply, ${UNIT} and FILES to ${where}"
+}
+
 do_render() {
+  if [[ -n "$OUT_DIR" ]]; then render_out; return 0; fi
   echo "# host: ${ENV_ARG}   interface: ${GATE_IFACE}   address: ${GATE_ADDRESS}/24   mtu: ${GATE_MTU}   port: ${GATE_PORT}/udp"
   echo "# routes to peers outside ${GATE_SUBNET}: $(routes | sed 's/^$/<none>/')"
+  if $GATE_EXIT; then
+    echo "# exit: operators' devices may send their Internet traffic out through this host${GATE_EXIT_IFACE:+, by ${GATE_EXIT_IFACE}}"
+  else
+    echo "# exit: no"
+  fi
+  echo "# forwarding on the host: $(forwards && echo needed || echo 'not needed')"
   echo "# --- ${ETC_DIR}/gate.conf"
   printf '[Interface]\nPrivateKey = <from secrets.sops/%s>\nListenPort = %s\n<the obfuscation settings from secrets.sops/%s>\n' "$SECRET_NAME" "$GATE_PORT" "$SECRET_NAME"
   render_peers_conf
@@ -563,23 +886,43 @@ do_render() {
 }
 
 do_client_config() {
-  local j allowed server_key
+  local j allowed server_key links
   j="$(peer_index "$PEER_ARG")" || die "No peer ${PEER_ARG} in ${PEERS_FILE}"
+  has_tunnel "$j" || die "${PEER_ARG} has no tunnel to this gate (${PEER_KEYS[j]}): there are no settings for it"
   [[ -n "$GATE_ENDPOINT" ]] || die "No address for peers to dial: EXTERNAL_IP or GATE_ENDPOINT in ${ENV_FILE}"
   server_key="$(server_public_key)"
-  # A target only answers the server. An operator reaches the server and the nodes. A node also
-  # answers the operators' devices, whose addresses may be in the device network.
+  if [[ "${PEER_ROLES[j]}" == link ]]; then
+    # The other gate is set up from its own environment. This is its line for this gate.
+    echo "# ${PEER_ARG} is another gate. In its environment, this gate is a link:"
+    printf 'tools/gate/gate.sh <its environment> add-peer %s --role link --public-key %s --address %s --networks %s' "$ENV_ARG" "$server_key" "$GATE_ADDRESS" "$GATE_SUBNET"
+    # One side dials. This one does when its line has the other's endpoint.
+    [[ -n "${PEER_ENDS[j]}" ]] || printf ' --endpoint %s:%s' "$GATE_ENDPOINT" "$GATE_PORT"
+    printf '\n'
+    echo "# Both gates need the same obfuscation settings: init --params-from."
+    return 0
+  fi
+  links="$(link_networks)"
+  # What the peer sends into the tunnel, and whose packets it takes from it. The gate decides what
+  # passes; these are the networks an answer may have to go to. An operator and a target may dial
+  # several gates, so they do not get the device network, which those gates share.
   case "${PEER_ROLES[j]}" in
-    target) allowed="${GATE_ADDRESS}/32" ;;
-    node) allowed="${GATE_SUBNET}${GATE_DEVICE_SUBNET:+, ${GATE_DEVICE_SUBNET}}" ;;
-    *) allowed="$GATE_SUBNET" ;;
+    node|host) allowed="${GATE_SUBNET}${GATE_DEVICE_SUBNET:+, ${GATE_DEVICE_SUBNET}}${links:+, ${links}}" ;;
+    *) allowed="${GATE_SUBNET}${links:+, ${links}}" ;;
   esac
+  if $EXIT_FLAG; then
+    [[ "${PEER_ROLES[j]}" == operator ]] || die "--exit: ${PEER_ARG} is a ${PEER_ROLES[j]}; only an operator's device may use the gate as its way out"
+    $GATE_EXIT || die "--exit: the gate of ${ENV_ARG} is no exit: GATE_EXIT=yes in ${ENV_FILE}, then up"
+    # Everything goes into the tunnel. The gate carries no IPv6, so IPv6 ends there: the device
+    # has none while this is on, and nothing leaves it beside the tunnel.
+    allowed="0.0.0.0/0, ::/0"
+  fi
   if ! $PEER_ONLY; then
     load_secret
-    echo "# Tunnel settings of ${PEER_ARG} (${PEER_ROLES[j]}) for the gate of ${ENV_ARG}."
+    echo "# Tunnel settings of ${PEER_ARG} (${PEER_ROLES[j]}) for the gate of ${ENV_ARG}$($EXIT_FLAG && echo ', all traffic through the gate' || true)."
     echo "# The private key is made on the device and stays there. The obfuscation settings are"
     echo "# the same for every peer of this gate: treat this text as a secret."
     printf '[Interface]\nPrivateKey = <the private key of this device>\nAddress = %s/32\nMTU = %s\n' "${PEER_ADDRS[j]}" "$GATE_MTU"
+    ! $EXIT_FLAG || printf 'DNS = %s\n' "${GATE_EXIT_DNS//,/, }"
     params_of "$SECRET_CONF"
     echo
   fi
@@ -587,55 +930,72 @@ do_client_config() {
 }
 
 do_add_peer() {
-  local j n addr="" lo=10 hi=49 taken
-  [[ -n "$ROLE" && -n "$PUBLIC_KEY" ]] || die "add-peer needs --role and --public-key"
+  local j n addr="" lo=10 hi=49 taken key fifth="$PORTS_FLAG" given=0
+  [[ -n "$ROLE" ]] || die "add-peer needs --role"
+  [[ -z "$PUBLIC_KEY" ]] || given=$((given + 1)); [[ -z "$BEHIND_FLAG" ]] || given=$((given + 1)); [[ -z "$LAN_FLAG" ]] || given=$((given + 1))
+  [[ $given -eq 1 ]] || die "add-peer needs --public-key, or for a target without a tunnel to this gate one of --behind and --lan"
+  key="$PUBLIC_KEY"; [[ -z "$BEHIND_FLAG" ]] || key="@${BEHIND_FLAG}"; [[ -z "$LAN_FLAG" ]] || key="lan:${LAN_FLAG}"
+  if [[ "$ROLE" == link ]]; then
+    [[ -z "$PORTS_FLAG" ]] || die "add-peer: a link has networks, not ports"
+    fifth="$NETWORKS_FLAG"
+  else
+    [[ -z "$NETWORKS_FLAG" && -z "$ENDPOINT_FLAG" ]] || die "add-peer: --networks and --endpoint are for a link"
+  fi
   if [[ -n "$ADDRESS_FLAG" ]]; then
     addr="$ADDRESS_FLAG"
   elif j="$(peer_index "$PEER_ARG")"; then
     addr="${PEER_ADDRS[j]}"
   else
-    [[ "$ROLE" != node ]] || { lo=50; hi=250; }
+    [[ "$ROLE" != link ]] || die "add-peer: a link needs --address, the other gate's own address in its network"
+    [[ -z "$BEHIND_FLAG" ]] || die "add-peer: a target behind a link needs --address, the one it has in the other gate"
+    [[ "$ROLE" != node && "$ROLE" != host && -z "$LAN_FLAG" ]] || { lo=50; hi=250; }
     taken=" ${GATE_ADDRESS} ${PEER_ADDRS[*]:-} "
     for ((n = lo; n <= hi; n++)); do
       [[ "$taken" == *" ${SUBNET_PREFIX}.${n} "* ]] || { addr="${SUBNET_PREFIX}.${n}"; break; }
     done
     [[ -n "$addr" ]] || die "No free address between ${SUBNET_PREFIX}.${lo} and ${SUBNET_PREFIX}.${hi}; pass --address"
   fi
-  check_peer "$PEER_ARG" "$ROLE" "$addr" "$PUBLIC_KEY" "$PORTS_FLAG" "add-peer"
+  check_peer "$PEER_ARG" "$ROLE" "$addr" "$key" "$fifth" "add-peer" "$ENDPOINT_FLAG"
   if j="$(peer_index "$PEER_ARG")"; then
-    if [[ "${PEER_ROLES[j]}" == "$ROLE" && "${PEER_ADDRS[j]}" == "$addr" && "${PEER_KEYS[j]}" == "$PUBLIC_KEY" && "${PEER_PORTS[j]}" == "$PORTS_FLAG" ]]; then
+    if [[ "${PEER_ROLES[j]}" == "$ROLE" && "${PEER_ADDRS[j]}" == "$addr" && "${PEER_KEYS[j]}" == "$key" && "${PEER_PORTS[j]}" == "$fifth" && "${PEER_ENDS[j]}" == "$ENDPOINT_FLAG" ]]; then
       info "${PEER_ARG} is in ${PEERS_FILE} as given"
       return 0
     fi
     $REPLACE || die "${PEER_ARG} is in ${PEERS_FILE} with another role, address, key or ports: --replace takes the new ones"
     # An address or a key that another peer has is refused before the file is touched.
-    check_free "$PEER_ARG" "$addr" "$PUBLIC_KEY" "add-peer" "$j"
-    PEER_ROLES[j]="$ROLE"; PEER_ADDRS[j]="$addr"; PEER_KEYS[j]="$PUBLIC_KEY"; PEER_PORTS[j]="$PORTS_FLAG"
+    check_free "$PEER_ARG" "$addr" "$key" "add-peer" "$j"
+    PEER_ROLES[j]="$ROLE"; PEER_ADDRS[j]="$addr"; PEER_KEYS[j]="$key"; PEER_PORTS[j]="$fifth"; PEER_ENDS[j]="$ENDPOINT_FLAG"
   else
-    check_free "$PEER_ARG" "$addr" "$PUBLIC_KEY" "add-peer" ""
-    PEER_NAMES+=("$PEER_ARG"); PEER_ROLES+=("$ROLE"); PEER_ADDRS+=("$addr"); PEER_KEYS+=("$PUBLIC_KEY"); PEER_PORTS+=("$PORTS_FLAG")
+    check_free "$PEER_ARG" "$addr" "$key" "add-peer" ""
+    PEER_NAMES+=("$PEER_ARG"); PEER_ROLES+=("$ROLE"); PEER_ADDRS+=("$addr"); PEER_KEYS+=("$key"); PEER_PORTS+=("$fifth"); PEER_ENDS+=("$ENDPOINT_FLAG")
   fi
+  check_layout "add-peer"
   write_peers
   info "${PEER_ARG} (${ROLE}, ${addr}) is in ${PEERS_FILE}"
 }
 
 do_remove_peer() {
-  local j k names=() roles=() addrs=() keys=() ports=()
+  local j k names=() roles=() addrs=() keys=() ports=() ends=()
   if ! j="$(peer_index "$PEER_ARG")"; then
     info "${PEER_ARG} is not in ${PEERS_FILE}"
     return 0
   fi
   for ((k = 0; k < ${#PEER_NAMES[@]}; k++)); do
     [[ $k -ne $j ]] || continue
-    names+=("${PEER_NAMES[k]}"); roles+=("${PEER_ROLES[k]}"); addrs+=("${PEER_ADDRS[k]}"); keys+=("${PEER_KEYS[k]}"); ports+=("${PEER_PORTS[k]}")
+    # A link goes after the targets that are behind it.
+    [[ "${PEER_KEYS[k]}" != "@${PEER_ARG}" ]] || die "remove-peer: ${PEER_NAMES[k]} is behind ${PEER_ARG}: remove it first"
+    names+=("${PEER_NAMES[k]}"); roles+=("${PEER_ROLES[k]}"); addrs+=("${PEER_ADDRS[k]}"); keys+=("${PEER_KEYS[k]}"); ports+=("${PEER_PORTS[k]}"); ends+=("${PEER_ENDS[k]}")
   done
   PEER_NAMES=(${names[@]+"${names[@]}"}); PEER_ROLES=(${roles[@]+"${roles[@]}"}); PEER_ADDRS=(${addrs[@]+"${addrs[@]}"})
-  PEER_KEYS=(${keys[@]+"${keys[@]}"}); PEER_PORTS=(${ports[@]+"${ports[@]}"})
+  PEER_KEYS=(${keys[@]+"${keys[@]}"}); PEER_PORTS=(${ports[@]+"${ports[@]}"}); PEER_ENDS=(${ends[@]+"${ends[@]}"})
   write_peers
   info "${PEER_ARG} is out of ${PEERS_FILE}"
 }
 
 # --- Commands that contact nothing ------------------------------------------------------------
+[[ -z "$OUT_DIR" || "$COMMAND" == render ]] || die "--out goes with render"
+! $WITH_SECRET || [[ -n "$OUT_DIR" ]] || die "--with-secret goes with render --out"
+! $EXIT_FLAG || [[ "$COMMAND" == client-config ]] || die "--exit goes with client-config"
 read_peers
 case "$COMMAND" in
   init) do_init; exit 0 ;;
@@ -659,14 +1019,15 @@ SSH_TARGET="${SSH_USER}@${SSH_HOST}"
 SUDO=""; [[ "$SSH_USER" == root ]] || SUDO="sudo -n "
 
 CONF_B64=""; NFT_B64=""; ENV_B64=""; APPLY_B64=""; UNIT_B64=""; STAGED=false
-FORWARDING=false; [[ -z "$(addrs_of node)" ]] || FORWARDING=true
+FORWARDING=false; ! forwards || FORWARDING=true
+LEAVES=false; ! leaves_tunnel || LEAVES=true
 PEERS_TABLE="$(peers_table)"
 DIGEST="$(rules_digest)"
 ADDRESS_CIDR="${GATE_ADDRESS}/24"
 if [[ "$COMMAND" == up ]]; then
   load_secret
   { set +x; } 2>/dev/null
-  CONF_B64="$({ printf '[Interface]\n'; grep -v '^\[Interface\]$' <<<"$SECRET_CONF" | grep -v '^$'; printf 'ListenPort = %s\n' "$GATE_PORT"; render_peers_conf; } | b64)"
+  CONF_B64="$(render_conf "$SECRET_CONF" | b64)"
   NFT_B64="$(render_nft | b64)"; ENV_B64="$(render_env | b64)"; UNIT_B64="$(render_unit | b64)"
   APPLY_B64="$(printf '%s\n' "$GATE_APPLY" | b64)"
 fi
@@ -674,7 +1035,7 @@ fi
 # The assignments every host script starts with.
 prelude() {
   local v
-  for v in GATE_IFACE ADDRESS_CIDR GATE_MTU GATE_PORT TABLE UNIT UNIT_PATH SYSCTL_PATH TUN_DEV ETC_DIR LIB_DIR FORWARDING RESTART STAGED DIGEST PEERS_TABLE \
+  for v in GATE_IFACE ADDRESS_CIDR GATE_MTU GATE_PORT TABLE UNIT UNIT_PATH SYSCTL_PATH TUN_DEV ETC_DIR LIB_DIR FORWARDING LEAVES RESTART STAGED DIGEST PEERS_TABLE \
     CONF_B64 NFT_B64 ENV_B64 APPLY_B64 UNIT_B64; do
     printf '%s=%q\n' "$v" "${!v}"
   done
@@ -698,12 +1059,14 @@ ufw_active() { command -v ufw >/dev/null 2>&1 && grep -q '^Status: active' <<<"$
 # of the dump is the interface with its private key: it is never read past this function.
 live_peers() { awg show "$GATE_IFACE" dump | tail -n +2 | awk -F'\t' '{print $1, $4, $3, $5, $6, $7}'; }
 name_of() { # <key>: the peer's name and role from the files, or "?"
-  local name role addr key
-  while read -r name role addr key; do
+  local name role addr key _
+  while read -r name role addr key _; do
     [ "$key" = "$1" ] && { echo "$name ($role)"; return 0; }
   done <<<"$PEERS_TABLE"
   echo "?"
 }
+# A list of networks in one order, whatever order it came in.
+sorted() { tr ',' '\n' <<<"$1" | sort | tr '\n' ',' | sed 's/,$//'; }
 live_digest() { { nft list chain inet "$TABLE" about 2>/dev/null || true; } | sed -n 's/.*comment "digest \([0-9a-f]*\)".*/\1/p'; }
 REMOTE_EOF
 
@@ -759,7 +1122,7 @@ put "$APPLY_B64" "$LIB_DIR/gate-apply" 0755
 put "$UNIT_B64" "$UNIT_PATH" 0644
 
 if [ "$FORWARDING" = true ] && [ "$(sysctl -n net.ipv4.ip_forward)" != 1 ]; then
-  # Nodes reach each other through the server.
+  # Peers reach each other, another gate or the Internet through the server.
   printf 'net.ipv4.ip_forward = 1\n' > "$SYSCTL_PATH"; chmod 0644 "$SYSCTL_PATH"
   sysctl -q -w net.ipv4.ip_forward=1
 fi
@@ -768,6 +1131,9 @@ if ufw_active; then
   # ufw lets the interface through; the table of the gate decides what passes it.
   ufw allow in on "$GATE_IFACE" comment "infra-gate" >/dev/null
   ufw route allow in on "$GATE_IFACE" out on "$GATE_IFACE" comment "infra-gate" >/dev/null
+  # An exit, or a machine of the server's network: packets leave the tunnel for another interface.
+  if [ "$LEAVES" = true ]; then ufw route allow in on "$GATE_IFACE" comment "infra-gate" >/dev/null
+  else ufw route delete allow in on "$GATE_IFACE" >/dev/null 2>&1 || true; fi
   if [ -n "$old_port" ] && [ "$old_port" != "$GATE_PORT" ]; then ufw delete allow "$old_port/udp" >/dev/null 2>&1 || true; fi
 fi
 
@@ -814,7 +1180,7 @@ REMOTE_EOF
 read -r -d '' CHECK <<'REMOTE_EOF' || true
 problems=0
 problem() { echo "[gate] PROBLEM: $*"; problems=$((problems + 1)); }
-need_tools awg nft ip systemctl
+need_tools awg nft ip systemctl sysctl
 systemctl is-active --quiet "$UNIT" || problem "the unit $UNIT is not active"
 systemctl is-enabled --quiet "$UNIT" 2>/dev/null || problem "the unit $UNIT does not start at boot"
 if awg show "$GATE_IFACE" listen-port >/dev/null 2>&1; then
@@ -829,17 +1195,18 @@ if awg show "$GATE_IFACE" listen-port >/dev/null 2>&1; then
   while read -r key allowed _; do
     [ -n "$key" ] || continue
     want=""
-    while read -r name role addr fkey; do [ "$fkey" = "$key" ] && want="$addr/32"; done <<<"$PEERS_TABLE"
+    while read -r name role addr fkey nets; do [ "$fkey" = "$key" ] && want="$nets"; done <<<"$PEERS_TABLE"
     if [ -z "$want" ]; then problem "the tunnel has a peer that is not in the files: $key ($allowed)"
-    elif [ "$allowed" != "$want" ]; then problem "$(name_of "$key") may send from $allowed, the files say $want"; fi
+    elif [ "$(sorted "$allowed")" != "$(sorted "$want")" ]; then problem "$(name_of "$key") may send from $allowed, the files say $want"; fi
   done <<<"$live"
-  while read -r name role addr fkey; do
+  while read -r name role addr fkey _; do
     [ -n "$name" ] || continue
     awk -v k="$fkey" '$1 == k { found = 1 } END { exit !found }' <<<"$live" || problem "$name ($role) is in the files and not in the tunnel"
   done <<<"$PEERS_TABLE"
 else
   problem "the interface $GATE_IFACE is not there"
 fi
+if [ "$FORWARDING" = true ] && [ "$(sysctl -n net.ipv4.ip_forward)" != 1 ]; then problem "the host does not pass packets on (net.ipv4.ip_forward is not 1)"; fi
 loaded="$(live_digest)"
 if [ -z "$loaded" ]; then problem "the firewall table $TABLE is not loaded"
 elif [ "$loaded" != "$DIGEST" ]; then problem "the firewall table is not the one the files give (loaded $loaded, files $DIGEST)"; fi
@@ -862,6 +1229,7 @@ if ufw_active; then
   [ -z "$port" ] || ufw delete allow "$port/udp" >/dev/null 2>&1 || true
   ufw delete allow in on "$GATE_IFACE" >/dev/null 2>&1 || true
   ufw route delete allow in on "$GATE_IFACE" out on "$GATE_IFACE" >/dev/null 2>&1 || true
+  ufw route delete allow in on "$GATE_IFACE" >/dev/null 2>&1 || true
 fi
 # The server's key goes with the settings.
 rm -rf "$ETC_DIR" "$LIB_DIR/gate-apply"

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Stand-in for sudo on the peer's machine (tests/gate/peer-run.sh): logs the call and runs the
+# program as it is, without other rights. Like a sudoers file that forbids shells, it refuses
+# one; the tool must get by with programs.
+set -uo pipefail
+printf 'sudo %s\n' "$*" >> "${STUB_LOG:?}.host"
+[[ "${1:-}" != -n ]] || shift
+case "$(basename "${1:-}")" in
+  sh|ash|bash|dash|zsh|su|"") echo "sudo stand-in: ${1:-nothing} is not allowed" >&2; exit 1 ;;
+esac
+exec "$@"

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Stand-in for ssh in tests/gate/run.sh: no host is contacted. Appends "<target> | <remote
-# command>" to $STUB_LOG.ssh, keeps what arrives on stdin (the script for the host) in
-# $STUB_LOG.stdin.<n>, and prints $STUB_SSH_OUT (the host's answer).
+# command>" to $STUB_LOG.ssh and every argument to $STUB_LOG.ssh-args, keeps what arrives on stdin
+# (the script for the host) in $STUB_LOG.stdin.<n>, and prints $STUB_SSH_OUT (the host's answer).
 set -uo pipefail
 cmd="${*: -1}"; target="${*: -2:1}"
 n="$(($(wc -l < "${STUB_LOG:?}.ssh" 2>/dev/null || echo 0) + 1))"
 printf '%s | %s\n' "$target" "$cmd" >> "$STUB_LOG.ssh"
+printf '%s\n' "$*" >> "$STUB_LOG.ssh-args"
 cat > "$STUB_LOG.stdin.$n"
 [[ -z "${STUB_SSH_OUT:-}" ]] || printf '%s\n' "$STUB_SSH_OUT"

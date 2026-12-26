@@ -1,9 +1,20 @@
 #!/usr/bin/env bash
 # Stand-in for ssh in tests/gate/peer-live.sh: every "machine" is a container. $GATE_TEST_HOSTS is
-# a file with "<address> <container>" lines. The last argument is the remote command, the one
-# before it is login@address, and stdin is the script for the machine.
+# a file with "<address> <container> [<login> <port>]" lines. The last argument is the remote
+# command, the one before it is login@address, and stdin is the script for the machine. A machine
+# with a login and a port answers that login on that port only (-p), and the command runs there
+# as that login, not as root.
 set -euo pipefail
 target="${*: -2:1}"
-c="$(awk -v a="${target#*@}" '$1 == a { print $2 }' "${GATE_TEST_HOSTS:?}")"
+c=""; login=""; port=""
+read -r c login port < <(awk -v a="${target#*@}" '$1 == a { print $2, $3, $4 }' "${GATE_TEST_HOSTS:?}") || true
 [[ -n "$c" ]] || { echo "ssh stand-in: no container has the address of $target" >&2; exit 255; }
-exec docker exec -i "$c" sh -c "${*: -1}"
+if [[ -z "$login" ]]; then exec docker exec -i "$c" sh -c "${*: -1}"; fi
+given=22; prev=""
+for a in "${@:1:$#-2}"; do
+  [[ "$prev" != -p ]] || given="$a"
+  prev="$a"
+done
+[[ "$given" == "$port" ]] || { echo "ssh: connect to host ${target#*@} port ${given}: Connection refused" >&2; exit 255; }
+[[ "${target%@*}" == "$login" ]] || { echo "${target}: Permission denied (publickey)." >&2; exit 255; }
+exec docker exec -i -u "$login" "$c" sh -c "${*: -1}"

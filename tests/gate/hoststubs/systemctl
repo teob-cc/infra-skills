@@ -1,13 +1,24 @@
 #!/usr/bin/env bash
 # Stand-in for systemctl: the unit is active when $STUB_HOST/active exists, enabled when
 # $STUB_HOST/enabled does. "start" brings the tunnel up on the port of $STUB_HOST/want-port.
+# When $STUB_HOST/unit-runs-helper exists, it runs the helper of the peer's unit as that unit
+# does: "tun" before a start, "start" after it, "stop" after a stop (tests/gate/peer-run.sh).
 set -uo pipefail
 printf 'systemctl %s\n' "$*" >> "${STUB_LOG:?}.host"
+unit() { [[ ! -f "$STUB_HOST/unit-runs-helper" ]] || "$STUB_HOST/lib/peer-apply" "$1"; }
+stop() { rm -f "$STUB_HOST/active" "$STUB_HOST/port"; unit stop; }
+start() {
+  unit tun || exit 1
+  : > "$STUB_HOST/active"; cp "$STUB_HOST/want-port" "$STUB_HOST/port"
+  unit start || { stop; exit 1; }
+}
 case "${1:-}" in
   is-active) [[ -f "$STUB_HOST/active" ]] || { [[ "$*" == *--quiet* ]] || echo inactive; exit 3; }; [[ "$*" == *--quiet* ]] || echo active ;;
   is-enabled) [[ -f "$STUB_HOST/enabled" ]] || { [[ "$*" == *--quiet* ]] || echo disabled; exit 1; }; [[ "$*" == *--quiet* ]] || echo enabled ;;
   enable) : > "$STUB_HOST/enabled" ;;
-  start|restart) : > "$STUB_HOST/active"; cp "$STUB_HOST/want-port" "$STUB_HOST/port" ;;
-  disable) rm -f "$STUB_HOST/active" "$STUB_HOST/enabled" "$STUB_HOST/port" ;;
+  start) start ;;
+  restart) [[ ! -f "$STUB_HOST/active" ]] || stop; start ;;
+  stop) stop ;;
+  disable) rm -f "$STUB_HOST/enabled"; [[ "$*" != *--now* ]] || stop ;;
   list-unit-files) echo "${2:-} enabled" ;;
 esac

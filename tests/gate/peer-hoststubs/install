@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Stand-in for install where the test is not root: leaves "-o OWNER" and "-g GROUP" out and hands
+# the rest to the real one.
+set -uo pipefail
+args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac
+done
+exec /usr/bin/install "${args[@]}"
