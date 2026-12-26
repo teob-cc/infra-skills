@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Stand-in for amneziawg-go: the host scripts only ask whether it is there.
+echo "amneziawg-go stand-in"

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Stand-in for awg on the peer's machine (tests/gate/peer-run.sh). "genkey" prints the made-up key
+# of $STUB_HOST/genkey; "pubkey" turns the key on stdin into another made-up one (every letter
+# moved by 13). The tunnel exists when $STUB_HOST/port does; "dump" prints $STUB_HOST/dump;
+# setconf and syncconf keep the settings they were given in $STUB_HOST/applied.
+set -uo pipefail
+printf 'awg %s\n' "$*" >> "${STUB_LOG:?}.host"
+case "${1:-}" in
+  genkey) cat "$STUB_HOST/genkey" ;;
+  pubkey) tr 'A-Za-z' 'N-ZA-Mn-za-m' ;;
+  show)
+    [[ -f "$STUB_HOST/port" ]] || exit 1
+    case "${3:-}" in dump) cat "$STUB_HOST/dump" 2>/dev/null || true ;; esac ;;
+  setconf|syncconf) cp "$3" "$STUB_HOST/applied" ;;
+  --version) echo "awg stand-in" ;;
+esac

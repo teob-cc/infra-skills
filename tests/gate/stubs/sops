@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for sops in tests/gate/run.sh: no key, no encryption. Logs its arguments to
+# $STUB_LOG.sops. --encrypt prints a marker line and the file in base64; --decrypt gives such a
+# file back, and prints any other file as it is.
+set -uo pipefail
+printf '%s\n' "$*" >> "${STUB_LOG:?}.sops"
+file="${*: -1}"
+case " $* " in
+  *" --encrypt "*) printf 'ENC[stub]\n'; base64 < "$file" ;;
+  *" --decrypt "*)
+    if [[ "$(head -n 1 "$file")" == "ENC[stub]" ]]; then tail -n +2 "$file" | base64 -d; else cat "$file"; fi ;;
+  *) exit 2 ;;
+esac

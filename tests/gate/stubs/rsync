@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stand-in for rsync in tests/gate/run.sh: logs its arguments to $STUB_LOG.rsync, copies nothing.
+set -uo pipefail
+printf '%s\n' "$*" >> "${STUB_LOG:?}.rsync"

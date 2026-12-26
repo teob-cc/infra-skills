@@ -78,6 +78,11 @@ Outside this sequence: `tools/kvm/guest.sh <env> <guest> <command>` runs a virtu
 host next to (or instead of) Kubernetes — `up`, `status`, `backup`, `boot-test`, `restore`, `down`
 (docs/KVM-GUESTS.md). `down` needs `--confirm <guest>`; it keeps the disk and the backup sets.
 
+`tools/gate/gate.sh <env> <command>` runs the gate of a server: an AmneziaWG tunnel end on the host,
+outside Kubernetes, that operators' devices, worker nodes and backup targets dial, with a firewall
+table that says what each kind of peer may reach (docs/GATE.md). Peers are a committed file,
+`envs/<env>/gate/peers`; `down` needs `--confirm <env>`.
+
 ## Conventions all scripts follow
 
 - First argument is the environment name; `provision::load_env()` loads its `env.properties`.

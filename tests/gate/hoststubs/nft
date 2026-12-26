@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Stand-in for nft: "-f FILE" keeps FILE as the loaded table; "-c -f FILE" fails when
+# $STUB_HOST/nft-refuses exists; "list" prints from the loaded table.
+set -uo pipefail
+printf 'nft %s\n' "$*" >> "${STUB_LOG:?}.host"
+case "${1:-}" in
+  -c) if [[ -f "$STUB_HOST/nft-refuses" ]]; then echo "syntax error (stand-in)" >&2; exit 1; fi ;;
+  -f) cp "$2" "$STUB_HOST/loaded.nft" ;;
+  list)
+    [[ -f "$STUB_HOST/loaded.nft" ]] || exit 1
+    if [[ "${2:-}" == chain ]]; then grep 'comment "digest' "$STUB_HOST/loaded.nft"; else cat "$STUB_HOST/loaded.nft"; fi ;;
+  delete) rm -f "$STUB_HOST/loaded.nft" ;;
+  --version) echo "nft stand-in" ;;
+esac

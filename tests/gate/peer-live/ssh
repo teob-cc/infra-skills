@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Stand-in for ssh in tests/gate/peer-live.sh: every "machine" is a container. $GATE_TEST_HOSTS is
+# a file with "<address> <container>" lines. The last argument is the remote command, the one
+# before it is login@address, and stdin is the script for the machine.
+set -euo pipefail
+target="${*: -2:1}"
+c="$(awk -v a="${target#*@}" '$1 == a { print $2 }' "${GATE_TEST_HOSTS:?}")"
+[[ -n "$c" ]] || { echo "ssh stand-in: no container has the address of $target" >&2; exit 255; }
+exec docker exec -i "$c" sh -c "${*: -1}"
