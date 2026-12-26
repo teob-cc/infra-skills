@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# "stat -c %a FILE" as on Linux, also where stat is the BSD one (macOS).
+set -uo pipefail
+if /usr/bin/stat -c %a "$3" 2>/dev/null; then exit 0; fi
+/usr/bin/stat -f %Lp "$3"

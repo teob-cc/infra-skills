@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for systemctl: the unit is active when $STUB_HOST/active exists, enabled when
+# $STUB_HOST/enabled does. "start" brings the tunnel up on the port of $STUB_HOST/want-port.
+set -uo pipefail
+printf 'systemctl %s\n' "$*" >> "${STUB_LOG:?}.host"
+case "${1:-}" in
+  is-active) [[ -f "$STUB_HOST/active" ]] || { [[ "$*" == *--quiet* ]] || echo inactive; exit 3; }; [[ "$*" == *--quiet* ]] || echo active ;;
+  is-enabled) [[ -f "$STUB_HOST/enabled" ]] || { [[ "$*" == *--quiet* ]] || echo disabled; exit 1; }; [[ "$*" == *--quiet* ]] || echo enabled ;;
+  enable) : > "$STUB_HOST/enabled" ;;
+  start|restart) : > "$STUB_HOST/active"; cp "$STUB_HOST/want-port" "$STUB_HOST/port" ;;
+  disable) rm -f "$STUB_HOST/active" "$STUB_HOST/enabled" "$STUB_HOST/port" ;;
+  list-unit-files) echo "${2:-} enabled" ;;
+esac

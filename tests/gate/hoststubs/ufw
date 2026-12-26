@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stand-in for ufw: active when $STUB_HOST/ufw exists.
+set -uo pipefail
+printf 'ufw %s\n' "$*" >> "${STUB_LOG:?}.host"
+if [[ "${1:-}" == status ]]; then if [[ -f "$STUB_HOST/ufw" ]]; then echo "Status: active"; else echo "Status: inactive"; fi; fi
