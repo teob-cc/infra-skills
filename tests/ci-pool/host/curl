@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Stand-in for curl as the keeper calls it: the Hetzner API is servers.json (a list) in STUB_STATE.
+#   api-down   present: every call fails      sticky   present: a DELETE is refused
+set -euo pipefail
+st="${STUB_STATE:?}" method=GET out="" url=""
+while (($#)); do
+  case "$1" in
+    -X) method="$2"; shift ;;
+    -o) out="$2"; shift ;;
+    -K) grep -q 'Bearer stub-token' "$2" || { echo "no token" >&2; exit 1; }; shift ;;
+    -w | --max-time) shift ;;
+    https://*) url="$1" ;;
+  esac
+  shift
+done
+echo "$method ${url#https://api.hetzner.cloud/v1}" >>"${STUB_LOG:?}"
+[[ ! -f "$st/api-down" ]] || { echo '{}' >"$out"; printf 503; exit 0; }
+id="${url##*/}"
+case "$method ${url#https://api.hetzner.cloud/v1}" in
+  "GET /servers?"*) jq '{servers: ., meta: {pagination: {next_page: null}}}' "$st/servers.json" >"$out"; printf 200 ;;
+  "GET /servers/"*) if jq -e --arg i "$id" 'any(.[]; "\(.id)" == $i)' "$st/servers.json" >"$out"; then printf 200; else printf 404; fi ;;
+  "DELETE /servers/"*)
+    echo '{}' >"$out"
+    if [[ -f "$st/sticky" ]]; then printf 423; else
+      jq --arg i "$id" 'map(select("\(.id)" != $i))' "$st/servers.json" >"$st/servers.new"; mv "$st/servers.new" "$st/servers.json"; printf 200
+    fi ;;
+  "GET /pricing")
+    jq -n '{pricing: {server_types: [{name: "cpx42", prices: [{location: "hel1", price_hourly: {net: "0.1000"}}]}, {name: "ccx23", prices: [{location: "hel1", price_hourly: {net: "0.2000"}}]}],
+      primary_ips: [{type: "ipv4", prices: [{location: "hel1", price_hourly: {net: "0.0010"}}]}]}}' >"$out"; printf 200 ;;
+  *) echo "curl stub: unexpected $method $url" >&2; exit 1 ;;
+esac
