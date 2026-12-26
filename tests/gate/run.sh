@@ -22,7 +22,9 @@
 #      and the exit: what is rendered, what is refused, what each kind of peer is told, what goes
 #      to the host and what the host scripts do with it;
 #  11. render --out: the host's files in a directory, with the private key only when asked;
-#  12. shellcheck of the script, the stand-ins and this file (when installed).
+#  12. the app for Home Assistant OS (tools/gate/haos): the same pins as build-binaries.sh, what
+#      the app asks of the box, and that it refuses files it cannot run a gate from;
+#  13. shellcheck of the script, the stand-ins and this file (when installed).
 #
 # Usage: tests/gate/run.sh        (needs bash, base64, openssl, and sha256sum or shasum)
 # Literal ${...} in single quotes below are code for another shell, not expansions.
@@ -106,7 +108,7 @@ check "render says that the host must pass packets on" contains "$out" "# forwar
 check "what a peer may not reach is dropped" contains "$out" $'icmp type echo-request limit rate 5/second accept\n\t\tcounter drop'
 check "nodes reach each other for flannel only" contains "$out" "ip saddr @nodes ip daddr @nodes udp dport 8472 accept"
 check "operators reach nodes through the server" contains "$out" "ip saddr @operators ip daddr @nodes accept"
-check "nothing new leaves the tunnel for another interface" contains "$out" $'iifname "gate0" ct state established,related accept\n\t\tiifname "gate0" counter drop'
+check "nothing leaves the tunnel for another interface but what the server itself hands to a pod" contains "$out" $'iifname "gate0" ct state established,related accept\n\t\tiifname "gate0" ct original ip daddr 10.90.0.1 jump to_local\n\t\tiifname "gate0" counter drop'
 check "the unit: rules before the interface" contains "$out" $'ExecStartPre=/usr/local/lib/infra-gate/gate-apply rules\nExecStart=/usr/local/bin/amneziawg-go -f gate0\nExecStartPost=/usr/local/lib/infra-gate/gate-apply start'
 check "the unit starts before the cluster" contains "$out" "Before=k3s.service k3s-agent.service"
 check "the digest in the table is 16 hex characters" bash -c '[[ "$1" =~ comment\ \"digest\ [0-9a-f]{16}\" ]]' _ "$out"
@@ -286,7 +288,7 @@ check "one [Interface] section" [ "$(grep -c '^\[Interface\]$' <<<"$conf")" = 1 
 check "the private key travels in the tunnel settings only" lacks "$(grep -v '^CONF_B64=' "$STUB_LOG.stdin.1")" "$PRIVATE"
 check "the firewall table arrives as render prints it" contains "$(gate fake render)" "$(value NFT_B64 | base64 -d)"
 check "the unit arrives as render prints it" contains "$(gate fake render)" "$(value UNIT_B64 | base64 -d)"
-check "the interface settings for the unit's helper" [ "$(value ENV_B64 | base64 -d)" = $'IFACE=gate0\nADDRESS=10.90.0.1/24\nMTU=1280\nPORT=51900\nROUTES="10.99.0.10 10.99.0.5"\nROUTE_PROTO=186' ]
+check "the interface settings for the unit's helper" [ "$(value ENV_B64 | base64 -d)" = $'IFACE=gate0\nADDRESS=10.90.0.1/24\nMTU=1280\nPORT=51900\nROUTES="10.99.0.10 10.99.0.5"\nROUTE_PROTO=141\nFORWARDING=yes' ]
 check "the helper parses" bash -n <(value APPLY_B64 | base64 -d)
 check "the peers as the host compares them" contains "$(value PEERS_TABLE)" "gpu node 10.90.0.51 $(pk gpu)"
 check "forwarding is asked for when there are nodes" [ "$(value FORWARDING)" = true ]
@@ -311,6 +313,7 @@ sed -i.bak '/ target /d' "$PEERS"
 reset_log; gate fake up >/dev/null
 prelude="$(sed '/^set -euo pipefail$/,$d' "$STUB_LOG.stdin.1")"
 check "operators only: forwarding is not asked for" [ "$(value FORWARDING)" = false ]
+check "... and the interface settings say so, for a host that 'up' does not prepare" contains "$(value ENV_B64 | base64 -d)" "FORWARDING=no"
 
 # --- 7. client-config ---------------------------------------------------------------------------
 echo "== 7. client-config"
@@ -440,7 +443,7 @@ out="$(host check)" || fail "check after the repairs: $out"
 gate fake remove-peer store --no-apply >/dev/null
 out="$(host up)" || fail "up after remove-peer failed: $out"
 check "a removed peer: settings and table change, the unit does not" contains "$out" "changed: gate.conf gate.nft gate.env"
-check "a removed peer: its route goes, the other stays" bash -c '[[ "$1" == *"ip -4 route del 10.99.0.5/32 dev gate0 proto 186"* && "$1" != *"route del 10.99.0.10"* ]]' _ "$(cat "$STUB_LOG.host")"
+check "a removed peer: its route goes, the other stays" bash -c '[[ "$1" == *"ip -4 route del 10.99.0.5/32 dev gate0 proto 141"* && "$1" != *"route del 10.99.0.10"* ]]' _ "$(cat "$STUB_LOG.host")"
 check "a removed peer: its port rule is out of the table" lacks "$(cat "$STUB_HOST/loaded.nft")" "42422"
 
 # A firewall table the host does not accept: nothing is replaced.
@@ -464,7 +467,7 @@ log="$(cat "$STUB_LOG.host")"
 check "helper start: waits for the tunnel, then gives it the settings" bash -c '[[ "$(grep -n "awg show gate0" <<<"$1" | head -n 1 | cut -d: -f1)" -lt "$(grep -n "awg setconf gate0" <<<"$1" | cut -d: -f1)" ]]' _ "$log"
 check "helper start: a wrong address is replaced" bash -c '[[ "$1" == *"ip -4 address flush dev gate0"* && "$1" == *"ip -4 address add 10.90.0.1/24 dev gate0"* ]]' _ "$log"
 check "helper start: MTU and up" contains "$log" "ip link set dev gate0 mtu 1280 up"
-check "helper start: a stale route of its own goes, a wanted one stays" bash -c '[[ "$1" == *"route del 10.99.0.77/32 dev gate0 proto 186"* && "$1" == *"route replace 10.99.0.10/32 dev gate0 proto 186"* && "$1" != *"route del 10.99.0.10"* ]]' _ "$log"
+check "helper start: a stale route of its own goes, a wanted one stays" bash -c '[[ "$1" == *"route del 10.99.0.77/32 dev gate0 proto 141"* && "$1" == *"route replace 10.99.0.10/32 dev gate0 proto 141"* && "$1" != *"route del 10.99.0.10"* ]]' _ "$log"
 rm -f "$STUB_HOST/port"
 if out="$(helper start)"; then fail "helper start went on without a tunnel"; else check "helper start: no tunnel after the wait is an error" contains "$out" "did not open gate0"; fi
 if out="$(helper nonsense)"; then fail "helper took an unknown mode"; else ok "helper: an unknown mode is refused"; fi
@@ -500,6 +503,10 @@ check "hosts set" contains "$out" "set hosts { type ipv4_addr; elements = { 10.9
 check "links set: the networks" contains "$out" "set links { type ipv4_addr; flags interval; elements = { 10.91.0.0/24, 10.92.0.0/16 }; }"
 check "a target behind a link and a machine of the server's network are in no set" bash -c 's="$(grep "set " <<<"$1")"; [[ "$s" != *10.91.0.7* && "$s" != *10.90.0.200* && "$s" != *192.168.7.20* ]]' _ "$out"
 p2p="$(chain peer_to_peer "$out")"; fp="$(chain from_peer "$out")"; tp="$(chain to_peer "$out")"
+tl="$(chain to_local "$out")"; fw="$(chain forward "$out")"
+check "a packet to the server's own address that the server hands to a pod is judged apart" contains "$fw" 'iifname "gate0" ct original ip daddr 10.90.0.1 jump to_local'
+check "... before the exit's rule and the drop" bash -c '[[ "$1" == *"jump to_local"*"iifname \"gate0\" counter drop"* && "${1%%jump to_local*}" != *"@private"* ]]' _ "$fw"
+check "... as a packet to the server: operators and the other gate any port, a node the port it sent to" bash -c '[[ "$1" == *"ip saddr @operators accept"*"ip saddr @links accept"*"ip saddr @nodes meta l4proto tcp ct original proto-dst { 443, 6443 } accept"*"counter drop"* && "$1" != *"@hosts"* && "$1" != *"@targets"* ]]' _ "$tl"
 check "operators reach hosts and what is behind a link" bash -c '[[ "$1" == *"ip saddr @operators ip daddr @hosts accept"* && "$1" == *"ip saddr @operators ip daddr @links accept"* ]]' _ "$p2p"
 check "what comes over a link reaches nodes, hosts and targets" bash -c '[[ "$1" == *"ip saddr @links ip daddr @nodes accept"* && "$1" == *"ip saddr @links ip daddr @hosts accept"* && "$1" == *"ip saddr @links ip daddr @targets accept"* ]]' _ "$p2p"
 check "... and neither an operator nor another link" bash -c '[[ "$1" != *"ip daddr @operators"* && "$1" != *"ip saddr @links ip daddr @links"* ]]' _ "$p2p"
@@ -666,7 +673,7 @@ echo 1 > "$STUB_HOST/ip_forward"
 printf '10.99.0.10 scope link\n10.91.0.0/24 scope link\n10.93.0.0/24 scope link\n' > "$STUB_HOST/routes"
 helper start >/dev/null
 log="$(cat "$STUB_LOG.host")"
-check "helper start: a network behind a link gets its route, a right one stays, a stale one goes" bash -c '[[ "$1" == *"route replace 10.92.0.0/16 dev gate0 proto 186"* && "$1" == *"route del 10.93.0.0/24 dev gate0 proto 186"* && "$1" != *"route del 10.91.0.0/24"* && "$1" != *"route del 10.99.0.10"* ]]' _ "$log"
+check "helper start: a network behind a link gets its route, a right one stays, a stale one goes" bash -c '[[ "$1" == *"route replace 10.92.0.0/16 dev gate0 proto 141"* && "$1" == *"route del 10.93.0.0/24 dev gate0 proto 141"* && "$1" != *"route del 10.91.0.0/24"* && "$1" != *"route del 10.99.0.10"* ]]' _ "$log"
 out="$(host down --confirm fake)" || fail "down of a gate with an exit failed: $out"
 check "down: ufw no longer lets packets leave the tunnel" grep -qx "ufw route delete allow in on gate0" "$STUB_LOG.host"
 
@@ -700,11 +707,43 @@ refused "--with-secret without --out" "--with-secret goes with render --out" fak
 : > "$WORK/afile"
 refused "--out that is a file" "not a directory" fake render --out "$WORK/afile"
 
-# --- 12. shellcheck -----------------------------------------------------------------------------
-echo "== 12. shellcheck"
+# --- 12. the app for Home Assistant OS -----------------------------------------------------------
+echo "== 12. the app for Home Assistant OS"
+APP="$REPO/tools/gate/haos"
+# One source for each program, in two files: the default in build-binaries.sh and the ARG here.
+for name in GO_REPO GO_COMMIT GO_VERSION_NAME TOOLS_REPO TOOLS_COMMIT GO_IMAGE C_IMAGE; do
+  theirs="$(sed -n "s|^${name}=\"\${GATE_${name}:-\(.*\)}\"\$|\1|p" "$REPO/tools/gate/build-binaries.sh")"
+  ours="$(sed -n "s|^ARG ${name}=||p" "$APP/Dockerfile")"
+  check "the image builds from the same $name as build-binaries.sh" bash -c '[[ -n "$1" && "$1" == "$2" ]]' _ "$theirs" "$ours"
+done
+for line in 'go build -trimpath -ldflags '"'-s -w'"' -o /out/amneziawg-go .' 'LDFLAGS=-static WITH_WGQUICK=no WITH_BASHCOMPLETION=no WITH_SYSTEMDUNITS=no'; do
+  check "... and with the same build line (${line%% *} ...)" bash -c 'grep -qF -- "$1" "$2" && grep -qF -- "$1" "$3"' _ "$line" "$APP/Dockerfile" "$REPO/tools/gate/build-binaries.sh"
+done
+cfg="$(cat "$APP/config.yaml")"
+check "the app asks for the box's network, NET_ADMIN and the TUN device, and no more privilege" bash -c '[[ "$1" == *"host_network: true"* && "$1" == *$'"'"'privileged:\n  - NET_ADMIN\ndevices:\n  - /dev/net/tun\n'"'"'* && "$1" != *full_access* && "$1" != *SYS_ADMIN* && "$1" != *SYS_MODULE* ]]' _ "$cfg"
+check "... and reads its files without being able to change them" contains "$cfg" $'map:\n  - type: addon_config\n    read_only: true'
+# The start script against rendered files: what it refuses needs no tool of the host.
+linked_envs; reset_log
+dir="$WORK/app"
+gate fake render --out "$dir" >/dev/null
+check "render --out says whether the gate passes packets on" grep -qx 'FORWARDING=yes' "$dir/gate.env"
+app() { GATE_ETC_DIR="$1" bash "$APP/run.sh" 2>&1; }
+if out="$(app "$WORK/nothing")"; then fail "the app started without files"; else check "the app without files: refused, and told which" contains "$out" "gate.conf is missing or empty"; fi
+if out="$(app "$dir")"; then fail "the app started without a private key"; else check "files rendered without --with-secret: refused, and told why" contains "$out" "holds no private key: it was rendered without --with-secret"; fi
+gate fake render --out "$dir" --with-secret >/dev/null
+rm "$dir/gate.nft"
+if out="$(app "$dir")"; then fail "the app started without the firewall table"; else check "no firewall table among the files: refused" contains "$out" "gate.nft is missing or empty"; fi
+gate fake render --out "$dir" --with-secret >/dev/null
+sed -i.bak '/^FORWARDING=/d' "$dir/gate.env"
+if out="$(app "$dir")"; then fail "the app started with files of an older gate.sh"; else check "files that do not say whether the gate passes packets on: refused" contains "$out" "does not say whether the gate passes packets on"; fi
+check "a refusal prints no key" lacks "$out" "$PRIVATE"
+
+# --- 13. shellcheck -----------------------------------------------------------------------------
+echo "== 13. shellcheck"
 if command -v shellcheck >/dev/null 2>&1; then
   check "tools/gate/gate.sh" shellcheck -x "$TOOL"
   check "stand-ins and this file" shellcheck "$HERE"/stubs/* "$HERE"/hoststubs/* "$HERE/run.sh"
+  check "the app's start script" shellcheck "$REPO/tools/gate/haos/run.sh"
   part_of() { awk -v p="$1" -v e="$2" '$0 == "read -r -d \x27\x27 " p " <<\x27" e "\x27 || true" { on = 1; next } on && $0 == e { exit } on { print }' "$TOOL"; }
   part_of GATE_APPLY APPLY_EOF > "$WORK/gate-apply.sh"
   check "the unit's helper" shellcheck "$WORK/gate-apply.sh"

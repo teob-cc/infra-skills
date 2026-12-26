@@ -273,8 +273,9 @@ LIB_DIR="/usr/local/lib/infra-gate"
 UNIT_PATH="/etc/systemd/system/${UNIT}"
 SYSCTL_PATH="/etc/sysctl.d/60-infra-gate.conf"
 TUN_DEV="/dev/net/tun"
-# Routes this script owns are marked with a protocol number of their own.
-ROUTE_PROTO=186
+# Routes this script owns are marked with a protocol number of their own: one that no routing
+# program has, so "ip route" shows the number and not the name of a program that is not there.
+ROUTE_PROTO=141
 
 # --- Peers ----------------------------------------------------------------------------------
 # gate/peers: one peer a line; '#' starts a comment.
@@ -517,6 +518,7 @@ EOF
     [[ "${PEER_KEYS[j]}" == lan:* ]] || continue
     port_rules "$j" "iifname \"${GATE_IFACE}\" ct original ip daddr ${PEER_ADDRS[j]} ip daddr ${PEER_KEYS[j]#lan:}" "jump to_lan"
   done
+  printf '\t\tiifname "%s" ct original ip daddr %s jump to_local\n' "$GATE_IFACE" "$GATE_ADDRESS"
   ! $GATE_EXIT || printf '\t\tiifname "%s" %s ip saddr @operators ip daddr != @private accept\n' "$GATE_IFACE" "$out_if"
   cat <<EOF
 		iifname "${GATE_IFACE}" counter drop
@@ -531,6 +533,15 @@ EOF
 		ip saddr @nodes tcp dport { ${NODE_TO_SERVER_TCP} } accept
 		ip saddr @nodes udp dport ${VXLAN_UDP} accept
 		icmp type echo-request limit rate 5/second accept
+		counter drop
+	}
+	# A peer to the server's own address, where the server hands the packet to a pod or a container
+	# of its own: judged as the packet to the server that the peer sent. The port is the one the
+	# peer sent to, not the one the server put in.
+	chain to_local {
+		ip saddr @operators accept
+		ip saddr @links accept
+		ip saddr @nodes meta l4proto tcp ct original proto-dst { ${NODE_TO_SERVER_TCP} } accept
 		counter drop
 	}
 	# The server, and pods on it, to a peer.
@@ -673,8 +684,11 @@ routes() {
   done
   echo "$out"
 }
+# FORWARDING is for a host that "up" does not prepare (render --out): there the one who starts the
+# tunnel must see to it that the host passes packets on. The helper does not read it.
 render_env() {
-  printf 'IFACE=%s\nADDRESS=%s/24\nMTU=%s\nPORT=%s\nROUTES="%s"\nROUTE_PROTO=%s\n' "$GATE_IFACE" "$GATE_ADDRESS" "$GATE_MTU" "$GATE_PORT" "$(routes)" "$ROUTE_PROTO"
+  local forwarding=no; ! forwards || forwarding=yes
+  printf 'IFACE=%s\nADDRESS=%s/24\nMTU=%s\nPORT=%s\nROUTES="%s"\nROUTE_PROTO=%s\nFORWARDING=%s\n' "$GATE_IFACE" "$GATE_ADDRESS" "$GATE_MTU" "$GATE_PORT" "$(routes)" "$ROUTE_PROTO" "$forwarding"
 }
 # "name role address key allowed-ips" a line, for the peers that have a tunnel to this gate: what
 # status and check compare the host with.

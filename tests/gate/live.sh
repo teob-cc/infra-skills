@@ -262,6 +262,25 @@ check "host -> that machine, its port" tcp box $CAM 8080
 check "host on the other gate -> that machine, its port (a target behind a link there)" tcp hostb $CAM 8080
 check "host on the other gate -> that machine, another port: dropped" no_tcp hostb $CAM 22
 check "the gate's own server -> that machine by the tunnel's address" tcp server $CAM 8080
+# The server hands two ports of its own address to a machine behind it, as a cluster does with
+# its pods and Docker with its containers. A stand-in table does it here: 443 and 8443 go to the
+# machine of the other network, port 8080. The gate judges such a packet as one to the server.
+in_c server nft -f - <<NFT
+table ip standin {
+	chain pre { type nat hook prerouting priority -110; policy accept;
+		iifname "gate0" ip daddr $S tcp dport { 443, 8443 } dnat to $CAM_IP:8080
+	}
+	chain post { type nat hook postrouting priority 90; policy accept;
+		ip daddr $CAM_IP tcp dport 8080 ct status dnat masquerade
+	}
+}
+NFT
+check "operator -> a port of the server that the server hands to a pod (8443)" tcp laptop $S 8443
+check "node -> 443 of the server, handed to a pod" tcp w1 $S 443
+check "node -> another port that is handed on (8443): dropped" no_tcp w1 $S 8443
+check "host -> 443 of the server, handed to a pod: dropped" no_tcp box $S 443
+check "host on the other gate -> the same: dropped" no_tcp hostb $S 443
+in_c server nft delete table ip standin
 # The exit. The laptop takes what client-config --exit prints (awg's part; the routes by hand:
 # a container has no place for awg-quick's routing of everything). The Internet machine has no
 # route to the tunnel's addresses, so an answer shows that the gate sent on with its own address.

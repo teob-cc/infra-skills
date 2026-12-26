@@ -236,7 +236,7 @@ check "the script on stdin parses" bash -n "$STUB_LOG.stdin.2"
 conf="$(value CONF_B64 | base64 -d)"
 check "the settings of one gate: a placeholder for the key, the obfuscation settings, the gate" [ "$conf" = "# Managed by infra-skills tools/gate/peer.sh."$'\n[Interface]\n'"$PLACEHOLDER"$'\n'"$params"$'\n\n'"$fake_gate" ]
 check "... and nothing awg does not take (the address and the MTU are the helper's)" bash -c '[[ "$1" != *"Address ="* && "$1" != *"MTU ="* ]]' _ "$conf"
-check "the interface settings for the unit's helper" [ "$(value ENV_B64 | base64 -d)" = $'IFACE=gatep0\nADDRESS=10.99.0.20/32\nMTU=1280\nROUTES="10.90.0.0/24"\nROUTE_PROTO=187' ]
+check "the interface settings for the unit's helper" [ "$(value ENV_B64 | base64 -d)" = $'IFACE=gatep0\nADDRESS=10.99.0.20/32\nMTU=1280\nROUTES="10.90.0.0/24"\nROUTE_PROTO=142' ]
 unit="$(value UNIT_B64 | base64 -d)"
 check "the unit: the tun device first, amneziawg-go in the foreground, then the helper" contains "$unit" $'ExecStartPre=/usr/local/lib/infra-gate-peer/peer-apply tun\nExecStart=/usr/local/bin/amneziawg-go -f gatep0\nExecStartPost=/usr/local/lib/infra-gate-peer/peer-apply start\n'
 check "the unit: the helper once more after the tunnel stopped" contains "$unit" $'\nExecStopPost=/usr/local/lib/infra-gate-peer/peer-apply stop\nRestart=always'
@@ -251,7 +251,7 @@ check "one secret is read: the settings of the gate" [ "$(sops_calls)" = 1 ]
 check "the key of the gate is in nothing that is sent" lacks "$(cat "$STUB_LOG".stdin.*; echo "$conf")" "$PRIVATE"
 
 sent box up --env fake --allow-in 8080,022
-check "--allow-in: one more line in the helper's settings, the ports in the order given" [ "$(value ENV_B64 | base64 -d)" = $'IFACE=gatep0\nADDRESS=10.99.0.20/32\nMTU=1280\nROUTES="10.90.0.0/24"\nROUTE_PROTO=187\nALLOW_IN="8080 22"' ]
+check "--allow-in: one more line in the helper's settings, the ports in the order given" [ "$(value ENV_B64 | base64 -d)" = $'IFACE=gatep0\nADDRESS=10.99.0.20/32\nMTU=1280\nROUTES="10.90.0.0/24"\nROUTE_PROTO=142\nALLOW_IN="8080 22"' ]
 check "--allow-in: the machine script is told, to look for iptables before it writes" [ "$(value ALLOW_IN)" = "8080 22" ]
 check "--allow-in: the unit and its helper are the same with it and without" [ "$(value UNIT_B64 | base64 -d)$(value APPLY_B64 | base64 -d)" = "$unit$helper_sent" ]
 
@@ -269,7 +269,7 @@ gate fake add-peer worker1 --role node --public-key "$(pk old)" --replace --no-a
 gate fake remove-peer box --no-apply >/dev/null
 gate fake add-peer worker1 --role node --public-key "$MPUB" --replace --no-apply >/dev/null
 sent worker1 up --env fake --iface wg9
-check "a node: its address, and a route for every network the gate lets it send to" [ "$(value ENV_B64 | base64 -d)" = $'IFACE=wg9\nADDRESS=10.90.0.50/32\nMTU=1280\nROUTES="10.90.0.0/24 10.99.0.0/24"\nROUTE_PROTO=187' ]
+check "a node: its address, and a route for every network the gate lets it send to" [ "$(value ENV_B64 | base64 -d)" = $'IFACE=wg9\nADDRESS=10.90.0.50/32\nMTU=1280\nROUTES="10.90.0.0/24 10.99.0.0/24"\nROUTE_PROTO=142' ]
 check "--iface names the interface in the unit" contains "$(value UNIT_B64 | base64 -d)" "ExecStart=/usr/local/bin/amneziawg-go -f wg9"
 reset_log; peer box status >/dev/null
 check "status: one call, no --env needed, no secret read" [ "$(ssh_calls)$(sops_calls)" = 10 ]
@@ -377,7 +377,7 @@ log="$(cat "$STUB_LOG.host")"
 check "a gate added: the settings change, the unit and its helper do not" contains "$out" "2 gate(s); changed: peer.conf peer.env"
 check "a gate added: applied without a restart" bash -c '[[ "$1" == *"awg syncconf gatep0"* && "$1" != *"systemctl restart"* && "$1" != *"systemctl start"* && "$1" != *"awg setconf"* ]]' _ "$log"
 check "a gate added: the tunnel got both gates and the machine's key" bash -c '[[ "$(grep -c "^\[Peer\]" "$1")" == 2 && "$(cat "$1")" == *"PrivateKey = $2"* ]]' _ "$STUB_HOST/applied" "$MPRIV"
-check "a gate added: its route" contains "$log" "ip -4 route replace 10.91.0.0/24 dev gatep0 proto 187"
+check "a gate added: its route" contains "$log" "ip -4 route replace 10.91.0.0/24 dev gatep0 proto 142"
 printf '10.90.0.0/24 scope link\n10.91.0.0/24 scope link\n' > "$STUB_HOST/routes"
 
 out="$(machine "" box status)" || fail "status failed: $out"
@@ -390,7 +390,7 @@ check "status changes nothing" bash -c '[[ "$1" != *syncconf* && "$1" != *setcon
 dump other > "$STUB_HOST/dump"
 out="$(machine "$MPUB" box up --env other)" || fail "up without the first gate failed: $out"
 log="$(cat "$STUB_LOG.host")"
-check "a gate taken away: its route goes, the other stays" bash -c '[[ "$1" == *"ip -4 route del 10.90.0.0/24 dev gatep0 proto 187"* && "$1" != *"route del 10.91."* ]]' _ "$log"
+check "a gate taken away: its route goes, the other stays" bash -c '[[ "$1" == *"ip -4 route del 10.90.0.0/24 dev gatep0 proto 142"* && "$1" != *"route del 10.91."* ]]' _ "$log"
 check "a gate taken away: applied without a restart" bash -c '[[ "$1" == *"awg syncconf gatep0"* && "$1" != *"systemctl restart"* && "$(grep -c "^\[Peer\]" "$2")" == 1 ]]' _ "$log" "$STUB_HOST/applied"
 printf '10.91.0.0/24 scope link\n' > "$STUB_HOST/routes"
 
@@ -410,8 +410,8 @@ log="$(cat "$STUB_LOG.host")"
 check "helper start: waits for the tunnel, then gives it the settings" bash -c '[[ "$(grep -n "awg show wg9" <<<"$1" | head -n 1 | cut -d: -f1)" -lt "$(grep -n "awg setconf wg9 " <<<"$1" | cut -d: -f1)" ]]' _ "$log"
 check "helper start: a wrong address is replaced" bash -c '[[ "$1" == *"ip -4 address flush dev wg9"* && "$1" == *"ip -4 address add 10.99.0.20/32 dev wg9"* ]]' _ "$log"
 check "helper start: MTU and up" contains "$log" "ip link set dev wg9 mtu 1280 up"
-check "helper start: it looks at routes of its own only" contains "$log" "ip -4 route show dev wg9 proto 187"
-check "helper start: stale routes of its own go, a wanted one stays" bash -c '[[ "$1" == *"route del 10.77.0.0/24 dev wg9 proto 187"* && "$1" == *"route del 10.77.1.1/32 dev wg9 proto 187"* && "$1" == *"route replace 10.91.0.0/24 dev wg9 proto 187"* && "$1" != *"route del 10.91."* ]]' _ "$log"
+check "helper start: it looks at routes of its own only" contains "$log" "ip -4 route show dev wg9 proto 142"
+check "helper start: stale routes of its own go, a wanted one stays" bash -c '[[ "$1" == *"route del 10.77.0.0/24 dev wg9 proto 142"* && "$1" == *"route del 10.77.1.1/32 dev wg9 proto 142"* && "$1" == *"route replace 10.91.0.0/24 dev wg9 proto 142"* && "$1" != *"route del 10.91."* ]]' _ "$log"
 rm -f "$STUB_HOST/port"
 if out="$(helper start)"; then fail "helper start went on without a tunnel"; else check "helper start: no tunnel after the wait is an error" contains "$out" "did not open wg9"; fi
 if out="$(helper nonsense)"; then fail "helper took an unknown mode"; else ok "helper: an unknown mode is refused"; fi
