@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Stand-in for rsync in tests/gate/peer-live.sh: copies every argument that is a file into the
 # directory of the last argument (login@address:/directory/), in the container that
-# $GATE_TEST_HOSTS names for that address.
+# $GATE_TEST_HOSTS names for that address. A machine with a login of its own in that file has an
+# rsync that does not run under sudo: a call for it fails.
 set -euo pipefail
 dest="${*: -1}"; target="${dest%%:*}"
-c="$(awk -v a="${target#*@}" '$1 == a { print $2 }' "${GATE_TEST_HOSTS:?}")"
+c=""; login=""
+read -r c login < <(awk -v a="${target#*@}" '$1 == a { print $2, $3 }' "${GATE_TEST_HOSTS:?}") || true
 [[ -n "$c" ]] || { echo "rsync stand-in: no container has the address of $target" >&2; exit 255; }
+[[ -z "$login" ]] || { echo "rsync stand-in: rsync does not run under sudo on $c" >&2; exit 12; }
 for f in "$@"; do
   [[ ! -f "$f" ]] || docker cp -q "$f" "$c:${dest#*:}"
 done

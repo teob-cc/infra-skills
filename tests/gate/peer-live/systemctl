@@ -1,32 +1,47 @@
 #!/bin/bash
-# Stand-in for systemd inside the machine's container of tests/gate/peer-live.sh: runs the Exec
-# lines of the peer's unit, so the unit file is what starts the tunnel there, as on a real machine.
-# It does not start the unit again when its program ends (Restart=).
+# Stand-in for systemd inside a machine's container of tests/gate/peer-live.sh: runs the Exec
+# lines of the peer's unit in systemd's order, so the unit file is what starts and stops the
+# tunnel there, as on a real machine: ExecStartPre, ExecStart, ExecStartPost at a start,
+# ExecStopPost after a stop and after a start that failed. Like an old systemd it knows no
+# "disable --now", and "disable" stops nothing. It does not start the unit again when its program
+# ends (Restart=).
 set -u
 unit_file=/etc/systemd/system/infra-gate-peer.service
 state=/run/gate-peer-test; mkdir -p "$state"
 args=()
-for a in "$@"; do case "$a" in --quiet|-q|--now) ;; *) args+=("$a") ;; esac; done
+for a in "$@"; do
+  case "$a" in
+    --quiet|-q) ;;
+    --now) echo "systemctl: unrecognized option '--now'" >&2; exit 1 ;;
+    *) args+=("$a") ;;
+  esac
+done
 running() { [ -f "$state/pid" ] && kill -0 "$(cat "$state/pid")" 2>/dev/null; }
-lines() { sed -n "s/^$1=//p" "$unit_file"; }
+lines() { sed -n "s/^$1=//p" "$unit_file" 2>/dev/null; }
+run_lines() { # <directive>: its lines in order, up to the first that fails
+  local l
+  while read -r l; do [ -z "$l" ] || $l || return 1; done <<<"$(lines "$1")"
+}
 stop() {
   running || return 0
   kill "$(cat "$state/pid")"
   for _ in $(seq 1 50); do running || break; sleep 0.1; done
   rm -f "$state/pid"
+  run_lines ExecStopPost || true
 }
 start() {
   local l
+  run_lines ExecStartPre || { run_lines ExecStopPost || true; exit 1; }
   l="$(lines ExecStart)"
   # shellcheck disable=SC2086
   LOG_LEVEL=error setsid nohup $l >/var/log/gate-peer.log 2>&1 &
   echo $! > "$state/pid"
-  while read -r l; do [ -z "$l" ] || $l || { stop; exit 1; }; done <<<"$(lines ExecStartPost)"
+  run_lines ExecStartPost || { stop; exit 1; }
 }
 case "${args[0]:-}" in
   daemon-reload) ;;
   enable) [ -f "$unit_file" ] && : > "$state/enabled" ;;
-  disable) rm -f "$state/enabled"; stop ;;
+  disable) rm -f "$state/enabled" ;;
   is-enabled) if [ -f "$state/enabled" ]; then echo enabled; else echo disabled; exit 1; fi ;;
   is-active) if running; then echo active; else echo inactive; exit 3; fi ;;
   start) running || start ;;

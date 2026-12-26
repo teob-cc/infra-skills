@@ -18,7 +18,11 @@
 #   8. down needs the environment's name; host-setup checks the binaries on this side first;
 #   9. the host scripts, run here against the stand-ins: a first "up", a second one that changes
 #      nothing, a refused firewall table, what "check" finds, the unit's helper, "down";
-#  10. shellcheck of the script, the stand-ins and this file (when installed).
+#  10. gates that are linked, hosts, a target behind a link, a machine of the server's own network
+#      and the exit: what is rendered, what is refused, what each kind of peer is told, what goes
+#      to the host and what the host scripts do with it;
+#  11. render --out: the host's files in a directory, with the private key only when asked;
+#  12. shellcheck of the script, the stand-ins and this file (when installed).
 #
 # Usage: tests/gate/run.sh        (needs bash, base64, openssl, and sha256sum or shasum)
 # Literal ${...} in single quotes below are code for another shell, not expansions.
@@ -92,7 +96,13 @@ check "a node reaches flannel on the server" contains "$out" "ip saddr @nodes ud
 check "the server reaches kubelet and node exporter on a node" contains "$out" "ip daddr @nodes tcp dport { 9100, 10250 } accept"
 check "a node's extra port" contains "$out" 'ip daddr 10.90.0.51 tcp dport { 9696 } accept comment "gpu"'
 check "a target: its port only" contains "$out" 'ip daddr 10.99.0.5 tcp dport { 42422 } accept comment "store"'
-check "a target is in no set: it reaches nothing" bash -c '[[ "$(grep "set " <<<"$1")" != *10.99.0.5* ]]' _ "$out"
+check "a target is in the set of targets and in no other" bash -c '[[ "$(grep "set targets " <<<"$1")" == *"elements = { 10.99.0.5 }"* && "$(grep "set " <<<"$1" | grep -v "set targets ")" != *10.99.0.5* ]]' _ "$out"
+check "no rule lets a target open a connection" lacks "$out" "ip saddr @targets"
+check "operators reach targets through the server" contains "$out" "ip saddr @operators ip daddr @targets accept"
+check "a node reaches a target on its port only" contains "$out" 'ip saddr @nodes ip daddr 10.99.0.5 tcp dport { 42422 } accept comment "store"'
+check "operators do not reach each other" lacks "$out" "ip daddr @operators"
+check "no exit: no address is changed, no private ranges, and render says so" bash -c '[[ "$1" != *masquerade* && "$1" != *"type nat"* && "$1" != *"set private"* && "$1" == *"# exit: no"* ]]' _ "$out"
+check "render says that the host must pass packets on" contains "$out" "# forwarding on the host: needed"
 check "what a peer may not reach is dropped" contains "$out" $'icmp type echo-request limit rate 5/second accept\n\t\tcounter drop'
 check "nodes reach each other for flannel only" contains "$out" "ip saddr @nodes ip daddr @nodes udp dport 8472 accept"
 check "operators reach nodes through the server" contains "$out" "ip saddr @operators ip daddr @nodes accept"
@@ -146,7 +156,7 @@ peers_line() { # <description> <text of the refusal> <line to add>
   fresh_envs; printf '%s\n' "$3" >> "$PEERS"
   refused "$1" "$2" fake up
 }
-peers_line "an unknown role" "operator, node or target" "x admin 10.90.0.60 $(pk x)"
+peers_line "an unknown role" "operator, node, host, target or link" "x admin 10.90.0.60 $(pk x)"
 peers_line "a name with a shell character" "not a peer name" "x;id operator 10.90.0.60 $(pk x)"
 peers_line "a key that is not a key" "public key of x" "x operator 10.90.0.60 notakey"
 peers_line "an address that is not IPv4" "is not IPv4" "x operator 10.90.0.600 $(pk x)"
@@ -186,7 +196,8 @@ snapshot="$(cat "$PEERS")"
 refused "a new peer with the key of another" "ci-2 would have the key of worker1" fake add-peer ci-2 --role node --public-key "$(pk worker1)" --no-apply
 refused "a new peer with the address of another" "ci-2 would have the address of gpu" fake add-peer ci-2 --role node --public-key "$(pk ci2)" --address 10.90.0.51 --no-apply
 refused "--replace onto the key of another peer" "ci-1 would have the key of gpu" fake add-peer ci-1 --role node --public-key "$(pk gpu)" --replace --no-apply
-refused "add-peer without a key" "needs --role and --public-key" fake add-peer ci-2 --role node --no-apply
+refused "add-peer without a key" "add-peer needs --public-key" fake add-peer ci-2 --role node --no-apply
+refused "add-peer without a role" "add-peer needs --role" fake add-peer ci-2 --public-key "$(pk ci2)" --no-apply
 refused "add-peer without a name" "needs the peer's name" fake add-peer --role node
 check "refused calls left the file as it was" bash -c '[[ "$(cat "$2")" == "$1" ]]' _ "$snapshot" "$PEERS"
 gate fake add-peer tablet --role operator --public-key "$(pk tablet)" --no-apply >/dev/null
@@ -291,10 +302,15 @@ check "--ssh-host" [ "$(cat "$STUB_LOG.ssh")" = "root@198.51.100.7 | bash -s" ]
 check "check sends no secret" [ "$(sops_calls)" = 0 ] && lacks "$(cat "$STUB_LOG.stdin.1")" "$PRIVATE"
 refused "--ssh-host with an option in it" "Not a host address" fake status --ssh-host "-oProxyCommand=id"
 refused "--ssh-user with a shell character" "not a login name" fake status --ssh-user 'a;id'
+check "nothing leaves the tunnel for another interface: said so" [ "$(value LEAVES)" = false ]
 sed -i.bak '/ node /d' "$PEERS"
 reset_log; gate fake up >/dev/null
 prelude="$(sed '/^set -euo pipefail$/,$d' "$STUB_LOG.stdin.1")"
-check "no nodes: forwarding is not asked for" [ "$(value FORWARDING)" = false ]
+check "operators and a target: forwarding is asked for, operators reach the target" [ "$(value FORWARDING)" = true ]
+sed -i.bak '/ target /d' "$PEERS"
+reset_log; gate fake up >/dev/null
+prelude="$(sed '/^set -euo pipefail$/,$d' "$STUB_LOG.stdin.1")"
+check "operators only: forwarding is not asked for" [ "$(value FORWARDING)" = false ]
 
 # --- 7. client-config ---------------------------------------------------------------------------
 echo "== 7. client-config"
@@ -307,7 +323,7 @@ check "the gate's obfuscation settings" contains "$out" $'Jc = 5\nJmin = 50\nJma
 check "the server's public key and where to dial" contains "$out" "PublicKey = $(pk server)"$'\nEndpoint = 192.0.2.10:51900'
 check "an operator sends to the gate's network" contains "$out" $'AllowedIPs = 10.90.0.0/24\nPersistentKeepalive = 25'
 check "a node also answers the device network" contains "$(gate fake client-config worker1)" "AllowedIPs = 10.90.0.0/24, 10.99.0.0/24"
-check "a target answers the server only" contains "$(gate fake client-config store)" "AllowedIPs = 10.90.0.1/32"
+check "a target answers the gate's network: the server, hosts, nodes, operators" contains "$(gate fake client-config store)" $'AllowedIPs = 10.90.0.0/24\nPersistentKeepalive'
 reset_log
 out="$(gate fake client-config laptop --peer-only)"
 check "--peer-only: the [Peer] section alone, and no secret read" bash -c '[[ "$1" == "[Peer]"* && "$1" != *Interface* && "$2" = 0 ]]' _ "$out" "$(sops_calls)"
@@ -386,7 +402,8 @@ check "second up: nothing changed" contains "$out" "changed: nothing"
 check "second up: no file was written again" [ -z "$(find "$STUB_HOST/etc" "$STUB_HOST/lib" "$STUB_HOST/systemd" -type f -newer "$WORK/marker")" ]
 check "second up: applied without a restart, peers that stay are not cut" bash -c '[[ "$1" == *"awg syncconf gate0"* && "$1" != *"systemctl restart"* && "$1" != *"systemctl start"* && "$1" != *"awg setconf"* ]]' _ "$log"
 check "second up: the rules go in before the peers" bash -c '[[ "$(grep -n "nft -f" <<<"$1" | head -n 1 | cut -d: -f1)" -lt "$(grep -n "awg syncconf" <<<"$1" | cut -d: -f1)" ]]' _ "$log"
-check "second up: address and routes that are right are left alone" bash -c '[[ "$1" != *"address flush"* && "$1" != *"route del"* ]]' _ "$log"
+check "second up: address and routes that are right are left alone" bash -c '[[ "$1" != *"address flush"* && "$1" != *"ip -4 route del"* ]]' _ "$log"
+check "second up: no exit and no machine of the server's network, so ufw lets nothing leave the tunnel" bash -c 'grep -qx "ufw route delete allow in on gate0" <<<"$1" && ! grep -qx "ufw route allow in on gate0 comment infra-gate" <<<"$1"' _ "$log"
 out="$(host up --restart)" || fail "up --restart failed: $out"
 check "up --restart restarts" contains "$(cat "$STUB_LOG.host")" "systemctl restart infra-gate.service"
 
@@ -461,8 +478,230 @@ check "down: the ufw rules are taken back" bash -c '[[ "$1" == *"ufw delete allo
 out="$(host down --confirm fake)" || fail "a second down failed: $out"
 check "down again: nothing left to do, no error" contains "$out" "the gate is down"
 
-# --- 10. shellcheck -----------------------------------------------------------------------------
-echo "== 10. shellcheck"
+# --- 10. linked gates, hosts, machines of the server's network, the exit ------------------------
+echo "== 10. links, hosts, machines of the server's network, the exit"
+# fake with a host, a link to another gate that it dials, a target behind that gate and a machine
+# of the server's own network.
+linked_envs() {
+  fresh_envs
+  { printf 'box host 10.90.0.60 %s tcp/22\n' "$(pk box)"
+    printf 'hub link 10.91.0.1 %s 10.91.0.0/24,10.92.0.0/16 gate.other.example.com:51901\n' "$(pk hub)"
+    printf 'far target 10.91.0.7 @hub tcp/22,udp/53\n'
+    printf 'cam target 10.90.0.200 lan:192.168.7.20 tcp/80,tcp/554\n'; } >> "$PEERS"
+}
+chain() { sed -n $'/^\tchain '"$1"$' {/,/^\t}/p' <<<"$2"; } # <name> <rendered text>: that chain
+linked_envs; reset_log
+out="$(gate fake render)"
+check "a link: the networks behind the other gate, where to dial, a keepalive" contains "$out" $'[Peer]\n# hub (link)\nPublicKey = '"$(pk hub)"$'\nAllowedIPs = 10.91.0.0/24, 10.92.0.0/16\nEndpoint = gate.other.example.com:51901\nPersistentKeepalive = 25'
+check "the gate dials another gate and no other peer" [ "$(grep -c '^Endpoint = ' <<<"$out")" = 1 ]
+check "a tunnel for each peer with a key, none for the two without" bash -c '[[ "$(grep -c "^AllowedIPs = " <<<"$1")" = 7 && "$1" != *"# far ("* && "$1" != *"# cam ("* ]]' _ "$out"
+check "routes: the networks behind the link too" contains "$out" "routes to peers outside 10.90.0.0/24: 10.99.0.10 10.99.0.5 10.91.0.0/24 10.92.0.0/16"
+check "hosts set" contains "$out" "set hosts { type ipv4_addr; elements = { 10.90.0.60 }; }"
+check "links set: the networks" contains "$out" "set links { type ipv4_addr; flags interval; elements = { 10.91.0.0/24, 10.92.0.0/16 }; }"
+check "a target behind a link and a machine of the server's network are in no set" bash -c 's="$(grep "set " <<<"$1")"; [[ "$s" != *10.91.0.7* && "$s" != *10.90.0.200* && "$s" != *192.168.7.20* ]]' _ "$out"
+p2p="$(chain peer_to_peer "$out")"; fp="$(chain from_peer "$out")"; tp="$(chain to_peer "$out")"
+check "operators reach hosts and what is behind a link" bash -c '[[ "$1" == *"ip saddr @operators ip daddr @hosts accept"* && "$1" == *"ip saddr @operators ip daddr @links accept"* ]]' _ "$p2p"
+check "what comes over a link reaches nodes, hosts and targets" bash -c '[[ "$1" == *"ip saddr @links ip daddr @nodes accept"* && "$1" == *"ip saddr @links ip daddr @hosts accept"* && "$1" == *"ip saddr @links ip daddr @targets accept"* ]]' _ "$p2p"
+check "... and neither an operator nor another link" bash -c '[[ "$1" != *"ip daddr @operators"* && "$1" != *"ip saddr @links ip daddr @links"* ]]' _ "$p2p"
+check "a host reaches a target of this gate on its port" contains "$p2p" 'ip saddr @hosts ip daddr 10.99.0.5 tcp dport { 42422 } accept comment "store"'
+check "a host and a node reach a target behind the link on its ports" bash -c '[[ "$1" == *"ip saddr @hosts ip daddr 10.91.0.7 tcp dport { 22 } accept comment \"far\""* && "$1" == *"ip saddr @hosts ip daddr 10.91.0.7 udp dport { 53 } accept comment \"far\""* && "$1" == *"ip saddr @nodes ip daddr 10.91.0.7 tcp dport { 22 } accept comment \"far\""* ]]' _ "$p2p"
+check "a host opens nothing else: each of its rules names one target and its ports" bash -c '[[ "$(grep -c "ip saddr @hosts" <<<"$1")" = 3 ]] && ! grep "ip saddr @hosts" <<<"$1" | grep -qv "ip daddr [0-9.]* [a-z]* dport { [0-9, ]* } accept comment"' _ "$p2p"
+check "what is not named is dropped" contains "$p2p" $'\t\tcounter drop\n\t}'
+check "a host reaches the server for a ping and nothing else" lacks "$fp" "@hosts"
+check "the other gate's peers reach the server as it let them" contains "$fp" "ip saddr @links accept"
+check "the server reaches a host on its listed port" contains "$tp" 'ip daddr 10.90.0.60 tcp dport { 22 } accept comment "box"'
+check "the server reaches a target behind a link on its ports" contains "$tp" 'ip daddr 10.91.0.7 udp dport { 53 } accept comment "far"'
+check "a machine of the server's network: the gate answers for its address and passes the ports on" contains "$out" 'iifname "gate0" ip daddr 10.90.0.200 tcp dport { 80, 554 } dnat ip to 192.168.7.20 comment "cam"'
+check "... for operators, hosts, nodes and the other gate" bash -c '[[ "$1" == *"iifname \"gate0\" ct original ip daddr 10.90.0.200 ip daddr 192.168.7.20 tcp dport { 80, 554 } jump to_lan comment \"cam\""* && "$2" == *"ip saddr @operators accept"*"ip saddr @hosts accept"*"ip saddr @nodes accept"*"ip saddr @links accept"*"counter drop"* ]]' _ "$out" "$(chain to_lan "$out")"
+check "... with the server's address, so that the answer comes back" contains "$out" 'oifname != "gate0" ct original ip daddr 10.90.0.200 ip daddr 192.168.7.20 tcp dport { 80, 554 } masquerade comment "cam"'
+check "... from the server too, by the same address" bash -c '[[ "$1" == *"oifname \"gate0\" ip daddr 10.90.0.200 tcp dport { 80, 554 } dnat ip to 192.168.7.20 comment \"cam\""* && "$2" == *"ct original ip daddr 10.90.0.200 ip daddr 192.168.7.20 tcp dport { 80, 554 } accept comment \"cam\""* ]]' _ "$out" "$tp"
+check "... and nothing else of that network: five rules name it, each with the ports" bash -c '[[ "$(grep -c "192.168.7.20" <<<"$1")" = 5 && "$(grep "192.168.7.20" <<<"$1" | grep -c "tcp dport { 80, 554 }")" = 5 ]]' _ "$out"
+check "no exit: no other address is changed, no packet leaves for the Internet" bash -c '[[ "$(grep -c masquerade <<<"$1")" = 1 && "$1" != *"set private"* && "$1" != *"@private"* ]]' _ "$out"
+sed -i.bak 's| gate.other.example.com:51901$||' "$PEERS"
+out="$(gate fake render)"
+check "a link without an endpoint: the other gate dials, this one waits" bash -c '[[ "$1" != *"Endpoint = "* && "$1" != *PersistentKeepalive* && "$1" == *"AllowedIPs = 10.91.0.0/24, 10.92.0.0/16"* ]]' _ "$out"
+
+hubline="hub link 10.91.0.1 $(pk hub) 10.91.0.0/24,10.92.0.0/16"
+peers_line "a link without networks" "x is a link: name the networks" "x link 10.91.0.1 $(pk x)"
+peers_line "a network not written as its first address" "networks of x" "x link 10.91.0.1 $(pk x) 10.91.0.5/24"
+peers_line "a network that is everything" "networks of x" "x link 10.91.0.1 $(pk x) 0.0.0.0/0"
+peers_line "a link network that holds the gate's own" "overlaps this gate's own network 10.90.0.0/24" "x link 10.0.0.1 $(pk x) 10.0.0.0/8"
+peers_line "a link network that is the device network" "overlaps GATE_DEVICE_SUBNET 10.99.0.0/24" "x link 10.99.0.1 $(pk x) 10.99.0.0/24"
+peers_line "a link whose address is in none of its networks" "must be in one of its networks" "x link 10.93.0.1 $(pk x) 10.91.0.0/24"
+peers_line "an endpoint with a shell character" "endpoint of x" "x link 10.91.0.1 $(pk x) 10.91.0.0/24 a.example.com;id:51901"
+peers_line "an endpoint without a port" "endpoint of x" "x link 10.91.0.1 $(pk x) 10.91.0.0/24 a.example.com"
+peers_line "a seventh field" "more than six fields" "x link 10.91.0.1 $(pk x) 10.91.0.0/24 a.example.com:51901 extra"
+peers_line "one network behind two links" "overlaps 10.92.1.0/24 behind x: a network is behind one gate only" "$hubline"$'\n'"x link 10.92.1.1 $(pk x) 10.92.1.0/24"
+peers_line "a host outside the gate's network" "x is a host" "x host 10.99.0.60 $(pk x)"
+peers_line "a node behind a link" "only a target can be" "$hubline"$'\n'"x node 10.90.0.61 @hub"
+peers_line "a target behind a link that is not there" "and no peer has that name" "x target 10.91.0.7 @hub tcp/22"
+peers_line "a target behind a peer that is no link" "which is not a link" "x target 10.91.0.7 @worker1 tcp/22"
+peers_line "a target behind a link, outside its networks" "is in none of the networks of that link" "$hubline"$'\n'"x target 10.93.0.7 @hub tcp/22"
+peers_line "a target behind a link without ports" "x is a target" "$hubline"$'\n'"x target 10.91.0.7 @hub"
+peers_line "a machine of the server's network answered outside the gate's network" "the address the gate answers for it" "x target 10.99.0.9 lan:192.168.7.20 tcp/80"
+peers_line "... whose own address is in the gate's network" "lan: names its address in the server's own network" "x target 10.90.0.200 lan:10.90.0.77 tcp/80"
+peers_line "... whose own address is behind a link" "an address of 10.92.0.0/16 behind hub" "$hubline"$'\n'"x target 10.90.0.200 lan:10.92.3.4 tcp/80"
+peers_line "... that is not a target" "only a target can be such a machine" "x host 10.90.0.200 lan:192.168.7.20"
+peers_line "... with a name in place of its address" "not an IPv4 address" "x target 10.90.0.200 lan:store.example.com tcp/80"
+
+setting "GATE_EXIT that is neither yes nor no" "GATE_EXIT: yes or no" '$a\
+GATE_EXIT=maybe'
+setting "the tunnel as the way out" "is the tunnel interface itself" '$a\
+GATE_EXIT=yes\
+GATE_EXIT_IFACE=gate0'
+setting "an exit interface with a shell character" "GATE_EXIT_IFACE: the name of a network interface" '$a\
+GATE_EXIT=yes\
+GATE_EXIT_IFACE="eth0;id"'
+setting "a name as the exit's resolver" "GATE_EXIT_DNS: IPv4 addresses" '$a\
+GATE_EXIT=yes\
+GATE_EXIT_DNS=dns.example.com'
+setting "an exit interface on a gate that is no exit" "need GATE_EXIT=yes" '$a\
+GATE_EXIT_IFACE=eth0'
+fresh_envs
+d0="$(gate fake render | sed -n 's/.*comment "digest \([0-9a-f]*\)".*/\1/p')"
+printf 'GATE_EXIT=yes\n' >> "$envfile"
+out="$(gate fake render)"
+check "exit: render says so" contains "$out" "# exit: operators' devices may send their Internet traffic out through this host"
+check "exit: operators leave the tunnel, and not for a private range; the rest is dropped" contains "$out" $'iifname "gate0" oifname != "gate0" ip saddr @operators ip daddr != @private accept\n\t\tiifname "gate0" counter drop'
+check "exit: with the server's address" contains "$out" 'iifname "gate0" oifname != "gate0" ip saddr @operators ip daddr != @private masquerade'
+check "exit: the private ranges" contains "$out" "set private { type ipv4_addr; flags interval; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 }; }"
+check "exit: only operators: two rules let a packet out or change its address, both name them" bash -c '[[ "$(grep -cE "masquerade|oifname != " <<<"$1")" = 2 ]] && ! grep -E "masquerade|oifname != " <<<"$1" | grep -qv "ip saddr @operators ip daddr != @private"' _ "$out"
+check "exit: another digest than without" lacks "$out" "digest $d0"
+printf 'GATE_EXIT_IFACE=eth9\n' >> "$envfile"
+out="$(gate fake render)"
+check "exit by a named interface" bash -c '[[ "$1" == *", by eth9"* && "$(grep -c "iifname \"gate0\" oifname \"eth9\" ip saddr @operators ip daddr != @private" <<<"$1")" = 2 ]]' _ "$out"
+
+fresh_envs; reset_log
+gate fake add-peer box --role host --public-key "$(pk box)" --ports tcp/22 --no-apply >/dev/null
+check "add-peer: a host gets the lowest free address from .50" contains "$(cat "$PEERS")" "box host 10.90.0.52 $(pk box) tcp/22"
+refused "add-peer: a link without --address" "a link needs --address" fake add-peer hub --role link --public-key "$(pk hub)" --networks 10.91.0.0/24 --no-apply
+refused "add-peer: a link without --networks" "name the networks" fake add-peer hub --role link --public-key "$(pk hub)" --address 10.91.0.1 --no-apply
+refused "add-peer: a link with ports" "a link has networks, not ports" fake add-peer hub --role link --public-key "$(pk hub)" --address 10.91.0.1 --ports tcp/22 --no-apply
+refused "add-peer: --networks for a peer that is no link" "--networks and --endpoint are for a link" fake add-peer x --role host --public-key "$(pk x)" --networks 10.91.0.0/24 --no-apply
+gate fake add-peer hub --role link --public-key "$(pk hub)" --address 10.91.0.1 --networks 10.91.0.0/24,10.92.0.0/16 --endpoint gate.other.example.com:51901 --no-apply >/dev/null
+check "add-peer: a link with its networks and where to dial" contains "$(cat "$PEERS")" "hub link 10.91.0.1 $(pk hub) 10.91.0.0/24,10.92.0.0/16 gate.other.example.com:51901"
+snapshot="$(cat "$PEERS")"
+out="$(gate fake add-peer hub --role link --public-key "$(pk hub)" --address 10.91.0.1 --networks 10.91.0.0/24,10.92.0.0/16 --endpoint gate.other.example.com:51901 --no-apply)"
+check "add-peer: the same link again changes nothing" bash -c '[[ "$(cat "$2")" == "$1" && "$3" == *"hub is in"* ]]' _ "$snapshot" "$PEERS" "$out"
+refused "add-peer: a link without the endpoint it had needs --replace" "--replace takes the new ones" fake add-peer hub --role link --public-key "$(pk hub)" --address 10.91.0.1 --networks 10.91.0.0/24,10.92.0.0/16 --no-apply
+refused "add-peer: a second link with a network of the first" "a network is behind one gate only" fake add-peer hub2 --role link --public-key "$(pk hub2)" --address 10.92.9.1 --networks 10.92.9.0/24 --no-apply
+refused "add-peer: --behind without --address" "a target behind a link needs --address" fake add-peer far --role target --behind hub --ports tcp/22 --no-apply
+refused "add-peer: --behind a link that is not there" "no peer has that name" fake add-peer far --role target --behind nohub --address 10.91.0.7 --ports tcp/22 --no-apply
+refused "add-peer: a key and --behind" "add-peer needs --public-key, or" fake add-peer far --role target --public-key "$(pk far)" --behind hub --address 10.91.0.7 --ports tcp/22 --no-apply
+refused "add-peer: --lan with an address of the gate's network" "lan: names its address in the server's own network" fake add-peer cam --role target --lan 10.90.0.77 --ports tcp/80 --no-apply
+check "refused calls left the file as it was" bash -c '[[ "$(cat "$2")" == "$1" ]]' _ "$snapshot" "$PEERS"
+gate fake add-peer far --role target --behind hub --address 10.91.0.7 --ports tcp/22 --no-apply >/dev/null
+check "add-peer: a target behind a link, without a key" contains "$(cat "$PEERS")" "far target 10.91.0.7 @hub tcp/22"
+gate fake add-peer cam --role target --lan 192.168.7.20 --ports tcp/80 --no-apply >/dev/null
+check "add-peer: a machine of the server's network gets an address of the gate's network" contains "$(cat "$PEERS")" "cam target 10.90.0.53 lan:192.168.7.20 tcp/80"
+refused "remove-peer: a link that a target is behind" "far is behind hub: remove it first" fake remove-peer hub --no-apply
+gate fake remove-peer far --no-apply >/dev/null; gate fake remove-peer hub --no-apply >/dev/null
+check "remove-peer: the target, then the link" bash -c '[[ "$(cat "$1")" != *" link "* && "$(cat "$1")" != *"far "* ]]' _ "$PEERS"
+check "the file still reads" contains "$(gate fake render)" 'dnat ip to 192.168.7.20 comment "cam"'
+
+linked_envs; reset_log
+check "client-config: an operator sends to the gate's network and to what is behind its links" contains "$(gate fake client-config laptop --peer-only)" $'AllowedIPs = 10.90.0.0/24, 10.91.0.0/24, 10.92.0.0/16\n'
+check "client-config: a host also answers the device network" contains "$(gate fake client-config box --peer-only)" "AllowedIPs = 10.90.0.0/24, 10.99.0.0/24, 10.91.0.0/24, 10.92.0.0/16"
+check "client-config: a target answers the gate's network and what is behind its links" contains "$(gate fake client-config store --peer-only)" $'AllowedIPs = 10.90.0.0/24, 10.91.0.0/24, 10.92.0.0/16\n'
+check "client-config without --exit: no resolver, no IPv6" bash -c '[[ "$1" != *"DNS = "* && "$1" != *"::/0"* ]]' _ "$(gate fake client-config laptop)"
+reset_log
+out="$(gate fake client-config hub)"
+check "client-config of a link: the line for the other gate's environment, which does not dial" contains "$out" "add-peer fake --role link --public-key $(pk server) --address 10.90.0.1 --networks 10.90.0.0/24"$'\n'
+check "... reads no secret, contacts nothing, and names the obfuscation settings" bash -c '[[ "$2" = 00 && "$1" == *"init --params-from"* ]]' _ "$out" "$(ssh_calls)$(sops_calls)"
+refused "client-config of a target behind a link" "far has no tunnel to this gate" fake client-config far
+refused "client-config of a machine of the server's network" "cam has no tunnel to this gate" fake client-config cam
+refused "--exit on a gate that is no exit" "is no exit: GATE_EXIT=yes" fake client-config laptop --exit
+sed -i.bak 's| gate.other.example.com:51901$||' "$PEERS"
+check "client-config of a link this gate does not dial: the other gate gets where to dial" contains "$(gate fake client-config hub)" "--networks 10.90.0.0/24 --endpoint 192.0.2.10:51900"
+printf 'GATE_EXIT=yes\n' >> "$envfile"
+out="$(gate fake client-config laptop --exit)"
+check "--exit: everything goes into the tunnel, IPv6 too, where it ends" contains "$out" $'AllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25'
+check "--exit: resolvers that are reached through the tunnel" contains "$out" $'MTU = 1280\nDNS = 1.1.1.1, 9.9.9.9\nJc = 5'
+check "--exit: said at the top, and no private key" bash -c '[[ "$1" == *"all traffic through the gate"* && "$1" != *"$2"* ]]' _ "$out" "$PRIVATE"
+refused "--exit for a host" "only an operator's device" fake client-config box --exit
+refused "--exit for a node" "only an operator's device" fake client-config worker1 --exit
+refused "--exit with another command" "--exit goes with client-config" fake render --exit
+check "an exit gate: settings without --exit are as before" contains "$(gate fake client-config laptop --peer-only)" $'AllowedIPs = 10.90.0.0/24, 10.91.0.0/24, 10.92.0.0/16\n'
+printf 'GATE_EXIT_DNS=192.0.2.53\n' >> "$envfile"
+check "GATE_EXIT_DNS names the resolvers" contains "$(gate fake client-config laptop --exit)" $'DNS = 192.0.2.53\n'
+
+linked_envs; reset_log
+gate fake up >/dev/null
+prelude="$(sed '/^set -euo pipefail$/,$d' "$STUB_LOG.stdin.1")"
+conf="$(value CONF_B64 | base64 -d)"
+check "to the host: the link with its endpoint, seven peers" bash -c '[[ "$1" == *"Endpoint = gate.other.example.com:51901"* && "$(grep -c "^\[Peer\]$" <<<"$1")" = 7 ]]' _ "$conf"
+check "to the host: a link is compared by its networks" contains "$(value PEERS_TABLE)" "hub link 10.91.0.1 $(pk hub) 10.91.0.0/24,10.92.0.0/16"
+check "to the host: a host by its one address" contains "$(value PEERS_TABLE)" "box host 10.90.0.60 $(pk box) 10.90.0.60/32"
+check "to the host: no peer without a tunnel" bash -c '[[ "$1" != *far* && "$1" != *cam* ]]' _ "$(value PEERS_TABLE)"
+check "to the host: routes for the networks too" contains "$(value ENV_B64 | base64 -d)" 'ROUTES="10.99.0.10 10.99.0.5 10.91.0.0/24 10.92.0.0/16"'
+check "to the host: a machine of the server's network means packets leave the tunnel" [ "$(value LEAVES)" = true ]
+fresh_envs; sed -i.bak -e '/ node /d' -e '/ target /d' "$PEERS"; printf 'GATE_EXIT=yes\n' >> "$envfile"
+reset_log; gate fake up >/dev/null
+prelude="$(sed '/^set -euo pipefail$/,$d' "$STUB_LOG.stdin.1")"
+check "to the host: an exit with operators only still needs forwarding" [ "$(value FORWARDING)$(value LEAVES)" = truetrue ]
+
+# The host scripts with a link and an exit.
+dump_linked() { # as dump, for peers with a tunnel; the link's networks in another order than the files'
+  printf '%s\t%s\t51900\toff\n' "$PRIVATE" "$(pk server)"
+  grep -v '^#' "$PEERS" | while read -r _ role addr key _; do
+    case "$key" in @*|lan:*) continue ;; esac
+    if [[ "$role" == link ]]; then printf '%s\t(none)\t192.0.2.20:51901\t10.92.0.0/16,10.91.0.0/24\t1700000000\t10\t20\t25\n' "$key"
+    else printf '%s\t(none)\t203.0.113.9:4000\t%s/32\t1700000000\t10\t20\toff\n' "$key" "$addr"; fi
+  done
+}
+linked_envs; printf 'GATE_EXIT=yes\n' >> "$envfile"; new_host; : > "$STUB_HOST/ufw"; echo 0 > "$STUB_HOST/ip_forward"
+out="$(host up)" || fail "up with a link and an exit failed: $out"
+check "up on an exit: ufw lets packets leave the tunnel" grep -qx "ufw route allow in on gate0 comment infra-gate" "$STUB_LOG.host"
+check "up on an exit: forwarding is switched on" contains "$(cat "$STUB_LOG.host")" "sysctl -q -w net.ipv4.ip_forward=1"
+dump_linked > "$STUB_HOST/dump"; echo 10.90.0.1/24 > "$STUB_HOST/addr"; echo 1280 > "$STUB_HOST/mtu"
+cp "$STUB_HOST/etc/gate.nft" "$STUB_HOST/loaded.nft"; echo 1 > "$STUB_HOST/ip_forward"
+if out="$(host check)"; then check "check: a link's networks in any order" contains "$out" "the host matches the files: 7 peer(s)"; else fail "check found problems on a host with a link that matches: $out"; fi
+dump_linked | sed 's|10.92.0.0/16,10.91.0.0/24|10.91.0.0/24|' > "$STUB_HOST/dump"
+found "check: a link that lacks one of its networks" "hub (link) may send from 10.91.0.0/24, the files say 10.91.0.0/24,10.92.0.0/16"
+dump_linked | sed 's|10.92.0.0/16,10.91.0.0/24|10.92.0.0/16,10.91.0.0/24,10.90.0.0/24|' > "$STUB_HOST/dump"
+found "check: a link that may send from more than its networks" "hub (link) may send from 10.92.0.0/16,10.91.0.0/24,10.90.0.0/24"
+dump_linked > "$STUB_HOST/dump"; echo 0 > "$STUB_HOST/ip_forward"
+found "check: a host that does not pass packets on" "the host does not pass packets on"
+echo 1 > "$STUB_HOST/ip_forward"
+printf '10.99.0.10 scope link\n10.91.0.0/24 scope link\n10.93.0.0/24 scope link\n' > "$STUB_HOST/routes"
+helper start >/dev/null
+log="$(cat "$STUB_LOG.host")"
+check "helper start: a network behind a link gets its route, a right one stays, a stale one goes" bash -c '[[ "$1" == *"route replace 10.92.0.0/16 dev gate0 proto 186"* && "$1" == *"route del 10.93.0.0/24 dev gate0 proto 186"* && "$1" != *"route del 10.91.0.0/24"* && "$1" != *"route del 10.99.0.10"* ]]' _ "$log"
+out="$(host down --confirm fake)" || fail "down of a gate with an exit failed: $out"
+check "down: ufw no longer lets packets leave the tunnel" grep -qx "ufw route delete allow in on gate0" "$STUB_LOG.host"
+
+# --- 11. render --out ---------------------------------------------------------------------------
+echo "== 11. render --out"
+linked_envs; reset_log
+dir="$WORK/out"
+out="$(gate fake render --out "$dir")"
+check "contacts nothing and reads no secret" [ "$(ssh_calls)$(sops_calls)" = 00 ]
+check "six files" [ "$(cd "$dir" && echo *)" = "FILES gate-apply gate.conf gate.env gate.nft infra-gate.service" ]
+check "the settings without the key: the port and the peers" bash -c '[[ "$(cat "$1")" != *"PrivateKey = "* && "$(cat "$1")" == *"ListenPort = 51900"* && "$(grep -c "^\[Peer\]$" "$1")" = 7 ]]' _ "$dir/gate.conf"
+check "... and says so" contains "$out" "gate.conf (without the private key)"
+check "settings, table and interface for the owner; the helper can be run" [ "$(mode "$dir/gate.conf")$(mode "$dir/gate.nft")$(mode "$dir/gate.env")$(mode "$dir/gate-apply")" = 600600600755 ]
+reset_log; gate fake up >/dev/null
+prelude="$(sed '/^set -euo pipefail$/,$d' "$STUB_LOG.stdin.1")"
+check "the table is the one 'up' sends" [ "$(cat "$dir/gate.nft")" = "$(value NFT_B64 | base64 -d)" ]
+check "the interface settings are the ones 'up' sends" [ "$(cat "$dir/gate.env")" = "$(value ENV_B64 | base64 -d)" ]
+check "the helper is the one 'up' sends" [ "$(cat "$dir/gate-apply")" = "$(value APPLY_B64 | base64 -d)" ]
+check "the unit is the one 'up' sends" [ "$(cat "$dir/infra-gate.service")" = "$(value UNIT_B64 | base64 -d)" ]
+check "FILES: where each file goes, and what the host must do" bash -c '[[ "$(cat "$1")" == *"gate.conf /etc/infra-gate/gate.conf 0600"* && "$(cat "$1")" == *"gate-apply /usr/local/lib/infra-gate/gate-apply 0755"* && "$(cat "$1")" == *"net.ipv4.ip_forward = 1"* && "$(cat "$1")" == *"another firewall of the host must let them pass"* ]]' _ "$dir/FILES"
+refused "--with-secret into the environments' repository" "not into the environments' repository" fake render --out "$WORK/envs/fake/out" --with-secret
+check "... and no file was written there" [ -z "$(find "$WORK/envs/fake/out" -type f 2>/dev/null)" ]
+reset_log
+out="$(gate fake render --out "$dir" --with-secret)"
+check "--with-secret: the settings as 'up' sends them" [ "$(cat "$dir/gate.conf")" = "$(value CONF_B64 | base64 -d)" ]
+check "--with-secret: for the owner only, and said" bash -c '[[ "$1" = 600 && "$2" == *"gate.conf (with the private key)"* ]]' _ "$(mode "$dir/gate.conf")" "$out"
+check "--with-secret: the key is printed nowhere and is in no other file" bash -c '[[ "$3" != *"$2"* ]] && ! grep -rl "$2" "$1" | grep -qv "/gate.conf$"' _ "$dir" "$PRIVATE" "$out"
+check "--with-secret contacts no host" [ "$(ssh_calls)" = 0 ]
+refused "--out with another command" "--out goes with render" fake status --out "$dir"
+refused "--with-secret without --out" "--with-secret goes with render --out" fake render --with-secret
+: > "$WORK/afile"
+refused "--out that is a file" "not a directory" fake render --out "$WORK/afile"
+
+# --- 12. shellcheck -----------------------------------------------------------------------------
+echo "== 12. shellcheck"
 if command -v shellcheck >/dev/null 2>&1; then
   check "tools/gate/gate.sh" shellcheck -x "$TOOL"
   check "stand-ins and this file" shellcheck "$HERE"/stubs/* "$HERE"/hoststubs/* "$HERE/run.sh"

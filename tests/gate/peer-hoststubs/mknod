@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Stand-in for mknod (tests/gate/peer-run.sh): "mknod -m MODE PATH c MAJOR MINOR" makes a symbolic
+# link to a character device, which passes for the node.
+set -uo pipefail
+printf 'mknod %s\n' "$*" >> "${STUB_LOG:?}.host"
+ln -sf /dev/null "$3"
