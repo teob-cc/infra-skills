@@ -1705,13 +1705,13 @@ else
   echo "[postinstall] Installing base packages ..."
   if [[ "$NODE_ROLE" == "tenant-worker" || "$NODE_ROLE" == "scope-worker" ]]; then
     # A tenant or scope worker carries only what the k3s agent and the host firewall need.
-    apt install -y locales ufw curl iptables apt-transport-https gnupg2 sudo tailscale
+    apt install -y locales ufw nftables curl iptables apt-transport-https gnupg2 sudo tailscale
   else
     # The HWE kernel metapackage exists per LTS release (linux-generic-hwe-24.04, ...).
     HWE_PKG="linux-generic-hwe-${VERSION_ID}"
     apt-cache show "$HWE_PKG" >/dev/null 2>&1 || HWE_PKG=""
     apt install -y --install-recommends ${HWE_PKG} \
-      locales ufw git binutils make \
+      locales ufw nftables git binutils make \
       libcurl4-openssl-dev libsqlite3-dev curl \
       apt-transport-https gnupg2 sudo kubetail tailscale
   fi
@@ -2267,6 +2267,18 @@ else
   mark_step "15-ufw-enable"
 fi
 
+# Step 15a: Close the NodePort range on the uplink. UFW cannot: Kubernetes redirects those ports before
+# UFW sees them. The text comes from provision::nodeport_guard_script.
+if skip_if_done "15a-nodeport-guard" "NodePort range closed on the uplink"; then
+  :
+elif (
+@NODEPORT_GUARD@
+); then
+  mark_step "15a-nodeport-guard"
+else
+  echo "[postinstall] WARNING: NodePorts answer on the public address (see [nodeport-guard] above)"
+fi
+
 # Step 16: SSH hardening - disable root login, password login and X11 forwarding
 if skip_if_done "16-ssh-hardening" "SSH hardening (keys only, no root login)"; then
   :
@@ -2710,9 +2722,11 @@ function tenant::provision(){
     content=${content//@K3S_AUDIT_LOG@/false}
     content=${content//@K3S_AUDIT_FILES@/:}
     # Quoted: bash 5.2 turns an unquoted & of the inserted text into the matched placeholder.
-    local sshd_hardening
+    local sshd_hardening nodeport_guard
     sshd_hardening=$(provision::sshd_hardening_script admin) || return 1
     content=${content//@SSHD_HARDENING@/"${sshd_hardening}"}
+    nodeport_guard=$(provision::nodeport_guard_script) || return 1
+    content=${content//@NODEPORT_GUARD@/"${nodeport_guard}"}
     info "Running postinstall on ${NODE_NAME} (reboots at the end)..."
     if $DRY_RUN; then
       plan "upload postinstall ($(printf '%s\n' "$content" | wc -l | tr -d ' ') lines, role ${NODE_ROLE}) to admin@${TAILSCALE_IP}:/root/postinstall.sh and run it with sudo; it reboots"
@@ -3562,6 +3576,8 @@ if $PROVISION_SERVER; then
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_AUDIT_FILES@/"${K3S_AUDIT_FILES}"}
     SSHD_HARDENING=$(provision::sshd_hardening_script admin) || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@SSHD_HARDENING@/"${SSHD_HARDENING}"}
+    NODEPORT_GUARD=$(provision::nodeport_guard_script) || exit 1
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@NODEPORT_GUARD@/"${NODEPORT_GUARD}"}
     unset TAILSCALE_AUTHKEY
     provision::xtrace_restore
 
