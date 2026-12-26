@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Stand-in for docker, helm, git, npm, node, cargo, sbt and curl: writes its arguments, one quoted line
+# per call, to $CALLS, and what it gets on stdin for a login to $STDIN_LOG. `helm package` leaves the
+# archive that the next command looks for.
+name="$(basename "$0")"
+{ printf '%s' "$name"; printf ' %q' "$@"; echo; } >> "$CALLS"
+case "$name $*" in
+  *--password-stdin*|"curl "*"-H @-"*) { echo "-- $name"; cat; echo; } >> "$STDIN_LOG" ;;
+esac
+case "$name ${1:-}" in
+  "helm package") : > "${IMAGE_NAME}-${4}.tgz" ;;
+  "node -v"|"npm -v") echo v0 ;;
+  curl*) printf 200 ;;
+esac

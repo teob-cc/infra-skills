@@ -98,9 +98,10 @@ jobs:
     environment:
       name: ${{ inputs.environment }}
 
+    # GITHUB_TOKEN only checks out the calling repository. Images and charts go to Harbor
+    # with the HARBOR_* secrets, so no write and no packages permission is needed.
     permissions:
-      contents: write
-      packages: write
+      contents: read
 
     env:
       PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -117,18 +118,20 @@ jobs:
       - name: Compute version and tags
         id: meta
         shell: bash
+        env:
+          CUSTOM_TAG: ${{ inputs.image_tag }}
         run: |
           set -euo pipefail
-          if [ -z "${{ env.HARBOR_REGISTRY }}" ] || [ -z "${{ env.HARBOR_PROJECT }}" ]; then
+          if [ -z "$HARBOR_REGISTRY" ] || [ -z "$HARBOR_PROJECT" ]; then
             echo "HARBOR_REGISTRY/HARBOR_PROJECT secrets are required" >&2
             exit 1
           fi
 
-          IMAGE_REGISTRY='${{ env.HARBOR_REGISTRY }}'
-          IMAGE_REPO='${{ env.HARBOR_PROJECT }}/${{ env.IMAGE_NAME }}'
+          IMAGE_REGISTRY="$HARBOR_REGISTRY"
+          IMAGE_REPO="${HARBOR_PROJECT}/${IMAGE_NAME}"
 
           SHORT_SHA="${GITHUB_SHA::8}"
-          RUN_ID='${{ github.run_id }}'
+          RUN_ID="$GITHUB_RUN_ID"
           YYYYMM=$(date -u +%Y%m)
           DD=$(date -u +%d)
 
@@ -139,8 +142,8 @@ jobs:
           IMAGE="${IMAGE_REGISTRY}/${IMAGE_REPO}"
           TAGS="${IMAGE}:${IMAGE_TAG},${IMAGE}:latest"
 
-          if [ -n "${{ inputs.image_tag }}" ]; then
-            TAGS="${IMAGE}:${{ inputs.image_tag }},${TAGS}"
+          if [ -n "$CUSTOM_TAG" ]; then
+            TAGS="${IMAGE}:${CUSTOM_TAG},${TAGS}"
           fi
 
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
@@ -150,13 +153,14 @@ jobs:
           echo "date=$(date -u --iso-8601=seconds)" >> "$GITHUB_OUTPUT"
 
       - name: Build and push (docker)
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          BUILD_DATE: ${{ steps.meta.outputs.date }}
         run: |
           set -euo pipefail
-          CONTEXT="${{ env.CONTEXT }}"
-          DOCKERFILE="${{ env.DOCKERFILE }}"
-
           # Parse tags into an array
-          IFS=',' read -ra TAGS_ARR <<< "${{ steps.meta.outputs.tags }}"
+          IFS=',' read -ra TAGS_ARR <<< "$IMAGE_TAGS"
           FIRST_TAG="${TAGS_ARR[0]}"
 
           echo "Building ${FIRST_TAG} from $CONTEXT using $DOCKERFILE"
@@ -181,8 +185,8 @@ jobs:
           DOCKER_BUILDKIT=1 docker build \
             "${SECRET_ARGS[@]}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --label "org.opencontainers.image.created=${{ steps.meta.outputs.date }}" \
-            --label "org.opencontainers.image.version=${{ steps.meta.outputs.image_tag }}" \
+            --label "org.opencontainers.image.created=${BUILD_DATE}" \
+            --label "org.opencontainers.image.version=${IMAGE_TAG}" \
             -f "$DOCKERFILE" -t "$FIRST_TAG" "$CONTEXT"
 
           # Apply remaining tags to the same image
@@ -198,24 +202,28 @@ jobs:
           done
 
       - name: Show pushed tags
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          echo "Pushed to: ${{ steps.meta.outputs.image }}"
+          echo "Pushed to: ${IMAGE}"
           echo "Tags:"
-          IFS=',' read -ra T <<< "${{ steps.meta.outputs.tags }}"
+          IFS=',' read -ra T <<< "$IMAGE_TAGS"
           for t in "${T[@]}"; do echo " - $t"; done
 
       - name: Helm login & push chart as OCI
         env:
           IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          CHART_VERSION: ${{ steps.meta.outputs.version }}
+          CHART_SRC: ${{ inputs.helm_chart_path }}
         run: |
           set -euo pipefail
-          helm registry login '${{ env.HARBOR_REGISTRY }}' -u '${{ env.HARBOR_USERNAME }}' -p '${{ env.HARBOR_PASSWORD }}'
-          CHART_SRC="${{ inputs.helm_chart_path }}"
-          CHART_REF="oci://${{ env.HARBOR_REGISTRY }}/${{ env.HARBOR_PROJECT }}/charts"
+          printf '%s' "$HARBOR_PASSWORD" | helm registry login "$HARBOR_REGISTRY" -u "$HARBOR_USERNAME" --password-stdin
+          CHART_REF="oci://${HARBOR_REGISTRY}/${HARBOR_PROJECT}/charts"
 
           # Update image tag in values.yaml using IMAGE_TAG env var
           VALUES_FILE="${CHART_SRC}/values.yaml"
-          cat $VALUES_FILE
+          cat "$VALUES_FILE"
           sed -i -E "s/^([[:space:]]*tag:)[[:space:]]*(\"[^\"]*\"|[^[:space:]]+)$/\1 \"${IMAGE_TAG}\"/" "$VALUES_FILE"
 
           echo "Verifying image tag in values.yaml contains IMAGE_TAG=$IMAGE_TAG"
@@ -234,19 +242,25 @@ jobs:
 
           # Package chart with identical version and appVersion
           helm package "$CHART_SRC" \
-            --version '${{ steps.meta.outputs.version }}' \
-            --app-version '${{ steps.meta.outputs.version }}'
+            --version "$CHART_VERSION" \
+            --app-version "$CHART_VERSION"
 
-          CHART_TGZ=$(ls -1 ${{ env.IMAGE_NAME }}-*.tgz | head -n1)
+          CHART_TGZ=$(ls -1 "${IMAGE_NAME}"-*.tgz | head -n1)
           echo "Pushing chart: $CHART_TGZ to $CHART_REF"
           helm push "$CHART_TGZ" "$CHART_REF"
 
   deploy:
     name: Deploy
+    # Never deploy from a pull_request build: this job commits the version bump that
+    # ArgoCD syncs. Push and workflow_dispatch still deploy. Same gate as in
+    # fullstack-build-and-deploy.yml.
+    if: github.event_name != 'pull_request'
     runs-on:
       - self-hosted
       - ${{ inputs.environment }}
     needs: build-and-publish
+    # The GitOps checkout and push use the GitHub App token, never GITHUB_TOKEN.
+    permissions: {}
     env:
       VERSION: ${{ needs.build-and-publish.outputs.version }}
       IMAGE_TAG: ${{ needs.build-and-publish.outputs.image_tag }}
@@ -283,18 +297,20 @@ jobs:
           fetch-depth: 0
 
       - name: Update version in GitOps repo
+        env:
+          CI_EMAIL: ${{ inputs.ci_email }}
         run: |
           set -euo pipefail
           cd gitops
           git config user.name "ci-bot"
-          git config user.email "${{ inputs.ci_email }}"
-          APP_DIR="envs/${{ env.ENV_NAME }}/apps/${{ env.IMAGE_NAME }}"
+          git config user.email "$CI_EMAIL"
+          APP_DIR="envs/${ENV_NAME}/apps/${IMAGE_NAME}"
           CHART_FILE="${APP_DIR}/Chart.yaml"
 
           sed -i -E "s/^([[:space:]]+)version:.*/\1version: ${VERSION}/" "$CHART_FILE"
           grep -E "^[[:space:]]+version:" "$CHART_FILE"
 
           git add "$CHART_FILE"
-          git commit -m "${{ env.IMAGE_NAME }}: set chart/app version=${VERSION}; deps.${{ env.IMAGE_NAME }}.version=${VERSION}; image.tag=${IMAGE_TAG}" || echo "No changes to commit"
+          git commit -m "${IMAGE_NAME}: set chart/app version=${VERSION}; deps.${IMAGE_NAME}.version=${VERSION}; image.tag=${IMAGE_TAG}" || echo "No changes to commit"
           # push back to infra repo
           git push
