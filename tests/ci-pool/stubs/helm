@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Stand-in for helm: logs its call, keeps the values file, and reads one release from STUB_STATE/release.
+set -uo pipefail
+printf 'helm %s\n' "$*" >>"${STUB_LOG:?}"
+case " $* " in
+  *" status "*) [[ -f "${STUB_STATE:?}/release" ]] ;;
+  *" uninstall "*) rm -f "$STUB_STATE/release" ;;
+  *" upgrade --install "*)
+    prev=""; for a in "$@"; do [[ "$prev" != -f ]] || cp "$a" "$STUB_STATE/values.json"; prev="$a"; done
+    [[ " $* " == *" --dry-run"* ]] || : >"$STUB_STATE/release" ;;
+  *) echo "helm stub: unexpected: $*" >&2; exit 1 ;;
+esac
