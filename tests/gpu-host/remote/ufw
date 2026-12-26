@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Stand-in for ufw on the fake host: state in $STUB_HOST (on, default, rules), output in ufw 0.36's
+# format. Every change is logged to $STUB_HOST/events. STUB_UFW_REJECT: a rule text it refuses.
+set -uo pipefail
+S=${STUB_HOST:?}
+case "$*" in
+  "status verbose")
+    if [[ -e "$S/on" ]]; then
+      printf 'Status: active\nLogging: on (low)\nDefault: %s (incoming), allow (outgoing), disabled (routed)\n' "$(cat "$S/default")"
+    else echo "Status: inactive"; fi; exit 0 ;;
+  "show added") echo "Added user rules (see 'ufw status' for running firewall):"; cat "$S/rules"; exit 0 ;;
+esac
+echo "ufw $*" >> "$S/events"
+case "$*" in
+  "default deny incoming") echo deny > "$S/default" ;;
+  "default allow outgoing") ;;
+  "--force enable") touch "$S/on" ;;
+  "delete allow 22/tcp") grep -vE '^ufw allow 22/tcp( |$)' "$S/rules" > "$S/rules.new"; mv "$S/rules.new" "$S/rules" ;;
+  allow\ *)
+    if [[ -n "${STUB_UFW_REJECT:-}" && "$*" == *"$STUB_UFW_REJECT"* ]]; then echo "ERROR: Bad source address" >&2; exit 1; fi
+    line="ufw $*"; [[ "$line" == *" comment "* ]] && line="${line%% comment *} comment '${line#* comment }'"
+    grep -qxF -- "$line" "$S/rules" || printf '%s\n' "$line" >> "$S/rules" ;;
+  *) echo "ufw stub: unexpected: $*" >&2; exit 1 ;;
+esac

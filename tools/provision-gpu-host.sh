@@ -3,13 +3,21 @@ set -euo pipefail
 
 # Provision a GPU host for K3s worker duty.
 # Assumes a bare Ubuntu 24.04 host reachable via SSH with root/sudo access.
-# Installs: NVIDIA driver + CUDA, Docker CE + nvidia-ctk, UFW, Tailscale.
+# Installs: NVIDIA driver + CUDA, Docker CE + nvidia-ctk, UFW, Tailscale; then closes SSH down.
 #
 # Usage: provision-gpu-host.sh <env> <worker-name> [flags]
-#   e.g.: provision-gpu-host.sh cit gpu-worker --ssh-user tim
+#   e.g.: provision-gpu-host.sh <env> gpu-worker --ssh-user <user>
 #
 # Reads env.properties from envs/<env>/<worker-name>/env.properties
 # Expects: EXTERNAL_IP (reachable SSH address before Tailscale is up)
+# Optional: VLAN_IP (the Tailscale address; used for SSH when EXTERNAL_IP does not answer)
+#           UFW_ALLOW_SSH_FROM (networks that may reach 22/tcp besides the tailnet, e.g. the LAN:
+#           "192.0.2.0/24", several separated by spaces or commas; default: none)
+#
+# SSH access: in the end 22/tcp is open on tailscale0 only, plus UFW_ALLOW_SSH_FROM. A host that is
+# reached for the first time has it open on every interface until this machine has logged in over
+# Tailscale; without that proof the open rule stays and the script prints how to close it.
+# sshd takes keys only (provision::sshd_hardening_script).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -40,19 +48,24 @@ Usage: $(basename "$0") <env> <worker-name> [flags]
 Provision a GPU host for K3s worker duty.
 
 Arguments:
-  env           Environment name (e.g. cit)
+  env           Environment name (a directory under envs/)
   worker-name   Worker subdirectory under envs/<env>/ (e.g. gpu-worker)
 
 Flags:
   --ssh-user USER       SSH username (default: auto-detect or 'admin')
   --ssh-key PATH        SSH private key (default: ~/.ssh/id_ed25519)
-  --nvidia-driver VER   NVIDIA driver branch to install (default: 580)
+  --nvidia-driver VER   NVIDIA driver branch to install, as ubuntu-drivers names it:
+                        580, 580-open, 580-server, 580-server-open (default: 580)
   --skip-nvidia         Skip NVIDIA driver + CUDA installation
   --skip-docker         Skip Docker CE installation
-  --skip-ufw            Skip UFW firewall setup
+  --skip-ufw            Skip UFW firewall setup (SSH stays reachable as it is)
   --skip-tailscale      Skip Tailscale installation
   --debug               Enable debug output
   -h, --help            Show this help
+
+env.properties of the worker:
+  UFW_ALLOW_SSH_FROM    Networks (CIDR) that may reach 22/tcp besides the tailnet, separated by
+                        spaces or commas. Default: none, SSH over Tailscale only.
 EOF
   exit 0
 }
@@ -89,6 +102,11 @@ if [[ -z "$ENV_ARG" || -z "$WORKER_ARG" ]]; then
   err "Both <env> and <worker-name> are required."
   usage
 fi
+# It ends up in a root script on the host.
+if [[ ! "$NVIDIA_DRIVER" =~ ^[0-9]+(-server)?(-open)?$ ]]; then
+  err "--nvidia-driver: '${NVIDIA_DRIVER}' is not a driver branch such as 580 or 580-server"
+  exit 1
+fi
 
 # --- Load environment ---
 ENV_ROOT="$(provision::envs_root)"
@@ -97,8 +115,8 @@ if [[ ! -f "$ENV_FILE" ]]; then
   err "Environment file not found: ${ENV_FILE}"
   exit 1
 fi
-# The tailnet tag comes from this file only, never from the operator's shell.
-unset TAILSCALE_TAG
+# The tailnet tag and the SSH networks come from this file only, never from the operator's shell.
+unset TAILSCALE_TAG UFW_ALLOW_SSH_FROM
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 ENV_NAME="$ENV_ARG"
@@ -112,6 +130,19 @@ else
   TAILSCALE_TAG=$(provision::tailscale_tag "$ENV_FILE") || exit 1
 fi
 
+# Networks that keep SSH next to the tailnet. They end up in a root script on the host, so nothing
+# but a CIDR passes; a /0 would be the open rule again.
+SSH_FROM=()
+ssh_from_list="${UFW_ALLOW_SSH_FROM:-}"; ssh_from_list="${ssh_from_list//,/ }"
+read -ra ssh_from_words <<< "${ssh_from_list//$'\n'/ }"
+for cidr in ${ssh_from_words[@]+"${ssh_from_words[@]}"}; do
+  if [[ ! "$cidr" =~ ^([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9a-fA-F:]*:[0-9a-fA-F:]*)/0*[1-9][0-9]*$ ]]; then
+    err "UFW_ALLOW_SSH_FROM: '${cidr}' is not a network in CIDR form such as 192.0.2.0/24 (${ENV_FILE})"
+    exit 1
+  fi
+  SSH_FROM+=("$cidr")
+done
+
 info "Provisioning GPU host for ${ENV_NAME}/${WORKER_ARG}"
 info "  Host: ${HOSTNAME} (${EXTERNAL_IP})"
 
@@ -121,21 +152,32 @@ if [[ -z "$SSH_KEY" ]]; then
 fi
 SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i "$SSH_KEY")
 
+# EXTERNAL_IP first. After the first run 22/tcp may be open on the tailnet only, so a re-run falls
+# back to the Tailscale address (VLAN_IP; a placeholder is not an address).
+SSH_HOST="$EXTERNAL_IP"
+TS_ADDR="${VLAN_IP:-}"; TS_ADDR="${TS_ADDR%%/*}"
+[[ "$TS_ADDR" =~ ^[0-9a-fA-F.:]+$ && "$TS_ADDR" != "$EXTERNAL_IP" ]] || TS_ADDR=""
+
 if [[ -z "$SSH_USER" ]]; then
   # Try common users
-  for u in admin tim root; do
-    if ssh "${SSH_OPTS[@]}" "$u@${EXTERNAL_IP}" "true" 2>/dev/null; then
-      SSH_USER="$u"
-      break
-    fi
+  for h in "$EXTERNAL_IP" ${TS_ADDR:+"$TS_ADDR"}; do
+    for u in admin tim root; do
+      if ssh "${SSH_OPTS[@]}" "$u@${h}" "true" 2>/dev/null; then
+        SSH_USER="$u"; SSH_HOST="$h"
+        break 2
+      fi
+    done
   done
   if [[ -z "$SSH_USER" ]]; then
     err "Could not auto-detect SSH user. Use --ssh-user."
     exit 1
   fi
+elif [[ -n "$TS_ADDR" ]] && ! ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" "true" 2>/dev/null; then
+  warn "Host not reachable at ${SSH_HOST}, falling back to its Tailscale address ${TS_ADDR}"
+  SSH_HOST="$TS_ADDR"
 fi
 
-SSH_TARGET="${SSH_USER}@${EXTERNAL_IP}"
+SSH_TARGET="${SSH_USER}@${SSH_HOST}"
 info "  SSH: ${SSH_TARGET}"
 
 # Helper: run command on remote host with sudo
@@ -157,13 +199,13 @@ ok "SSH connectivity verified"
 
 # --- Step 1: NVIDIA driver + CUDA ---
 if ! $SKIP_NVIDIA; then
-  info "Step 1/4: Checking NVIDIA driver + CUDA..."
+  info "Step 1/5: Checking NVIDIA driver + CUDA..."
   if ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1"; then
     DRIVER_VER=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1")
     ok "NVIDIA driver already installed (version ${DRIVER_VER})"
   else
     info "Installing NVIDIA driver ${NVIDIA_DRIVER} + CUDA toolkit..."
-    remote_script "$(cat <<'SCRIPT'
+    nvidia_script="$(cat <<'SCRIPT'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -187,16 +229,17 @@ apt-get install -y -qq cuda-toolkit
 rm -f /tmp/cuda-keyring.deb
 echo "NVIDIA driver + CUDA installed. A reboot may be required."
 SCRIPT
-)" | sed "s/NVIDIA_DRIVER_PLACEHOLDER/${NVIDIA_DRIVER}/g"
+)"
+    remote_script "${nvidia_script//NVIDIA_DRIVER_PLACEHOLDER/$NVIDIA_DRIVER}"
     warn "NVIDIA driver installed. If this is a fresh install, reboot the host and re-run with --skip-nvidia."
   fi
 else
-  info "Step 1/4: Skipping NVIDIA driver + CUDA (--skip-nvidia)"
+  info "Step 1/5: Skipping NVIDIA driver + CUDA (--skip-nvidia)"
 fi
 
 # --- Step 2: Docker CE + nvidia-ctk ---
 if ! $SKIP_DOCKER; then
-  info "Step 2/4: Checking Docker CE..."
+  info "Step 2/5: Checking Docker CE..."
   if ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "command -v docker >/dev/null 2>&1"; then
     DOCKER_VER=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "docker --version 2>/dev/null")
     ok "Docker already installed (${DOCKER_VER})"
@@ -244,29 +287,40 @@ SCRIPT
   # Ensure SSH user is in docker group
   remote "usermod -aG docker ${SSH_USER} 2>/dev/null || true"
 else
-  info "Step 2/4: Skipping Docker CE (--skip-docker)"
+  info "Step 2/5: Skipping Docker CE (--skip-docker)"
 fi
 
 # --- Step 3: UFW firewall ---
-if ! $SKIP_UFW; then
-  info "Step 3/4: Configuring UFW firewall..."
-  remote_script "$(cat <<'SCRIPT'
+# SSH_FROM holds checked CIDRs only. A firewall that is already on let this session in, so its rules
+# are enough and 22/tcp is not opened again; otherwise it opens on every interface until step 5 has
+# seen a login over Tailscale. The rules come before the default, so there is no moment without them.
+ufw_script() {
+  printf "ssh_from='%s'\n" "${SSH_FROM[*]:-}"
+  cat <<'SCRIPT'
 set -euo pipefail
+status=$(LC_ALL=C ufw status verbose)
+ufw allow in on tailscale0 comment 'Tailscale'
+for cidr in $ssh_from; do
+  ufw allow from "$cidr" to any port 22 proto tcp comment 'SSH from UFW_ALLOW_SSH_FROM'
+done
+if ! grep -qE '^Default: (deny|reject) \(incoming\)' <<<"$status"; then ufw allow 22/tcp comment 'SSH'; fi
 ufw default deny incoming
 ufw default allow outgoing
-ufw allow in on tailscale0 comment 'Tailscale' 2>/dev/null || true
-ufw allow 22/tcp comment 'SSH'
 ufw --force enable
 SCRIPT
-)"
-  ok "UFW configured (deny incoming, allow SSH + Tailscale)"
+}
+
+if ! $SKIP_UFW; then
+  info "Step 3/5: Configuring UFW firewall..."
+  remote_script "$(ufw_script)"
+  ok "UFW configured (deny incoming, allow Tailscale${SSH_FROM[*]:+, SSH from ${SSH_FROM[*]}})"
 else
-  info "Step 3/4: Skipping UFW (--skip-ufw)"
+  info "Step 3/5: Skipping UFW (--skip-ufw)"
 fi
 
 # --- Step 4: Tailscale ---
 if ! $SKIP_TAILSCALE; then
-  info "Step 4/4: Setting up Tailscale..."
+  info "Step 4/5: Setting up Tailscale..."
 
   # Check if already connected
   TS_STATUS=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "tailscale status --json 2>/dev/null | jq -r '.BackendState // empty' 2>/dev/null" || echo "")
@@ -356,7 +410,92 @@ if ! $SKIP_TAILSCALE; then
     fi
   fi
 else
-  info "Step 4/4: Skipping Tailscale (--skip-tailscale)"
+  info "Step 4/5: Skipping Tailscale (--skip-tailscale)"
+fi
+
+# --- Step 5: SSH access ---
+info "Step 5/5: Closing down SSH..."
+
+# Keys only. The script changes nothing unless SSH_USER has a key that sshd accepts.
+if sshd_script=$(provision::sshd_hardening_script "$SSH_USER") && remote_script "$sshd_script" >&2; then
+  ok "sshd takes keys only"
+else
+  warn "sshd still accepts what it accepted before (see the message above); fix that and re-run"
+fi
+
+# Log in over Tailscale from this machine, as the operator would, and print the host's machine id.
+# Bounded: Tailscale SSH in check mode waits for a browser login, and macOS has no timeout(1).
+# A connection of its own (no multiplexing), so an open session cannot stand in for it.
+ssh_over_tailscale() {
+  local out pid waited=0 rc=0
+  out=$(mktemp)
+  ssh "${SSH_OPTS[@]}" -o ControlMaster=no -o ControlPath=none "${SSH_USER}@${TS_IP}" \
+    "sudo -n cat /etc/machine-id" </dev/null >"$out" 2>/dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( waited >= 20 )); then kill "$pid" 2>/dev/null || true; break; fi
+    sleep 1; waited=$((waited + 1))
+  done
+  wait "$pid" 2>/dev/null || rc=$?
+  cat "$out"; rm -f "$out"
+  return "$rc"
+}
+
+# The host behind TS_IP must be this one: compare its machine id with the one seen on the
+# connection used so far. Three tries, a tailnet path can take a moment after the join.
+tailscale_ssh_works() {
+  local want got _
+  [[ "${TS_IP:-}" =~ ^[0-9.]+$ ]] || return 1
+  want=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo -n cat /etc/machine-id" 2>/dev/null) || return 1
+  [[ -n "$want" ]] || return 1
+  for _ in 1 2 3; do
+    if got=$(ssh_over_tailscale) && [[ "$got" == "$want" ]]; then return 0; fi
+    sleep 3
+  done
+  return 1
+}
+
+# Removes the rule that opens 22/tcp on every interface; tailscale0 and UFW_ALLOW_SSH_FROM stay.
+close_open_ssh_script() {
+  cat <<'SCRIPT'
+set -euo pipefail
+export LC_ALL=C
+rules=$(ufw show added)
+if ! grep -qE "^ufw allow in on tailscale0( comment .*)?$" <<<"$rules"; then
+  echo "[ssh-access] ERROR: no UFW rule admits tailscale0; 22/tcp stays open" >&2
+  exit 1
+fi
+if grep -qE "^ufw allow 22/tcp( |$)" <<<"$rules"; then
+  ufw delete allow 22/tcp
+  rules=$(ufw show added)
+fi
+left=$(grep -E "^ufw (allow|limit) (in )?(22|ssh|OpenSSH)(/tcp)?( |$)" <<<"$rules" || true)
+if [ -n "$left" ]; then
+  echo "[ssh-access] WARNING: another rule opens SSH on every interface; delete it if it is not wanted:" >&2
+  echo "$left" >&2
+fi
+SCRIPT
+}
+
+if $SKIP_UFW; then
+  info "Firewall left alone (--skip-ufw): who can reach 22/tcp is unchanged"
+else
+  # With --skip-tailscale the host may be on the tailnet already.
+  [[ -n "${TS_IP:-}" ]] || TS_IP=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "tailscale ip -4 2>/dev/null" || true)
+  if tailscale_ssh_works; then
+    if remote_script "$(close_open_ssh_script)" >&2; then
+      ok "SSH over Tailscale works (${SSH_USER}@${TS_IP}); UFW no longer opens 22/tcp on every interface${SSH_FROM[*]:+ (still open to ${SSH_FROM[*]})}"
+      [[ -n "$TAILSCALE_TAG" ]] || warn "If this device is untagged, its Tailscale key expires and SSH with it: tag it (TAILSCALE_TAG) or turn key expiry off in the admin console"
+    else
+      warn "Could not close 22/tcp (see the message above); check 'ufw status' on the host"
+    fi
+  else
+    warn "SSH over Tailscale is not confirmed from this machine, so the firewall keeps the access it has now."
+    warn "  1. Log in over Tailscale:  ssh ${SSH_USER}@${TS_IP:-<tailscale-ip>}"
+    warn "     (this machine on the tailnet? does the tailnet policy allow SSH without a browser check?)"
+    warn "  2. Then re-run this script, or on the host, if it has the open rule:  sudo ufw delete allow 22/tcp"
+    [[ ${#SSH_FROM[@]} -gt 0 ]] || warn "  To keep SSH from a LAN as well, set UFW_ALLOW_SSH_FROM=<cidr> in ${ENV_FILE} first."
+  fi
 fi
 
 echo ""

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stand-in for helm in tests/argocd/run.sh: keeps the values file of `helm upgrade` in $STUB_STATE.
+printf 'helm %s\n' "$*" >> "${STUB_LOG:?}"
+[[ "$1 ${2:-}" == "upgrade --install" ]] || exit 0
+while [[ $# -gt 0 ]]; do [[ "$1" == -f ]] && cp "$2" "${STUB_STATE:?}/values.yaml"; shift; done
