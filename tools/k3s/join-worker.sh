@@ -11,6 +11,8 @@ set -euo pipefail
 # Reads env.properties from envs/<env>/<worker-name>/env.properties
 # Expects: VLAN_IP (Tailscale IP), MASTER_VLAN_IP, MASTER_HOSTNAME, EXTERNAL_IP
 # Optional: TENANT, NODE_LABELS, NODE_TAINTS, REGISTRY_HOSTS (not with TENANT), MASTER_SSH_USER,
+#   TUNNEL_IFACE (interface of the tunnel to the master: default tailscale0; gatep0 for a peer of the
+#   environment's gate, tools/gate/peer.sh. VLAN_IP and MASTER_VLAN_IP are then addresses in that tunnel),
 #   SSH_VIA=tailscale (SSH straight to VLAN_IP, e.g. when the public :22 is firewalled)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,6 +31,7 @@ SSH_USER=""
 SSH_KEY=""
 NODE_LABELS=""
 NODE_TAINTS=""
+TUNNEL_IFACE=""
 REMOVE=false
 TENANT_FLAG=""
 TOKEN_MODE=""
@@ -145,6 +148,10 @@ fi
 # Strip CIDR suffix from VLAN_IP if present (e.g. 100.64.148.61/32 -> 100.64.148.61)
 VLAN_IP_ADDR="${VLAN_IP%%/*}"
 MASTER_VLAN_IP_ADDR="${MASTER_VLAN_IP%%/*}"
+TUNNEL_IFACE="${TUNNEL_IFACE:-tailscale0}"
+if [[ ! "$TUNNEL_IFACE" =~ ^[a-z][a-z0-9_.-]{0,14}$ ]]; then
+  err "TUNNEL_IFACE in ${ENV_FILE} is not an interface name: ${TUNNEL_IFACE}"; exit 1
+fi
 
 # Derive node name from worker directory name or hostname
 NODE_NAME="${WORKER_ARG}"
@@ -488,12 +495,12 @@ unset REGISTRIES_YAML
 # /etc/rancher/k3s/config.yaml survives on the host and is applied at every fresh
 # registration, so a power-cycled temporary node always comes back correctly scheduled.
 #
-# flannel-iface=tailscale0 is essential: the worker reaches the master only over
-# Tailscale, so flannel must bind its VXLAN to tailscale0 (otherwise it picks the
+# flannel-iface (TUNNEL_IFACE) is essential: the worker reaches the master only over
+# that tunnel, so flannel must bind its VXLAN to it (otherwise it picks the
 # LAN/default interface and cross-node pod traffic — service DNS, in-cluster S3 —
-# is silently undeliverable). The master must also run flannel-iface=tailscale0.
+# is silently undeliverable). The master must run flannel on its end of the same tunnel.
 K3S_CONFIG="# Managed by join-worker.sh"$'\n'
-K3S_CONFIG+="flannel-iface: tailscale0"$'\n'
+K3S_CONFIG+="flannel-iface: ${TUNNEL_IFACE}"$'\n'
 if [[ ${#PERSIST_LABELS[@]} -gt 0 ]]; then
   K3S_CONFIG+="node-label:"$'\n'
   for label in "${PERSIST_LABELS[@]}"; do K3S_CONFIG+="  - \"${label}\""$'\n'; done
@@ -670,7 +677,7 @@ TUNNEL_NAT_IPS="${TUNNEL_NAT_IPS% }"
 NEED_TUNNEL_NAT=false
 if [[ -n "$TUNNEL_NAT_IPS" ]]; then
   NEED_TUNNEL_NAT=true
-  info "Master reachable only over Tailscale; tunnel DNAT from: ${TUNNEL_NAT_IPS}"
+  info "Master reachable only over ${TUNNEL_IFACE}; tunnel DNAT from: ${TUNNEL_NAT_IPS}"
 fi
 # Build the persisted rules.v4 (only rules we manage — a full iptables-save would capture
 # KUBE-*/CNI-* chains that fail to restore at boot). At boot, restore APPENDs to the
@@ -684,8 +691,8 @@ if $NEED_TUNNEL_NAT; then
     PERSIST_BODY+=$'\n'"-A OUTPUT -d ${nat_ip}/32 -p tcp --dport 6443 -j DNAT --to-destination ${MASTER_VLAN_IP_ADDR}:6443"
     PERSIST_BODY+=$'\n'"-A OUTPUT -d ${nat_ip}/32 -p udp --dport 8472 -j DNAT --to-destination ${MASTER_VLAN_IP_ADDR}"
   done
-  PERSIST_BODY+=$'\n'"-A POSTROUTING -d ${MASTER_VLAN_IP_ADDR}/32 -p tcp --dport 6443 -o tailscale0 -j MASQUERADE"
-  PERSIST_BODY+=$'\n'"-A POSTROUTING -d ${MASTER_VLAN_IP_ADDR}/32 -p udp --dport 8472 -o tailscale0 -j MASQUERADE"
+  PERSIST_BODY+=$'\n'"-A POSTROUTING -d ${MASTER_VLAN_IP_ADDR}/32 -p tcp --dport 6443 -o ${TUNNEL_IFACE} -j MASQUERADE"
+  PERSIST_BODY+=$'\n'"-A POSTROUTING -d ${MASTER_VLAN_IP_ADDR}/32 -p udp --dport 8472 -o ${TUNNEL_IFACE} -j MASQUERADE"
 fi
 PERSIST_BODY+=$'\n'"COMMIT"
 
@@ -706,8 +713,8 @@ if [[ "${NEED_TUNNEL_NAT}" == "true" ]]; then
   addt() { local src=\$1 proto=\$2 dport=\$3 dnat=\$4
     if ! iptables -t nat -C OUTPUT -d \$src -p \$proto --dport \$dport -j DNAT --to-destination ${MASTER_VLAN_IP_ADDR}\$dnat 2>/dev/null; then
       iptables -t nat -A OUTPUT -d \$src -p \$proto --dport \$dport -j DNAT --to-destination ${MASTER_VLAN_IP_ADDR}\$dnat; echo TUNNEL_CHANGED; fi
-    if ! iptables -t nat -C POSTROUTING -d ${MASTER_VLAN_IP_ADDR} -p \$proto --dport \$dport -o tailscale0 -j MASQUERADE 2>/dev/null; then
-      iptables -t nat -A POSTROUTING -d ${MASTER_VLAN_IP_ADDR} -p \$proto --dport \$dport -o tailscale0 -j MASQUERADE; echo TUNNEL_CHANGED; fi
+    if ! iptables -t nat -C POSTROUTING -d ${MASTER_VLAN_IP_ADDR} -p \$proto --dport \$dport -o ${TUNNEL_IFACE} -j MASQUERADE 2>/dev/null; then
+      iptables -t nat -A POSTROUTING -d ${MASTER_VLAN_IP_ADDR} -p \$proto --dport \$dport -o ${TUNNEL_IFACE} -j MASQUERADE; echo TUNNEL_CHANGED; fi
   }
   for src in ${TUNNEL_NAT_IPS}; do
     addt \$src tcp 6443 :6443
