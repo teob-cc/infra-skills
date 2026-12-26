@@ -1,0 +1,27 @@
+# The gate (docs/GATE.md, "A gate on Home Assistant OS") as a local app of Home Assistant OS.
+# The Supervisor builds the image on the box from the Dockerfile next to this file.
+name: Gate
+version: "1"
+slug: gate
+description: An AmneziaWG gate, run from the files that infra-skills tools/gate/gate.sh renders
+url: https://github.com/teob-cc/infra-skills/blob/main/docs/GATE.md
+arch:
+  - amd64
+  - aarch64
+init: true
+startup: services
+boot: auto
+# The tunnel interface, its firewall table and its port are the box's own: peers of the gate
+# reach the box and what it passes on, not a container.
+host_network: true
+privileged:
+  - NET_ADMIN
+devices:
+  - /dev/net/tun
+# The rendered files: gate.conf (with the key), gate.nft, gate.env, gate-apply. The app reads them
+# and writes nothing.
+map:
+  - type: addon_config
+    read_only: true
+options: {}
+schema: {}

@@ -85,7 +85,10 @@ a peer may reach follows from its role:
 | `target` | nothing | the peer's `ports`, and no other |
 | `link` | another gate: see [Linked gates](#linked-gates) | |
 
-Every peer may ping the server. An operator does not reach another operator. Nothing that arrives
+Every peer may ping the server. An operator does not reach another operator. A port of the
+server's tunnel address that the server itself hands to a pod or a container (the ingress on 443,
+a port that Docker publishes) counts as a port of the server: who may open it on the server may
+open it there, and a node is held to the port it sent to. Nothing else that arrives
 through the tunnel is forwarded to another interface of the server, with two exceptions that you
 switch on: [the exit](#the-exit) and
 [a machine of the server's own network](#a-machine-of-the-servers-own-network).
@@ -253,7 +256,7 @@ they run on any Linux of that architecture.
 | --- | --- |
 | `/etc/infra-gate/gate.conf` | the key, the obfuscation settings, the port, the peers |
 | `/etc/infra-gate/gate.nft` | the firewall table `inet infra_gate` |
-| `/etc/infra-gate/gate.env` | interface, address, MTU, routes |
+| `/etc/infra-gate/gate.env` | interface, address, MTU, routes, whether the gate passes packets on |
 | `/usr/local/lib/infra-gate/gate-apply` | the helper the unit calls |
 | `/etc/systemd/system/infra-gate.service` | the unit |
 
@@ -267,7 +270,7 @@ takes that back.
 `render --out DIR` writes the same files into a directory on your machine, with a list of where
 each one goes (`FILES`): for a host that `up` cannot reach over SSH. `gate.conf` is written
 without the private key. `--with-secret` puts the key in, and refuses a directory inside the envs
-repo.
+repo. [A gate on Home Assistant OS](#a-gate-on-home-assistant-os) is such a host.
 
 On a running gate `up` applies the differences without a restart. `up --restart` is needed only
 when the unit or its helper changed; every tunnel then drops, and a peer is back within seconds of
@@ -280,6 +283,72 @@ exits 1 on any difference, so it fits a cron job or `doctor`. `up` repairs what 
 
 `down --confirm <env>` stops the gate and removes the unit, the settings, the key and the
 firewall table. The binaries stay. Workers that reach the cluster over the gate lose it.
+
+## A gate on Home Assistant OS
+
+A box with Home Assistant OS has no systemd unit of yours and no login that `up` could use.
+Programs run there as apps (add-ons), each in a container. `tools/gate/haos` is such an app: it
+runs a gate from the files that `render --out` writes, in the box's own network, so its peers
+reach the box and what the box passes on. The rules are the same table, loaded before the tunnel
+exists.
+
+The environment is like any other: `env.properties` with the `GATE_*` keys, `init`, a peers
+file. `EXTERNAL_IP` or `GATE_ENDPOINT` is what devices dial: the public address or name of the
+router in front of the box. Give every `add-peer` and `remove-peer` the flag `--no-apply`. The
+commands that log in to a host (`host-setup`, `up`, `status`, `check`, `down`) do not work for
+this gate.
+
+1. Copy the directory `tools/gate/haos` into the box's directory for local apps, as `gate`.
+   Install the app "Gate" from the local apps in the app store. The Supervisor builds the image
+   on the box: the two tunnel programs from source at the commits `build-binaries.sh` pins. That
+   takes a few minutes and needs the Internet.
+2. Put the files into the app's configuration directory. That is the directory the Supervisor
+   keeps for the app, named after it with `local_` in front. Over SSH, from your machine:
+
+   ```bash
+   d="$(mktemp -d)"                       # for you only, and not inside the envs repo
+   tools/gate/gate.sh home render --out "$d" --with-secret
+   scp "$d"/gate.conf "$d"/gate.nft "$d"/gate.env "$d"/gate-apply <login>@<box>:<that directory>/
+   rm -rf "$d"
+   ```
+
+3. Start the app. Its log says what it loaded: `up: gate0, 51900/udp, 3 peer(s) with a tunnel,
+   rules digest ...`. The digest is the one in the `about` chain that `render` prints.
+4. After a change of the peers, do step 2 again. The app looks at the files every few seconds
+   and applies them without a restart: `applied: ...` in its log. Peers that stay keep their
+   sessions. Files it cannot run a gate from are not applied, and the log says why.
+
+The app refuses to start, with the reason in its log, when a file is missing, when `gate.conf`
+has no private key (rendered without `--with-secret`), when there is no TUN device, when the box
+does not pass packets on although the peers need it, and when `nft` cannot load the table, for
+example on a kernel without nf_tables. It never runs a tunnel without the rules.
+
+What the box and its network need:
+
+- **The router.** When devices or other gates dial this gate, the router needs one forward: the
+  gate's UDP port to the box. When this gate only dials another gate (its line for that gate ends
+  with where to dial), the router needs nothing: the gate keeps the path open from inside.
+- **Docker's firewall.** Docker sets the box's FORWARD chain to drop what no rule accepts, and a
+  packet that one firewall drops is dropped whatever another one accepts. So the gate's table is
+  not enough to pass a packet from peer to peer, to a machine of the home network or out through
+  the exit. The app adds a chain `INFRA-GATE` with two rules, packets that enter and packets that
+  leave the tunnel interface, to the kind of iptables that holds Docker's chains, and removes it
+  when it stops. Those rules decide nothing: the gate's table still judges every such packet.
+- **Rights.** The app shares the box's network and may change it (`NET_ADMIN`). It reads its
+  files and cannot write them.
+
+What differs from a gate on a server:
+
+- Nothing compares the box with the files (`check`). The log line and its digest are what you
+  have. To remove the gate, stop and uninstall the app and delete the files.
+- The private key lies in the app's configuration directory. Whoever administers the box can
+  read it, and a backup of the box that includes the app's configuration holds it too.
+- A box that runs many apps and integrations is easier to take over than a server that runs
+  one thing. Read the paragraph on trust in [Linked gates](#linked-gates) before you link such a
+  gate: whoever takes over the box reaches on the other gates what an operator reaches.
+- A gate that starts has forgotten its sessions. A peer is back with its next packet; a peer that
+  only listens is back when it next sends, at the latest when its keys are renewed after two
+  minutes.
 
 ## The peer's side on a Linux machine
 
@@ -403,6 +472,13 @@ the key goes too; then take the peer out of every gate with `remove-peer`.
   server's own network, and what a gate without its rules can do to the other.
   Not covered there: systemd itself (a stand-in runs the unit's lines), ufw, and what a device
   does with the exit settings (`awg-quick`, the apps).
+- `tests/gate/haos-live.sh` — needs docker: builds the image of the app for Home Assistant OS and
+  runs it from rendered files, linked to an ordinary gate. The app joins the network of a
+  container that stands for the box, where iptables drops forwarded packets as Docker makes it
+  do. It checks what the app refuses to start from, who reaches what through it, that the
+  gate's table alone does not get a packet past that drop, that changed files are applied
+  while the other peers stay up, and that a stop leaves nothing behind.
+  Not covered: a real box, its Supervisor and its kernel.
 - `tests/gate/peer-run.sh` (stand-ins) and `tests/gate/peer-live.sh` (docker: two gates, a
   machine that dials both, and a machine like a NAS: a login with sudo that runs no shell, no TUN
   device node, `--allow-in` with both kinds of iptables) — the same two for `tools/gate/peer.sh`.

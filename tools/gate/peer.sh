@@ -147,8 +147,8 @@ ETC_DIR="/etc/infra-gate-peer"
 LIB_DIR="/usr/local/lib/infra-gate-peer"
 UNIT_PATH="/etc/systemd/system/${UNIT}"
 TUN_DEV="/dev/net/tun"
-# Routes this script owns are marked with a protocol number of their own (the gate's is 186).
-ROUTE_PROTO=187
+# Routes this script owns are marked with a protocol number of their own (the gate's is 141).
+ROUTE_PROTO=142
 # The line of "gate.sh client-config" where the private key goes.
 KEY_PLACEHOLDER="PrivateKey = <the private key of this device>"
 
