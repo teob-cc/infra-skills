@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stand-in for coreutils' timeout, which macOS lacks: runs the command without a limit.
+shift
+exec "$@"

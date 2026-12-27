@@ -15,6 +15,7 @@ set -euo pipefail
 #    cleanup 06:30/06:35 (users repo ${BACKUP_USERS_RETENTION:-same as k3s}, k3s-storage
 #    ${BACKUP_RETENTION:-30D}). These live in a marked block of root's crontab; any other entries
 #    in it are kept.
+# 7. Installs an hourly check of the free space on the backup host (see below)
 #
 # k3s server state (/usr/local/bin/k3s-server-state-snapshot, 05:45): a consistent copy of
 # the datastore (sqlite .backup of kine's state.db, or k3s etcd-snapshot save on embedded
@@ -30,6 +31,13 @@ set -euo pipefail
 # On the backup host, pin each node's key to the rdiff-backup server, so a stolen key is no
 # shell and reaches only the backup tree (Step 5 tests through that, not with a plain ssh):
 #   restrict,command="<rdiff-backup> server --restrict-path <BACKUP_REMOTE_BASE>" ssh-ed25519 ...
+#
+# Free space on the backup host (/usr/local/bin/nas-backup-space, hourly): the pinned key above
+# cannot run df, so the node gets a second key, made on the node, that can do nothing else. Add it
+# on the backup host; this script prints the line with the key until the check works:
+#   restrict,command="df -Pk <BACKUP_REMOTE_BASE>" ssh-ed25519 ...
+# Until then the BackupTargetSpaceUnknown alert fires, 6 h after the first run. Backups do not
+# depend on this check.
 #
 # The backup runs over your VPN directly to the backup host (no SSH tunnel).
 #
@@ -159,6 +167,8 @@ REMOTE_K3S_BACKUP_DIR="${REMOTE_BACKUP_BASE}/${ENV_NAME}-k3s-storage"
 
 RDIFF_SCHEMA="ssh -p ${BACKUP_TARGET_PORT} -i ${DATA_DIR}/${BACKUP_USER}/.ssh/id_ed25519 %s ${REMOTE_RDIFF_BIN} --server"
 K3S_SWEEP="/usr/local/bin/nas-backup-k3s-storage"
+SPACE_CHECK="/usr/local/bin/nas-backup-space"
+SPACE_KEY="${DATA_DIR}/${BACKUP_USER}/.ssh/id_ed25519_space"
 # k3s server state (see the header): snapshot script, its root-only target under DATA_DIR.
 K3S_STATE_SNAPSHOT="/usr/local/bin/k3s-server-state-snapshot"
 K3S_STATE_DIR="${DATA_DIR}/k3s-server-state"
@@ -460,6 +470,44 @@ remote "cat > ${K3S_STATE_SNAPSHOT} && chmod 700 ${K3S_STATE_SNAPSHOT}" < "$STAT
 rm -f "$STATE_TMP"
 info "Snapshot installed: ${K3S_STATE_DIR}/<date>, newest ${K3S_STATE_KEEP} kept (holds the cluster CA keys and the secrets-encryption key)."
 
+# --- Step 3e: Install the free-space check of the backup host ---
+# A failed check keeps the last values and does not renew their time, so
+# BackupTargetSpaceUnknown fires after 6h. The first install writes a time without values, so
+# that it also fires for a check that never worked.
+log "Step 3e: Installing the backup host's free-space check ${SPACE_CHECK} ..."
+SPACE_TMP=$(mktemp)
+space_script=$(cat << 'SPACE'
+#!/bin/sh
+# nas-backup-space — free space on the backup host, for Prometheus.
+# Installed by infra-skills/tools/backup.sh; run hourly by root's crontab; watched by the
+# BackupTargetSpaceLow and BackupTargetSpaceUnknown alerts.
+set -eu
+umask 022
+f=/var/lib/node_exporter/textfile/nas_backup_target_space.prom
+trap 'rm -f "$f.tmp"' EXIT
+out=$(timeout 60 ssh -n -p '@PORT@' -i '@KEY@' -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+  -o StrictHostKeyChecking=accept-new '@TARGET@' "df -Pk '@BASE@'")
+# df -P prints one line per filesystem: name, size, used, available (in KiB), use%, mount point.
+printf '%s\n' "$out" | awk -v now="$(date +%s)" '
+  END {
+    if (NF < 6 || $2 !~ /^[0-9]+$/ || $2 == 0 || $4 !~ /^[0-9]+$/) exit 1
+    printf "nas_backup_target_size_bytes %.0f\n", $2 * 1024
+    printf "nas_backup_target_avail_bytes %.0f\n", $4 * 1024
+    printf "nas_backup_target_checked_timestamp_seconds %s\n", now
+  }' > "$f.tmp" || { echo "unexpected df output from the backup host: $out" >&2; exit 1; }
+mv "$f.tmp" "$f"
+SPACE
+)
+space_script=${space_script//@PORT@/$BACKUP_TARGET_PORT}
+space_script=${space_script//@KEY@/$SPACE_KEY}
+space_script=${space_script//@TARGET@/${BACKUP_TARGET_USER}@${BACKUP_TARGET_HOST}}
+space_script=${space_script//@BASE@/$REMOTE_BACKUP_BASE}
+printf '%s\n' "$space_script" > "$SPACE_TMP"
+remote "cat > ${SPACE_CHECK} && chmod 755 ${SPACE_CHECK}" < "$SPACE_TMP"
+rm -f "$SPACE_TMP"
+remote "test -f ${SPACE_KEY} || ssh-keygen -q -t ed25519 -N '' -C 'backup-space@${ENV_NAME}' -f ${SPACE_KEY}"
+remote "f=${TEXTFILE_DIR}/nas_backup_target_space.prom; test -e \$f || echo \"nas_backup_target_checked_timestamp_seconds \$(date +%s)\" > \$f; chmod 644 \$f"
+
 # --- Step 4: Configure cron ---
 log "Step 4: Setting up cron jobs ..."
 
@@ -481,6 +529,9 @@ CRON_BLOCK="${CRON_BEGIN}
 # Remove increments older than ${BACKUP_USERS_RETENTION} (users) and ${BACKUP_RETENTION} (k3s-storage) at 06:30/06:35
 30 6 * * * rdiff-backup --remove-older-than ${BACKUP_USERS_RETENTION} --remote-schema '${RDIFF_SCHEMA_CRON}' --force ${BACKUP_TARGET_USER}@${BACKUP_TARGET_HOST}::${REMOTE_BACKUP_DIR}
 35 6 * * * rdiff-backup --remove-older-than ${BACKUP_RETENTION} --remote-schema '${RDIFF_SCHEMA_CRON}' --force ${BACKUP_TARGET_USER}@${BACKUP_TARGET_HOST}::${REMOTE_K3S_BACKUP_DIR}
+
+# Read the free space on the backup host, hourly
+50 * * * * ${SPACE_CHECK}
 ${CRON_END}"
 
 # Merge it into root's crontab instead of replacing the crontab: the old block is swapped
@@ -528,6 +579,13 @@ if remote "rdiff-backup --remote-schema '${TEST_SCHEMA}' test ${BACKUP_TARGET_US
 else
   warn "SSH to backup host failed. Ensure the public key is in ${BACKUP_TARGET_USER}@${BACKUP_TARGET_HOST}:~/.ssh/authorized_keys"
   warn "Public key: $(cat "$SSH_PUB_FILE" 2>/dev/null || remote "cat ${DATA_DIR}/${BACKUP_USER}/.ssh/id_ed25519.pub")"
+fi
+if remote "${SPACE_CHECK}"; then
+  info "Free space on the backup host: $(remote "awk '/_size_/ {s = \$2} /_avail_/ {a = \$2} END {printf \"%.0f%% (%.0f GiB)\", 100 * a / s, a / 2^30}' ${TEXTFILE_DIR}/nas_backup_target_space.prom")"
+else
+  warn "Free space on the backup host could not be read; the backups do not depend on it. Add this line to"
+  warn "${BACKUP_TARGET_USER}@${BACKUP_TARGET_HOST}:~/.ssh/authorized_keys and run $0 ${ENV_NAME} again:"
+  warn "restrict,command=\"df -Pk ${REMOTE_BACKUP_BASE}\" $(remote "cat ${SPACE_KEY}.pub")"
 fi
 
 echo
