@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the k3s volume sweep that tools/backup.sh installs on a host. Nothing leaves the machine:
+# Checks the k3s volume sweep and the free-space check that tools/backup.sh installs on a host. Nothing leaves the machine:
 # ssh, k3s and rdiff-backup are stand-ins (stubs/), the environment is a fake (envs/).
 #
 # What it checks:
@@ -8,6 +8,7 @@
 #      CloudNativePG volumes and every configured glob under the dir it reads;
 #   3. no volume dir, a failed volume lookup or a failed rdiff: non-zero exit and no stamp;
 #   4. backup.sh gives a repo without a stamp a first one, so NasBackupStale can fire for it.
+#   5. the free-space check turns df output into metrics, and keeps the last values when it fails.
 #
 # Usage: tests/backup-sweep/run.sh
 set -euo pipefail
@@ -21,8 +22,8 @@ cp -R "$HERE/envs/fake" "$WORK/envs/"
 mkdir "$WORK/envs/fake/secrets.plain"
 echo "not a key" > "$WORK/envs/fake/secrets.plain/backup-ssh-id_ed25519"
 export HOME="$WORK/home" INFRA_ENVS_ROOT="$WORK/envs" KUBECONFIG=/dev/null PATH="$HERE/stubs:$PATH"
-export STUB_LOG="$WORK/ssh.log" STUB_SWEEP="$WORK/sweep" STUB_RDIFF="$WORK/rdiff.args"
-unset BACKUP_K3S_EXCLUDES STUB_RC STUB_K3S_FAIL
+export STUB_LOG="$WORK/ssh.log" STUB_SWEEP="$WORK/sweep" STUB_RDIFF="$WORK/rdiff.args" STUB_SPACE="$WORK/space"
+unset BACKUP_K3S_EXCLUDES STUB_RC STUB_K3S_FAIL STUB_DF STUB_DF_RC
 
 failures=0
 check() { # <description> <command...>
@@ -81,8 +82,36 @@ for repo in fake fake-k3s-storage fake-k3s-server-state; do
     grep -q "test -e [^ ]*/nas_backup_${repo}.prom || /usr/local/bin/nas-backup-stamp ${repo}\$" "$STUB_LOG"
 done
 
+echo "== 5. free space on the backup host"
+check "no placeholder left" not grep -q '@[A-Z]*@' "$WORK/space"
+check "cron runs it every hour" grep -q '^50 \* \* \* \* /usr/local/bin/nas-backup-space$' "$STUB_LOG"
+prom="$WORK/nas_backup_target_space.prom"
+sed "s#/var/lib/node_exporter/textfile#$WORK#g" "$WORK/space" > "$WORK/space.local"
+space() { rc=0; sh "$WORK/space.local" > "$WORK/run.out" 2>&1 || rc=$?; }
+header="Filesystem 1024-blocks Used Available Capacity Mounted on"
+good="$header
+/dev/vg/lv 4000000000 3000000000 1000000000 75% /backups"
+STUB_DF="$good" space
+check "good answer: exit 0" eval '[[ $rc -eq 0 ]]'
+check "  size and free space, in bytes" diff <(head -2 "$prom") \
+  <(printf '%s\n' "nas_backup_target_size_bytes 4096000000000" "nas_backup_target_avail_bytes 1024000000000")
+check "  the time of the check" grep -Eqx 'nas_backup_target_checked_timestamp_seconds [0-9]{10}' "$prom"
+check "  asks with its own key, for the configured dir" \
+  grep -q -- "-i /[^ ]*/id_ed25519_space .* backup@192.0.2.20 df -Pk '/backups/fake'\$" "$STUB_LOG"
+if command -v promtool >/dev/null 2>&1; then
+  check "  Prometheus can parse it" eval 'promtool check metrics --lint=none --extended < "$prom"'
+fi
+cp "$prom" "$WORK/before"
+unchanged() { [[ $rc -ne 0 && ! -e "$prom.tmp" ]] && cmp -s "$prom" "$WORK/before"; }
+STUB_DF_RC=255 space
+check "ssh failed: non-zero, last values kept" unchanged
+STUB_DF="$header" space
+check "no figures in the answer: the same" unchanged
+STUB_DF="" space
+check "empty answer: the same" unchanged
+
 if command -v shellcheck >/dev/null 2>&1; then
-  echo "== 5. shellcheck"
-  check "sweep, stubs, this file" shellcheck -S warning "$WORK/sweep" "$HERE"/stubs/* "$HERE/run.sh"
+  echo "== 6. shellcheck"
+  check "sweep, free-space check, stubs, this file" shellcheck -S warning "$WORK/sweep" "$WORK/space" "$HERE"/stubs/* "$HERE/run.sh"
 fi
 echo; if [[ $failures -eq 0 ]]; then echo "All checks passed."; else echo "$failures check(s) failed."; exit 1; fi
