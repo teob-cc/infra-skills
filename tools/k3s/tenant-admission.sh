@@ -345,17 +345,17 @@ preflight() {
   ' <<<"$pods" | sort -u | sed 's/^/[tenant-admission] preflight: /' >&2
   # Explicit pins: spec.nodeName names a tenant node, but the namespace is not a tenant's. The
   # policy refuses that for every such pod, also in TENANT_NODE_SHARED_NAMESPACES and for
-  # TENANT_NODE_DAEMONSETS. The scheduler fills in nodeName as well, so a pod whose controller is
-  # listed here is judged by that controller's template, never by its own nodeName. Mirror pods
-  # (owner Node) are exempt in the policy.
+  # TENANT_NODE_DAEMONSETS. The scheduler fills in nodeName on every running pod, so only a pod
+  # without an owner is judged by its own nodeName; for the others the controller's template is
+  # the evidence. (Mirror pods, owner Node, are exempt in the policy.)
   jq -r --argjson tenants "$TENANTS_J" --slurpfile ns <(printf '%s' "$nss") --slurpfile workloads <(printf '%s' "$workloads") \
      --arg nl "$TENANT_NS_LABEL" '
     ($ns[0].items | map({key: .metadata.name, value: (.metadata.labels[$nl] // "")}) | from_entries) as $tenantOf
     | def outside: ($tenantOf[.metadata.namespace] // "") == "";
       def tenant_node: (. // "") as $n | any($tenants[]; . as $x | $n | startswith($x + "-"));
       (.items[] | select(outside and (.spec.nodeName | tenant_node))
-        | select(any(.metadata.ownerReferences[]?; .kind | IN("ReplicaSet", "StatefulSet", "DaemonSet", "Job", "Node")) | not)
-        | "pod \(.metadata.namespace)/\(.metadata.name) (\(.metadata.ownerReferences[0].kind // "Pod")): outside the tenant namespaces, but spec.nodeName is the tenant node \(.spec.nodeName)"),
+        | select((.metadata.ownerReferences // []) | length == 0)
+        | "pod \(.metadata.namespace)/\(.metadata.name) (Pod): outside the tenant namespaces, but spec.nodeName is the tenant node \(.spec.nodeName)"),
       ($workloads[0].items[] | select(outside)
         | (if .kind == "CronJob" then .spec.jobTemplate.spec.template else .spec.template end).spec.nodeName as $node
         | select($node | tenant_node)
