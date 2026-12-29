@@ -1,0 +1,418 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "admissionregistration.k8s.io/v1",
+      "kind": "ValidatingAdmissionPolicy",
+      "metadata": {
+        "name": "infra-skills-node-registration",
+        "labels": {
+          "app.kubernetes.io/managed-by": "infra-skills-tenant-admission",
+          "app.kubernetes.io/part-of": "tenant-isolation"
+        },
+        "annotations": {
+          "infra-skills/purpose": "a kubelet registers a new node only quarantined (or allowlisted); tenant nodes also with their tenant taint"
+        }
+      },
+      "spec": {
+        "failurePolicy": "Fail",
+        "matchConstraints": {
+          "resourceRules": [
+            {
+              "apiGroups": [
+                ""
+              ],
+              "apiVersions": [
+                "v1"
+              ],
+              "operations": [
+                "CREATE"
+              ],
+              "resources": [
+                "nodes"
+              ]
+            }
+          ]
+        },
+        "matchConditions": [
+          {
+            "name": "kubelet",
+            "expression": "request.userInfo.username.startsWith(\"system:node:\")"
+          }
+        ],
+        "variables": [
+          {
+            "name": "taints",
+            "expression": "has(object.spec.taints) ? object.spec.taints : []"
+          },
+          {
+            "name": "tenant",
+            "expression": "[\"symbioen\"].filter(t, object.metadata.name.startsWith(t + \"-\"))"
+          }
+        ],
+        "validations": [
+          {
+            "expression": "object.metadata.name in [] || variables.taints.exists(t, t.key == \"infra-skills/quarantine\" && t.effect == \"NoExecute\")",
+            "messageExpression": "\"node \" + object.metadata.name + \" may register only with the taint infra-skills/quarantine=true:NoExecute (infra-skills tenant-admission; join-worker.sh adds it and lifts it once the node checks out)\"",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "variables.tenant.all(n, variables.taints.exists(t, t.key == \"infra-skills/tenant\" && t.value == n && t.effect == \"NoExecute\"))",
+            "messageExpression": "\"tenant node \" + object.metadata.name + \" must register with the taint infra-skills/tenant=\" + variables.tenant[0] + \":NoExecute\"",
+            "reason": "Forbidden"
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "admissionregistration.k8s.io/v1",
+      "kind": "ValidatingAdmissionPolicyBinding",
+      "metadata": {
+        "name": "infra-skills-node-registration",
+        "labels": {
+          "app.kubernetes.io/managed-by": "infra-skills-tenant-admission",
+          "app.kubernetes.io/part-of": "tenant-isolation"
+        }
+      },
+      "spec": {
+        "policyName": "infra-skills-node-registration",
+        "validationActions": [
+          "Deny"
+        ]
+      }
+    },
+    {
+      "apiVersion": "admissionregistration.k8s.io/v1",
+      "kind": "ValidatingAdmissionPolicy",
+      "metadata": {
+        "name": "infra-skills-tenant-node-self",
+        "labels": {
+          "app.kubernetes.io/managed-by": "infra-skills-tenant-admission",
+          "app.kubernetes.io/part-of": "tenant-isolation"
+        },
+        "annotations": {
+          "infra-skills/purpose": "the kubelet of a tenant node may not change its spec (taints) or labels other workloads select on"
+        }
+      },
+      "spec": {
+        "failurePolicy": "Fail",
+        "matchConstraints": {
+          "resourceRules": [
+            {
+              "apiGroups": [
+                ""
+              ],
+              "apiVersions": [
+                "v1"
+              ],
+              "operations": [
+                "CREATE",
+                "UPDATE"
+              ],
+              "resources": [
+                "nodes",
+                "nodes/status"
+              ]
+            }
+          ]
+        },
+        "matchConditions": [
+          {
+            "name": "tenant-kubelet",
+            "expression": "request.userInfo.username.startsWith(\"system:node:\") && ([\"symbioen\"].exists(t, request.userInfo.username.startsWith(\"system:node:\" + t + \"-\")) || (oldObject != null && has(oldObject.metadata.labels) && \"node-restriction.kubernetes.io/tenant\" in oldObject.metadata.labels))"
+          }
+        ],
+        "variables": [
+          {
+            "name": "newLabels",
+            "expression": "has(object.metadata.labels) ? object.metadata.labels : {}"
+          },
+          {
+            "name": "oldLabels",
+            "expression": "oldObject != null && has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"
+          },
+          {
+            "name": "foreignNew",
+            "expression": "variables.newLabels.filter(k, !k.matches(\"^(kubernetes\\\\.io/(hostname|os|arch)|beta\\\\.kubernetes\\\\.io/(os|arch|instance-type)|node\\\\.kubernetes\\\\.io/instance-type|topology\\\\.kubernetes\\\\.io/(region|zone)|failure-domain\\\\.beta\\\\.kubernetes\\\\.io/(region|zone))$\"))"
+          },
+          {
+            "name": "foreignOld",
+            "expression": "variables.oldLabels.filter(k, !k.matches(\"^(kubernetes\\\\.io/(hostname|os|arch)|beta\\\\.kubernetes\\\\.io/(os|arch|instance-type)|node\\\\.kubernetes\\\\.io/instance-type|topology\\\\.kubernetes\\\\.io/(region|zone)|failure-domain\\\\.beta\\\\.kubernetes\\\\.io/(region|zone))$\"))"
+          }
+        ],
+        "validations": [
+          {
+            "expression": "request.operation != \"CREATE\" || size(variables.foreignNew) == 0",
+            "messageExpression": "\"tenant node \" + object.metadata.name + \" may register only with kubelet-maintained labels; not: \" + variables.foreignNew.join(\", \")",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "request.operation != \"UPDATE\" || (variables.foreignNew.all(k, k in variables.oldLabels && variables.oldLabels[k] == variables.newLabels[k]) && variables.foreignOld.all(k, k in variables.newLabels))",
+            "message": "the kubelet of a tenant node may change only kubelet-maintained labels (hostname, os, arch, instance type, zone, region)",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "request.operation != \"UPDATE\" || object.spec == oldObject.spec",
+            "message": "the kubelet of a tenant node may not change its spec (taints, unschedulable, ...)",
+            "reason": "Forbidden"
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "admissionregistration.k8s.io/v1",
+      "kind": "ValidatingAdmissionPolicyBinding",
+      "metadata": {
+        "name": "infra-skills-tenant-node-self",
+        "labels": {
+          "app.kubernetes.io/managed-by": "infra-skills-tenant-admission",
+          "app.kubernetes.io/part-of": "tenant-isolation"
+        }
+      },
+      "spec": {
+        "policyName": "infra-skills-tenant-node-self",
+        "validationActions": [
+          "Deny"
+        ]
+      }
+    },
+    {
+      "apiVersion": "admissionregistration.k8s.io/v1",
+      "kind": "ValidatingAdmissionPolicy",
+      "metadata": {
+        "name": "infra-skills-node-shared-agent-identity",
+        "labels": {
+          "app.kubernetes.io/managed-by": "infra-skills-tenant-admission",
+          "app.kubernetes.io/part-of": "tenant-isolation"
+        },
+        "annotations": {
+          "infra-skills/purpose": "the shared k3s agent identity may change only flannel annotations of a node, public-ip pinned to the node's own addresses"
+        }
+      },
+      "spec": {
+        "failurePolicy": "Fail",
+        "matchConstraints": {
+          "resourceRules": [
+            {
+              "apiGroups": [
+                ""
+              ],
+              "apiVersions": [
+                "v1"
+              ],
+              "operations": [
+                "UPDATE"
+              ],
+              "resources": [
+                "nodes",
+                "nodes/status"
+              ]
+            }
+          ]
+        },
+        "matchConditions": [
+          {
+            "name": "shared-agent-identity",
+            "expression": "request.userInfo.username in [\"system:k3s-controller\"]"
+          }
+        ],
+        "variables": [
+          {
+            "name": "newA",
+            "expression": "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+          },
+          {
+            "name": "oldA",
+            "expression": "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+          },
+          {
+            "name": "changed",
+            "expression": "variables.newA.filter(k, !(k in variables.oldA) || variables.oldA[k] != variables.newA[k]) + variables.oldA.filter(k, !(k in variables.newA))"
+          },
+          {
+            "name": "addresses",
+            "expression": "has(oldObject.status.addresses) ? oldObject.status.addresses.map(a, a.address) : []"
+          }
+        ],
+        "validations": [
+          {
+            "expression": "(has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {})",
+            "message": "the shared k3s agent identity may not change node labels",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "object.spec == oldObject.spec",
+            "message": "the shared k3s agent identity may not change a node spec",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "(has(object.status.addresses) ? object.status.addresses : []) == (has(oldObject.status.addresses) ? oldObject.status.addresses : [])",
+            "message": "the shared k3s agent identity may not change node addresses",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "variables.changed.all(k, k.matches(\"^flannel\\\\.alpha\\\\.coreos\\\\.com/(backend-data|backend-v6-data|backend-type|kube-subnet-manager|public-ip|public-ipv6)$\"))",
+            "messageExpression": "\"the shared k3s agent identity may change only flannel annotations; not: \" + variables.changed.filter(k, !k.startsWith(\"flannel.alpha.coreos.com/\")).join(\", \")",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "[\"flannel.alpha.coreos.com/public-ip\", \"flannel.alpha.coreos.com/public-ipv6\"].all(k, !(k in variables.changed) || !(k in variables.newA) || variables.newA[k] in variables.addresses)",
+            "message": "flannel public-ip must be one of the addresses of the node itself",
+            "reason": "Forbidden"
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "admissionregistration.k8s.io/v1",
+      "kind": "ValidatingAdmissionPolicyBinding",
+      "metadata": {
+        "name": "infra-skills-node-shared-agent-identity",
+        "labels": {
+          "app.kubernetes.io/managed-by": "infra-skills-tenant-admission",
+          "app.kubernetes.io/part-of": "tenant-isolation"
+        }
+      },
+      "spec": {
+        "policyName": "infra-skills-node-shared-agent-identity",
+        "validationActions": [
+          "Deny"
+        ]
+      }
+    },
+    {
+      "apiVersion": "admissionregistration.k8s.io/v1",
+      "kind": "ValidatingAdmissionPolicy",
+      "metadata": {
+        "name": "infra-skills-tenant-pod-placement",
+        "labels": {
+          "app.kubernetes.io/managed-by": "infra-skills-tenant-admission",
+          "app.kubernetes.io/part-of": "tenant-isolation"
+        },
+        "annotations": {
+          "infra-skills/purpose": "tenant pods run only on their tenant's nodes; no other pod tolerates a tenant or quarantine taint"
+        }
+      },
+      "spec": {
+        "failurePolicy": "Fail",
+        "matchConstraints": {
+          "resourceRules": [
+            {
+              "apiGroups": [
+                ""
+              ],
+              "apiVersions": [
+                "v1"
+              ],
+              "operations": [
+                "CREATE",
+                "UPDATE"
+              ],
+              "resources": [
+                "pods"
+              ]
+            }
+          ]
+        },
+        "matchConditions": [
+          {
+            "name": "not-a-kubelet",
+            "expression": "!request.userInfo.username.startsWith(\"system:node:\")"
+          },
+          {
+            "name": "create-or-tolerations-changed",
+            "expression": "request.operation == \"CREATE\" || (has(object.spec.tolerations) ? object.spec.tolerations : []) != (has(oldObject.spec.tolerations) ? oldObject.spec.tolerations : [])"
+          }
+        ],
+        "variables": [
+          {
+            "name": "tenant",
+            "expression": "has(namespaceObject.metadata.labels) && \"infra-skills/tenant\" in namespaceObject.metadata.labels ? namespaceObject.metadata.labels[\"infra-skills/tenant\"] : \"\""
+          },
+          {
+            "name": "tolerations",
+            "expression": "has(object.spec.tolerations) ? object.spec.tolerations : []"
+          },
+          {
+            "name": "noExecute",
+            "expression": "variables.tolerations.filter(t, !has(t.effect) || t.effect == \"\" || t.effect == \"NoExecute\")"
+          },
+          {
+            "name": "wildcard",
+            "expression": "variables.noExecute.filter(t, (!has(t.key) || t.key == \"\") && has(t.operator) && t.operator == \"Exists\")"
+          },
+          {
+            "name": "tenantTols",
+            "expression": "variables.noExecute.filter(t, has(t.key) && t.key == \"infra-skills/tenant\")"
+          },
+          {
+            "name": "quarantineTols",
+            "expression": "variables.noExecute.filter(t, has(t.key) && t.key == \"infra-skills/quarantine\")"
+          },
+          {
+            "name": "nodeName",
+            "expression": "has(object.spec.nodeName) ? object.spec.nodeName : \"\""
+          },
+          {
+            "name": "shared",
+            "expression": "namespaceObject.metadata.name in [\"shared-agents\"]"
+          },
+          {
+            "name": "nodeAgent",
+            "expression": "(namespaceObject.metadata.name + \"/\" + (has(object.spec.serviceAccountName) ? object.spec.serviceAccountName : \"default\")) in [\"observability/prometheus-prometheus-node-exporter\"] && has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(o, o.kind == \"DaemonSet\" && o.apiVersion == \"apps/v1\")"
+          }
+        ],
+        "validations": [
+          {
+            "expression": "variables.tenant == \"\" || (has(object.spec.nodeSelector) && \"node-restriction.kubernetes.io/tenant\" in object.spec.nodeSelector && object.spec.nodeSelector[\"node-restriction.kubernetes.io/tenant\"] == variables.tenant)",
+            "messageExpression": "\"pods of tenant \" + variables.tenant + \" must have nodeSelector node-restriction.kubernetes.io/tenant=\" + variables.tenant",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "variables.tenant == \"\" || variables.tenantTols.exists(t, (!has(t.operator) || t.operator == \"Equal\") && has(t.value) && t.value == variables.tenant)",
+            "messageExpression": "\"pods of tenant \" + variables.tenant + \" must tolerate infra-skills/tenant=\" + variables.tenant + \":NoExecute (operator Equal)\"",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "variables.tenant == \"\" || (size(variables.wildcard) == 0 && size(variables.quarantineTols) == 0 && variables.tenantTols.all(t, (!has(t.operator) || t.operator == \"Equal\") && has(t.value) && t.value == variables.tenant))",
+            "messageExpression": "\"pods of tenant \" + variables.tenant + \" may tolerate only their own tenant taint: no wildcard, no other tenant, no infra-skills/quarantine\"",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "variables.tenant == \"\" || request.operation != \"CREATE\" || variables.nodeName == \"\" || variables.nodeName.startsWith(variables.tenant + \"-\")",
+            "messageExpression": "\"pods of tenant \" + variables.tenant + \" may name only \" + variables.tenant + \"-* nodes\"",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "variables.tenant != \"\" || variables.shared || (size(variables.wildcard) == 0 && (size(variables.tenantTols) == 0 || variables.nodeAgent) && size(variables.quarantineTols) == 0)",
+            "message": "pods outside tenant namespaces may not tolerate infra-skills/tenant or infra-skills/quarantine (a wildcard toleration with effect NoExecute or none counts; only a TENANT_NODE_DAEMONSETS node agent may tolerate infra-skills/tenant); see docs/TENANTS.md",
+            "reason": "Forbidden"
+          },
+          {
+            "expression": "variables.tenant != \"\" || request.operation != \"CREATE\" || ![\"symbioen\"].exists(t, variables.nodeName.startsWith(t + \"-\"))",
+            "message": "pods outside tenant namespaces may not name a tenant node",
+            "reason": "Forbidden"
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "admissionregistration.k8s.io/v1",
+      "kind": "ValidatingAdmissionPolicyBinding",
+      "metadata": {
+        "name": "infra-skills-tenant-pod-placement",
+        "labels": {
+          "app.kubernetes.io/managed-by": "infra-skills-tenant-admission",
+          "app.kubernetes.io/part-of": "tenant-isolation"
+        }
+      },
+      "spec": {
+        "policyName": "infra-skills-tenant-pod-placement",
+        "validationActions": [
+          "Deny"
+        ]
+      }
+    }
+  ]
+}

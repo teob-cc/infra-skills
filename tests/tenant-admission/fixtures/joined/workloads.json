@@ -1,0 +1,23 @@
+{"apiVersion":"v1","kind":"List","items":[
+  {"apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"namespace": "observability", "name": "node-exporter"}, "spec": {"template": {"spec": {"serviceAccountName": "prometheus-prometheus-node-exporter", "tolerations": [{"key": "infra-skills/tenant", "operator": "Exists", "effect": "NoExecute"}]}}}},
+  {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"namespace": "symbioen-app", "name": "tenant-pinned"}, "spec": {"template": {"spec": {"nodeName": "symbioen-1", "nodeSelector": {"node-restriction.kubernetes.io/tenant": "symbioen"}, "tolerations": [{"key": "infra-skills/tenant", "operator": "Equal", "value": "symbioen", "effect": "NoExecute"}]}}}},
+  {"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"namespace": "symbioen-app", "name": "tenant-pinned"}, "spec": {"template": {"spec": {"nodeName": "symbioen-1", "nodeSelector": {"node-restriction.kubernetes.io/tenant": "symbioen"}, "tolerations": [{"key": "infra-skills/tenant", "operator": "Equal", "value": "symbioen", "effect": "NoExecute"}]}}}},
+  {"apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"namespace": "symbioen-app", "name": "tenant-pinned"}, "spec": {"template": {"spec": {"nodeName": "symbioen-1", "nodeSelector": {"node-restriction.kubernetes.io/tenant": "symbioen"}, "tolerations": [{"key": "infra-skills/tenant", "operator": "Equal", "value": "symbioen", "effect": "NoExecute"}]}}}},
+  {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"namespace": "symbioen-app", "name": "tenant-pinned"}, "spec": {"template": {"spec": {"nodeName": "symbioen-1", "nodeSelector": {"node-restriction.kubernetes.io/tenant": "symbioen"}, "tolerations": [{"key": "infra-skills/tenant", "operator": "Equal", "value": "symbioen", "effect": "NoExecute"}]}}}},
+  {"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"namespace": "symbioen-app", "name": "tenant-pinned"}, "spec": {"jobTemplate": {"spec": {"template": {"spec": {"nodeName": "symbioen-1", "nodeSelector": {"node-restriction.kubernetes.io/tenant": "symbioen"}, "tolerations": [{"key": "infra-skills/tenant", "operator": "Equal", "value": "symbioen", "effect": "NoExecute"}]}}}}}},
+  {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"namespace": "tools", "name": "pinned-to-fake-1"}, "spec": {"template": {"spec": {"nodeName": "fake-1"}}}},
+  {"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"namespace": "tools", "name": "pinned-to-fake-1"}, "spec": {"template": {"spec": {"nodeName": "fake-1"}}}},
+  {"apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"namespace": "tools", "name": "pinned-to-fake-1"}, "spec": {"template": {"spec": {"nodeName": "fake-1"}}}},
+  {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"namespace": "tools", "name": "pinned-to-fake-1"}, "spec": {"template": {"spec": {"nodeName": "fake-1"}}}},
+  {"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"namespace": "tools", "name": "pinned-to-fake-1"}, "spec": {"jobTemplate": {"spec": {"template": {"spec": {"nodeName": "fake-1"}}}}}},
+  {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"namespace": "tools", "name": "pinned-to-symbioenx-1"}, "spec": {"template": {"spec": {"nodeName": "symbioenx-1"}}}},
+  {"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"namespace": "tools", "name": "pinned-to-symbioenx-1"}, "spec": {"template": {"spec": {"nodeName": "symbioenx-1"}}}},
+  {"apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"namespace": "tools", "name": "pinned-to-symbioenx-1"}, "spec": {"template": {"spec": {"nodeName": "symbioenx-1"}}}},
+  {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"namespace": "tools", "name": "pinned-to-symbioenx-1"}, "spec": {"template": {"spec": {"nodeName": "symbioenx-1"}}}},
+  {"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"namespace": "tools", "name": "pinned-to-symbioenx-1"}, "spec": {"jobTemplate": {"spec": {"template": {"spec": {"nodeName": "symbioenx-1"}}}}}},
+  {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"namespace": "tools", "name": "not-pinned"}, "spec": {"template": {"spec": {}}}},
+  {"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"namespace": "tools", "name": "not-pinned"}, "spec": {"template": {"spec": {}}}},
+  {"apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"namespace": "tools", "name": "not-pinned"}, "spec": {"template": {"spec": {}}}},
+  {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"namespace": "tools", "name": "not-pinned"}, "spec": {"template": {"spec": {}}}},
+  {"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"namespace": "tools", "name": "not-pinned"}, "spec": {"jobTemplate": {"spec": {"template": {"spec": {}}}}}}
+]}

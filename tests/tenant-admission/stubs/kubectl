@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl in tests/tenant-admission/run.sh: answers the read calls of
+# tenant-admission.sh --plan from the fixture directory STUB_DIR (nodes.json, namespaces.json,
+# pods.json, workloads.json; each a List). A workload read gets only the kinds it asks for.
+# A verb that changes the cluster fails, and so does any call not listed here. Both are noted in
+# STUB_LOG.refused, so that the test sees them even if the script ignores the failure.
+# STUB_FAIL=<text>: a call whose argv holds <text> fails with Forbidden, as an RBAC refusal would.
+set -uo pipefail
+dir="${STUB_DIR:?}"
+printf 'kubectl %s\n' "$*" >>"${STUB_LOG:?}"
+refuse() { printf 'kubectl %s\n' "$*" >>"$STUB_LOG.refused"; echo "kubectl stub: refused: $*" >&2; exit 1; }
+for a in "$@"; do
+  case "$a" in
+    apply|delete|patch|create|replace|edit|label|annotate|taint|scale|cordon|uncordon|drain|evict|run|set|rollout) refuse "$@" ;;
+  esac
+done
+if [[ -n "${STUB_FAIL:-}" && "$*" == *"$STUB_FAIL"* ]]; then
+  echo "Error from server (Forbidden): stub refuses: $*" >&2; exit 1
+fi
+case "$*" in
+  "config current-context") echo "stub-fake" ;;
+  "get nodes -o json") cat "$dir/nodes.json" ;;
+  "get ns -o json") cat "$dir/namespaces.json" ;;
+  "get pods -A -o json") cat "$dir/pods.json" ;;
+  "get validatingadmissionpolicies,validatingadmissionpolicybindings -l "*) echo '{"kind":"List","items":[]}' ;;
+  "diff --server-side "*) exit 0 ;;   # rc 0: nothing to apply
+  "get "*" -A -o json")
+    jq --arg kinds "$2" '
+      {deployments: "Deployment", statefulsets: "StatefulSet", daemonsets: "DaemonSet", jobs: "Job", cronjobs: "CronJob"} as $k
+      | ($kinds | split(",") | map(split(".")[0] as $r | $k[$r] // error("unexpected resource \($r)"))) as $want
+      | .items |= map(select(.kind as $x | $want | index($x)))' "$dir/workloads.json" ;;
+  *) refuse "$@" ;;
+esac
