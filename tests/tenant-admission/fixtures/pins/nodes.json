@@ -1,0 +1,4 @@
+{"apiVersion":"v1","kind":"List","items":[
+  {"kind": "Node", "metadata": {"name": "fake-1", "labels": {"kubernetes.io/hostname": "fake-1"}}, "spec": {}},
+  {"kind": "Node", "metadata": {"name": "symbioen-1", "labels": {"kubernetes.io/hostname": "symbioen-1", "node-restriction.kubernetes.io/tenant": "symbioen"}}, "spec": {"taints": [{"key": "infra-skills/tenant", "value": "symbioen", "effect": "NoExecute"}]}}
+]}

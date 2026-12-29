@@ -1,0 +1,9 @@
+[tenant-admission] preflight: CronJob tools/pinned-cronjob: outside the tenant namespaces, but its pod template sets spec.nodeName to the tenant node symbioen-1
+[tenant-admission] preflight: DaemonSet shared-agents/pinned-shared: outside the tenant namespaces, but its pod template sets spec.nodeName to the tenant node symbioen-1
+[tenant-admission] preflight: DaemonSet tools/pinned-daemonset: outside the tenant namespaces, but its pod template sets spec.nodeName to the tenant node symbioen-1
+[tenant-admission] preflight: Deployment default/pinned-to-later-node: outside the tenant namespaces, but its pod template sets spec.nodeName to the tenant node symbioen-2
+[tenant-admission] preflight: Deployment tools/pinned-deployment: outside the tenant namespaces, but its pod template sets spec.nodeName to the tenant node symbioen-1
+[tenant-admission] preflight: Job tools/pinned-job: outside the tenant namespaces, but its pod template sets spec.nodeName to the tenant node symbioen-1
+[tenant-admission] preflight: StatefulSet tools/pinned-statefulset: outside the tenant namespaces, but its pod template sets spec.nodeName to the tenant node symbioen-1
+[tenant-admission] preflight: pod tools/bare (Pod): outside the tenant namespaces, but spec.nodeName is the tenant node symbioen-1
+[tenant-admission] preflight: pod tools/operator-made (Widget): outside the tenant namespaces, but spec.nodeName is the tenant node symbioen-1

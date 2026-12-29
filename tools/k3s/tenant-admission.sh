@@ -307,14 +307,15 @@ if [[ "$MODE" == print ]]; then cat "$RENDERED"; exit 0; fi
 # Admission checks requests, not stored objects: running pods are never evicted by these
 # policies, but their controllers could no longer recreate them.
 preflight() {
-  local nodes pods nss
+  local nodes pods nss workloads
   nodes=$(kubectl get nodes -o json)
   pods=$(kubectl get pods -A -o json)
   nss=$(kubectl get ns -o json)
+  workloads=$(kubectl get deployments.apps,statefulsets.apps,daemonsets.apps,jobs.batch,cronjobs.batch -A -o json)
   jq -r --argjson tenants "$TENANTS_J" --arg tl "$TENANT_NODE_LABEL" --arg tt "$TENANT_TAINT" --arg q "$QUARANTINE_TAINT" '
     .items[] | .metadata.name as $n
     | (.metadata.labels // {}) as $l | (.spec.taints // []) as $taints
-    | ([$tenants[] | select($n | startswith(. + "-"))] | first) as $t
+    | ([$tenants[] | . as $x | select($n | startswith($x + "-"))] | first) as $t
     | if $t then
         (if ($l[$tl] // "") != $t then "node \($n): tenant node without label \($tl)=\($t) (set it as admin: kubectl label node \($n) \($tl)=\($t))" else empty end),
         (if ($taints | any(.key == $tt and .value == $t and .effect == "NoExecute")) then empty else "node \($n): tenant node without taint \($tt)=\($t):NoExecute" end)
@@ -341,6 +342,24 @@ preflight() {
       elif ($shared | index($pns)) then empty
       elif $wild > 0 or (($tten | length) > 0 and ($agent | not)) or $quar > 0 then "pod \($pns)/\(.metadata.name) (\($owner)): tolerates tenant/quarantine taints (wildcard: \($wild))"
       else empty end
+  ' <<<"$pods" | sort -u | sed 's/^/[tenant-admission] preflight: /' >&2
+  # Explicit pins: spec.nodeName names a tenant node, but the namespace is not a tenant's. The
+  # policy refuses that for every such pod, also in TENANT_NODE_SHARED_NAMESPACES and for
+  # TENANT_NODE_DAEMONSETS. The scheduler fills in nodeName as well, so a pod whose controller is
+  # listed here is judged by that controller's template, never by its own nodeName. Mirror pods
+  # (owner Node) are exempt in the policy.
+  jq -r --argjson tenants "$TENANTS_J" --slurpfile ns <(printf '%s' "$nss") --slurpfile workloads <(printf '%s' "$workloads") \
+     --arg nl "$TENANT_NS_LABEL" '
+    ($ns[0].items | map({key: .metadata.name, value: (.metadata.labels[$nl] // "")}) | from_entries) as $tenantOf
+    | def outside: ($tenantOf[.metadata.namespace] // "") == "";
+      def tenant_node: (. // "") as $n | any($tenants[]; . as $x | $n | startswith($x + "-"));
+      (.items[] | select(outside and (.spec.nodeName | tenant_node))
+        | select(any(.metadata.ownerReferences[]?; .kind | IN("ReplicaSet", "StatefulSet", "DaemonSet", "Job", "Node")) | not)
+        | "pod \(.metadata.namespace)/\(.metadata.name) (\(.metadata.ownerReferences[0].kind // "Pod")): outside the tenant namespaces, but spec.nodeName is the tenant node \(.spec.nodeName)"),
+      ($workloads[0].items[] | select(outside)
+        | (if .kind == "CronJob" then .spec.jobTemplate.spec.template else .spec.template end).spec.nodeName as $node
+        | select($node | tenant_node)
+        | "\(.kind) \(.metadata.namespace)/\(.metadata.name): outside the tenant namespaces, but its pod template sets spec.nodeName to the tenant node \($node)")
   ' <<<"$pods" | sort -u | sed 's/^/[tenant-admission] preflight: /' >&2
 }
 
