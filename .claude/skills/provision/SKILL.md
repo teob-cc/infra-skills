@@ -182,7 +182,9 @@ Every postinstall sets these on a new host:
 `provision-gpu-host.sh` (a GPU box, often on a LAN) sets the same sshd defaults, for the user it logs
 in as, and a firewall of its own: SSH over Tailscale only. A new host has 22/tcp open on every
 interface until the script has logged in over Tailscale from your machine; it then deletes that rule.
-Without that login the rule stays, and the script prints how to close it. `UFW_ALLOW_SSH_FROM` in the
+Without that login the rule stays, and the script prints how to close it. It also stays when a deny or
+reject rule in front of the `tailscale0` rule can block SSH there (UFW applies the first match): the
+script names that rule. `UFW_ALLOW_SSH_FROM` in the
 worker's env.properties keeps SSH open to more networks, e.g. the LAN (`192.0.2.0/24`, several
 separated by spaces or commas). A re-run uses `VLAN_IP` when `EXTERNAL_IP` no longer answers; it never
 removes a network you take out of `UFW_ALLOW_SSH_FROM`, so delete that rule on the host.

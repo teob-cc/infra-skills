@@ -115,8 +115,9 @@ if [[ ! -f "$ENV_FILE" ]]; then
   err "Environment file not found: ${ENV_FILE}"
   exit 1
 fi
-# The tailnet tag and the SSH networks come from this file only, never from the operator's shell.
-unset TAILSCALE_TAG UFW_ALLOW_SSH_FROM
+# The tailnet tag and the SSH networks come from this file only, never from the operator's shell;
+# the Tailscale address comes from the host.
+unset TAILSCALE_TAG UFW_ALLOW_SSH_FROM TS_IP
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 ENV_NAME="$ENV_ARG"
@@ -441,11 +442,20 @@ ssh_over_tailscale() {
   return "$rc"
 }
 
+# The IPv4 address of the host's own tailscale0 interface; fails when there is none, or more than one.
+tailscale0_ip() {
+  local out ip
+  out=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "ip -4 -o addr show dev tailscale0 2>/dev/null") || return 1
+  ip=$(awk '$2 == "tailscale0" && $3 == "inet" {sub("/.*", "", $4); print $4}' <<<"$out")
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  printf '%s\n' "$ip"
+}
+
 # The host behind TS_IP must be this one: compare its machine id with the one seen on the
 # connection used so far. Three tries, a tailnet path can take a moment after the join.
 tailscale_ssh_works() {
   local want got _
-  [[ "${TS_IP:-}" =~ ^[0-9.]+$ ]] || return 1
+  [[ -n "$TS_IP" ]] || return 1
   want=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo -n cat /etc/machine-id" 2>/dev/null) || return 1
   [[ -n "$want" ]] || return 1
   for _ in 1 2 3; do
@@ -456,12 +466,52 @@ tailscale_ssh_works() {
 }
 
 # Removes the rule that opens 22/tcp on every interface; tailscale0 and UFW_ALLOW_SSH_FROM stay.
+# Exit code 0: SSH is open on tailscale0 and for UFW_ALLOW_SSH_FROM only; 3: the rule is gone, but
+# another one opens SSH on every interface; anything else: nothing was changed.
+#
+# UFW applies the first rule that matches, so the tailscale0 rule proves access only when nothing in
+# front of it can stop a login over the tailnet. The login seen before does not prove it either: the
+# open rule may have let it in. Whatever this script cannot rule out counts as in the way.
 close_open_ssh_script() {
   cat <<'SCRIPT'
 set -euo pipefail
 export LC_ALL=C
+has22() { # has22 <ports>: a UFW port list (22 | 80,443 | 20:25) that holds 22
+  local p
+  for p in ${1//,/ }; do
+    if [ "${p%%:*}" -le 22 ] && [ "${p##*:}" -ge 22 ]; then return 0; fi
+  done
+  return 1
+}
+spares_tailnet_ssh() { # spares_tailnet_ssh <rule>: this deny or reject cannot match an IPv4 login over tailscale0
+  local r=$1
+  if [[ "$r" =~ ^ufw\ (deny|reject)\ out(\ |$) ]]; then return 0; fi
+  if [[ "$r" =~ \ in\ on\ ([^ ]+) && "${BASH_REMATCH[1]}" != tailscale0 && "${BASH_REMATCH[1]}" != *+ ]]; then return 0; fi
+  if [[ "$r" =~ (/|\ proto\ )udp(\ |$) ]]; then return 0; fi
+  if [[ "$r" =~ ^ufw\ (deny|reject)\ (in\ )?([0-9][0-9,:]*)(/tcp)?$ ]] && ! has22 "${BASH_REMATCH[3]}"; then return 0; fi
+  if [[ "$r" =~ \ to\ [^\ ]+\ port\ ([0-9][0-9,:]*)(\ |$) ]] && ! has22 "${BASH_REMATCH[1]}"; then return 0; fi
+  # A source outside the tailnet (100.64.0.0/10): IPv6, or an IPv4 network of /8 or smaller that
+  # does not begin with 100.
+  if [[ "$r" =~ \ from\ [0-9a-fA-F]*:[0-9a-fA-F:]*(/[0-9]+)?(\ |$) ]]; then return 0; fi
+  if [[ "$r" =~ \ from\ ([0-9]+)\.[0-9.]+(/([0-9]+))?(\ |$) ]] &&
+     [ "${BASH_REMATCH[1]}" != 100 ] && [ "${BASH_REMATCH[3]:-32}" -ge 8 ]; then return 0; fi
+  return 1
+}
 rules=$(ufw show added)
-if ! grep -qE "^ufw allow in on tailscale0( comment .*)?$" <<<"$rules"; then
+admitted=false
+while IFS= read -r rule; do
+  rule=${rule%% comment \'*}
+  case "$rule" in
+    "ufw allow in on tailscale0") admitted=true; break ;;
+    "ufw deny "*|"ufw reject "*)
+      if ! spares_tailnet_ssh "$rule"; then
+        echo "[ssh-access] ERROR: this rule comes before the one for tailscale0 and can block SSH over Tailscale; 22/tcp stays open:" >&2
+        echo "$rule" >&2
+        exit 1
+      fi ;;
+  esac
+done <<<"$rules"
+if ! $admitted; then
   echo "[ssh-access] ERROR: no UFW rule admits tailscale0; 22/tcp stays open" >&2
   exit 1
 fi
@@ -469,10 +519,17 @@ if grep -qE "^ufw allow 22/tcp( |$)" <<<"$rules"; then
   ufw delete allow 22/tcp
   rules=$(ufw show added)
 fi
-left=$(grep -E "^ufw (allow|limit) (in )?(22|ssh|OpenSSH)(/tcp)?( |$)" <<<"$rules" || true)
+left=""
+while IFS= read -r line; do
+  rule=${line%% comment \'*}
+  if [[ "$rule" =~ ^ufw\ (allow|limit)\ (in\ )?(log\ |log-all\ )?(ssh|OpenSSH|([0-9][0-9,:]*)(/tcp)?)$ ]]; then
+    if [ -z "${BASH_REMATCH[5]}" ] || has22 "${BASH_REMATCH[5]}"; then left+="$line"$'\n'; fi
+  fi
+done <<<"$rules"
 if [ -n "$left" ]; then
   echo "[ssh-access] WARNING: another rule opens SSH on every interface; delete it if it is not wanted:" >&2
-  echo "$left" >&2
+  printf '%s' "$left" >&2
+  exit 3
 fi
 SCRIPT
 }
@@ -480,14 +537,19 @@ SCRIPT
 if $SKIP_UFW; then
   info "Firewall left alone (--skip-ufw): who can reach 22/tcp is unchanged"
 else
-  # With --skip-tailscale the host may be on the tailnet already.
-  [[ -n "${TS_IP:-}" ]] || TS_IP=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "tailscale ip -4 2>/dev/null" || true)
+  # The address a login over Tailscale goes to is what the host's tailscale0 interface has now,
+  # whatever an earlier step or a variable says: a LAN address here would "prove" access that ends
+  # with the open rule. With --skip-tailscale the host may be on the tailnet already.
+  TS_IP=$(tailscale0_ip) || TS_IP=""
   if tailscale_ssh_works; then
-    if remote_script "$(close_open_ssh_script)" >&2; then
-      ok "SSH over Tailscale works (${SSH_USER}@${TS_IP}); UFW no longer opens 22/tcp on every interface${SSH_FROM[*]:+ (still open to ${SSH_FROM[*]})}"
-      [[ -n "$TAILSCALE_TAG" ]] || warn "If this device is untagged, its Tailscale key expires and SSH with it: tag it (TAILSCALE_TAG) or turn key expiry off in the admin console"
-    else
-      warn "Could not close 22/tcp (see the message above); check 'ufw status' on the host"
+    close_rc=0; remote_script "$(close_open_ssh_script)" >&2 || close_rc=$?
+    case "$close_rc" in
+      0) ok "SSH over Tailscale works (${SSH_USER}@${TS_IP}); UFW no longer opens 22/tcp on every interface${SSH_FROM[*]:+ (the rules for ${SSH_FROM[*]} stay)}" ;;
+      3) warn "SSH over Tailscale works (${SSH_USER}@${TS_IP}), but SSH is still open on every interface (see the rule above)" ;;
+      *) warn "Could not close 22/tcp (see the message above); check 'ufw show added' on the host" ;;
+    esac
+    if [[ "$close_rc" == 0 || "$close_rc" == 3 ]] && [[ -z "$TAILSCALE_TAG" ]]; then
+      warn "If this device is untagged, its Tailscale key expires and SSH with it: tag it (TAILSCALE_TAG) or turn key expiry off in the admin console"
     fi
   else
     warn "SSH over Tailscale is not confirmed from this machine, so the firewall keeps the access it has now."

@@ -5,13 +5,15 @@
 #
 #   1. new host, tailnet login works: 22/tcp is opened first, closed after the login, sshd hardened;
 #   2. tailnet login not confirmed (unreachable, waiting for a browser, another host, no Tailscale):
-#      the open rule stays, the script says what to do and still ends well;
+#      the open rule stays, the script says what to do and still ends well; an inherited TS_IP is
+#      not used, the address is the one of the host's tailscale0;
 #   3. re-runs: a host that is closed already is not opened again (VLAN_IP is used); a running host
 #      reached over the LAN is closed only with a tailnet login;
 #   4. UFW_ALLOW_SSH_FROM: rules for each network; a value that is no network, or an exported one, is
 #      not used; a network ufw refuses stops the run before the firewall is on;
 #   5. an sshd that cannot be hardened is a warning; --skip-ufw leaves the firewall alone; another
-#      rule that opens SSH is reported;
+#      rule that opens SSH is reported, and then the script does not call SSH closed; a rule in front
+#      of the tailscale0 rule that can block SSH over Tailscale keeps the open rule;
 #   6. --nvidia-driver reaches the script sent to the host; a value that is no driver branch is refused.
 # Usage: tests/gpu-host/run.sh
 set -euo pipefail
@@ -21,7 +23,7 @@ SCRIPT="$REPO/tools/provision-gpu-host.sh"
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/home"
 export HOME="$WORK/home" PATH="$HERE/stubs:$PATH" KUBECONFIG=/dev/null
-unset TAILSCALE_TAG UFW_ALLOW_SSH_FROM VLAN_IP
+unset TAILSCALE_TAG UFW_ALLOW_SSH_FROM VLAN_IP TS_IP
 fails=0
 check() { local name=$1; shift; if "$@" >/dev/null 2>&1; then echo "ok    $name"; else echo "FAIL  $name"; fails=$((fails+1)); fi; }
 hasnt() { ! grep -qE -- "$1" "$2"; }
@@ -73,6 +75,17 @@ done
 fresh nots; STUB_TS_STATE="" run nots --skip-tailscale
 check "no Tailscale: exits 0" test "$(rc nots)" = 0
 check "no Tailscale: the open rule stays" grep -qE "$OPEN" "$STUB_HOST/rules"
+for ip in 192.0.2.20 100.100.0.2; do
+  fresh "inherit-$ip"; STUB_TS_STATE="" TS_IP=$ip run "inherit-$ip" --skip-tailscale
+  check "no Tailscale, inherited TS_IP=$ip: the open rule stays, the LAN works" reach 192.0.2.20
+  check "no Tailscale, inherited TS_IP=$ip: not reported as verified" hasnt "SSH over Tailscale works" "$WORK/inherit-$ip.out"
+done
+fresh infile 'TS_IP=192.0.2.20'; STUB_TS_STATE="" run infile --skip-tailscale
+check "no Tailscale, TS_IP in env.properties: the open rule stays, the LAN works" reach 192.0.2.20
+fresh nodev; STUB_TS_DEV="" run nodev
+check "a Tailscale without the interface tailscale0: the open rule stays" grep -qE "$OPEN" "$STUB_HOST/rules"
+fresh inherited; TS_IP=192.0.2.20 run inherited --skip-tailscale
+check "--skip-tailscale on a tailnet host, inherited TS_IP: the login goes to tailscale0" grep -qx "login stub@100.100.0.2" "$STUB_HOST/events"
 fresh skipts; run skipts --skip-tailscale
 check "--skip-tailscale on a tailnet host: closed after a login" hasnt "$OPEN" "$STUB_HOST/rules"
 
@@ -95,10 +108,10 @@ check "VLAN_IP is a placeholder: the run works over EXTERNAL_IP" test "$(rc plac
 echo "== 4. UFW_ALLOW_SSH_FROM"
 fresh cidr 'UFW_ALLOW_SSH_FROM="192.0.2.0/24, 2001:db8::/32"'; run cidr
 check "two networks: exits 0" test "$(rc cidr)" = 0
-check "two networks: a rule for each, tailscale0, nothing else" test "$(cut -d"'" -f1 "$STUB_HOST/rules" | sort)" = "$(sort <<'R'
-ufw allow in on tailscale0 comment 
-ufw allow from 192.0.2.0/24 to any port 22 proto tcp comment 
-ufw allow from 2001:db8::/32 to any port 22 proto tcp comment 
+check "two networks: a rule for each, tailscale0, nothing else" test "$(cut -d"'" -f1 "$STUB_HOST/rules" | sed 's/ comment $//' | sort)" = "$(sort <<'R'
+ufw allow in on tailscale0
+ufw allow from 192.0.2.0/24 to any port 22 proto tcp
+ufw allow from 2001:db8::/32 to any port 22 proto tcp
 R
 )"
 check "LAN network: reachable over the LAN after the open rule is gone" reach 192.0.2.20
@@ -121,6 +134,29 @@ check "--skip-ufw: exits 0, no ufw call" bash -c '[[ $1 == 0 ]] && ! grep -q "^u
 check "--skip-ufw: sshd is hardened all the same" grep -q "^sshd-hardening" "$STUB_HOST/events"
 fresh other; running "ufw allow 22/tcp" "ufw limit OpenSSH"; run other
 check "another rule opens SSH: kept and reported" bash -c 'grep -q "^ufw limit OpenSSH" "$1" && grep -q "another rule opens SSH" "$2"' _ "$STUB_HOST/rules" "$WORK/other.out"
+n=0
+for r in "ufw limit OpenSSH" "ufw allow 22" "ufw limit 22/tcp" "ufw allow ssh" "ufw allow 20:25/tcp" "ufw allow 22,443/tcp comment 'admin'"; do
+  n=$((n+1)); fresh "left$n"; running "$TS" "ufw allow 22/tcp" "$r"; run "left$n"
+  check "'$r' is left: a warning, and no claim that SSH is closed" bash -c \
+    'grep -q "still open on every interface" "$1" && ! grep -q "no longer opens" "$1"' _ "$WORK/left$n.out"
+done
+fresh leftnot; running "$TS" "ufw allow 80,443/tcp" "ufw allow 2222/tcp" "ufw allow 22/tcp"; run leftnot
+check "rules for other ports: SSH is reported closed" grep -q "UFW no longer opens 22/tcp on every interface" "$WORK/leftnot.out"
+for r in "ufw deny in on tailscale0 to any port 22 proto tcp" "ufw reject in on tailscale0 to any port 22 proto tcp comment 'in on eth0'" \
+  "ufw deny 22" "ufw deny OpenSSH" "ufw deny 20:25/tcp" "ufw deny 22,80/tcp" "ufw deny from 100.64.0.0/10" "ufw deny from 0.0.0.0/1" "ufw deny in on tailscale0"; do
+  n=$((n+1)); fresh "deny$n"; running "ufw allow 22/tcp comment 'SSH'" "$r" "$TS"; run "deny$n"
+  check "'$r' before tailscale0: exits 0, the open rule stays" bash -c '[[ $1 == 0 ]] && grep -qE "$2" "$3"' _ "$(rc "deny$n")" "$OPEN" "$STUB_HOST/rules"
+  check "'$r' before tailscale0: still reachable, and the rule is named" bash -c \
+    'ssh stub@192.0.2.20 true && grep -q "can block SSH over Tailscale" "$1" && ! grep -q "no longer opens" "$1"' _ "$WORK/deny$n.out"
+done
+for r in "ufw deny out 25/tcp" "ufw deny in on eth0 to any port 22 proto tcp" "ufw deny 3389" "ufw deny 80,443/tcp" "ufw deny 22/udp" \
+  "ufw deny from 203.0.113.7" "ufw deny from 2001:db8:bad::/48" "ufw reject from 198.51.100.0/24 to any port 22 proto tcp" "ufw deny in on tailscale0 to any port 9100 proto tcp"; do
+  n=$((n+1)); fresh "spare$n"; running "ufw allow 22/tcp" "$r" "$TS"; run "spare$n"
+  check "'$r' before tailscale0: does not concern SSH over Tailscale, closed" hasnt "$OPEN" "$STUB_HOST/rules"
+  check "'$r' before tailscale0: still reachable over Tailscale" reach 100.100.0.2
+done
+fresh after; running "ufw allow 22/tcp" "$TS" "ufw deny 22/tcp"; run after
+check "a deny after tailscale0: closed, reachable over Tailscale" bash -c '! grep -qE "$1" "$2" && ssh stub@100.100.0.2 true' _ "$OPEN" "$STUB_HOST/rules"
 
 echo "== 6. --nvidia-driver"
 nvidia() { # nvidia <tag> [flags]: like run, with the driver step
