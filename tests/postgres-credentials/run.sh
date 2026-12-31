@@ -26,6 +26,7 @@
 #      refuses a file whose *_PASSWORD values disagree, and a stored password that does not match
 #      the role's live verifier, at the start or right before the Secret (it then stays as it is);
 #   6. a failing or short openssl stops the run before any SQL;
+#   6a. when a Secret is refused, kubectl's error, which can hold the password, is not shown;
 #   6b. with the secret names exported by the caller and SHELLOPTS=allexport, no password or
 #      verifier reaches the environment of kubectl, openssl or perl (checked on every run);
 #   7. under bash -x no password reaches stdout or stderr, and none is ever on kubectl's argv;
@@ -64,7 +65,7 @@ WORK="$(mktemp -d -t pg-credentials-test-XXXX)"
 export KUBECONFIG=/dev/null PATH="$HERE/stubs:$PATH"
 unset PG_READONLY_ROLE PG_TENANT_CONNECTION_LIMIT PG_APP_CONNECTION_LIMIT PG_MIGRATION_CONNECTION_LIMIT \
       STUB_DB_OWNERS STUB_ROLES STUB_NEED STUB_OPEN_DBS STUB_PGHOST STUB_PGPORT STUB_NO_NS STUB_NO_POOLER_ROLE \
-      STUB_OPENSSL_FAIL STUB_OPENSSL_SHORT APP_NAMESPACE STUB_INTENTS STUB_LEDGER STUB_VERIFIERS STUB_VERIFIERS_LATER STUB_CUT STUB_CUT_BEFORE STUB_OBJECTS STUB_NO_NS_CREATE
+      STUB_OPENSSL_FAIL STUB_OPENSSL_SHORT APP_NAMESPACE STUB_INTENTS STUB_LEDGER STUB_VERIFIERS STUB_VERIFIERS_LATER STUB_CUT STUB_CUT_BEFORE STUB_OBJECTS STUB_NO_NS_CREATE STUB_APPLY_FAIL
 PW_RE='Pw0Stub[0-9]+AbCdEfGhIjKlMn\+/='
 US=$'\x1f'
 
@@ -622,6 +623,16 @@ STUB_OPENSSL_FAIL=1 bad "openssl fails, default path" "Could not make a password
 STUB_OPENSSL_SHORT=1 bad "openssl prints a short password, default path" "Could not make a password" my-app
 STUB_OPENSSL_FAIL=1 STUB_DB_OWNERS="$(dbrow evse scala_owner)" bad "openssl fails, --database" "Could not make a password" x --database evse
 STUB_OPENSSL_SHORT=1 STUB_DB_OWNERS="$(dbrow evse scala_owner)" bad "openssl short, migration role" "Could not make a password" x --database evse --migration-role
+
+# --- 6a. a Secret that the API server refuses --------------------------------------------
+echo "== 6a. refused Secrets"
+for f in x-db.secret.yaml x-db-migrate.secret.yaml; do
+  STUB_APPLY_FAIL="/$f" STUB_DB_OWNERS="$(dbrow evse scala_owner)" run "refused-$f" x --database evse --migration-role
+  check "$f refused: the run fails and names it" \
+    bash -c '[ "$1" != 0 ] && grep -q "^.*Failed to apply .*/${2%.secret.yaml} .*error is not shown" "$3"' _ "$RC" "$f" "$D/out"
+  check "$f refused: kubectl's error and the password in it are not shown" \
+    bash -c '! grep -qE "the patch:|$1" "$2"' _ "$PW_RE" "$D/out"
+done
 
 # --- 6b. no secret in a child's environment (round 4 P2-1) ------------------------------
 echo "== 6b. exported names and SHELLOPTS=allexport"
