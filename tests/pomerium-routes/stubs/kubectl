@@ -8,11 +8,17 @@
 #   STUB_FAIL_SECRET_READ  the read of pomerium-config
 #   STUB_FAIL_APPLY        `apply -f -` of the Secret
 #   STUB_FAIL_ROLLOUT      `rollout restart`
+#   STUB_FAIL_STATUS       `rollout status` (the timeout)
+#   STUB_FAIL_ANNOTATE     `annotate secret pomerium-config`
+#   STUB_FAIL_IMAGE        the read of the Deployment's image (jsonpath)
+# STUB_DEPLOY_STATUS: a jq filter over the Deployment that `get deploy pomerium-proxy -o json` prints,
+# for a rollout that is not complete.
 #   STUB_FAIL_GET_DEPLOY   `get deploy` (Forbidden, like a missing RBAC verb)
 #   STUB_FAIL_INGRESS_APPLY  `apply -f -` of anything but the Secret (the Ingress)
 # STUB_NO_DEPLOY=1: no Pomerium deployment exists (`get deploy --ignore-not-found` prints nothing).
 # STUB_NO_SECRET=1: there is no pomerium-config until something writes it.
-# STUB_WAIT_AT=apply: the apply of the Secret says it waits (${STUB_LOG}.waiting) until ${STUB_LOG}.go exists.
+# STUB_WAIT_AT=apply: the apply of the Secret says it waits (${STUB_LOG}.waiting) until ${STUB_LOG}.go
+# exists.
 set -uo pipefail
 printf '%s\n' "$*" >> "${STUB_LOG:?}"
 secret="${STUB_LOG}.secret"
@@ -38,6 +44,7 @@ case "$args" in
     esac
     exit 0 ;;
   *" annotate secret pomerium-config "*)
+    [[ "${STUB_FAIL_ANNOTATE:-0}" == 1 ]] && { echo "stub: annotate refused" >&2; exit 1; }
     case "$args" in
       *" infra-skills/restart-pending=true "*) : > "${STUB_LOG}.pending" ;;
       *" infra-skills/restart-pending- "*) rm -f "${STUB_LOG}.pending" ;;
@@ -77,11 +84,22 @@ case "$args" in
   *" rollout restart "*)
     [[ "${STUB_FAIL_ROLLOUT:-0}" == 1 ]] && { echo "stub: rollout refused" >&2; exit 1; }
     exit 0 ;;
+  *" rollout status "*)
+    [[ "${STUB_FAIL_STATUS:-0}" == 1 ]] && { echo "error: timed out waiting for the condition" >&2; exit 1; }
+    exit 0 ;;
   *" get deploy "*)
     [[ "${STUB_FAIL_GET_DEPLOY:-0}" == 1 ]] && { echo 'Error from server (Forbidden): deployments.apps is forbidden' >&2; exit 1; }
     [[ "${STUB_NO_DEPLOY:-0}" == 1 ]] && exit 0
     if [[ "$args" == *" get deploy pomerium-proxy "* ]]; then
-      if [[ "$args" == *jsonpath* ]]; then cat "${STUB_LOG}.image" 2>/dev/null || printf 'pomerium/pomerium:before'
+      image=$(cat "${STUB_LOG}.image" 2>/dev/null) || image=pomerium/pomerium:before
+      if [[ "$args" == *jsonpath* ]]; then
+        [[ "${STUB_FAIL_IMAGE:-0}" == 1 ]] && { echo "stub: connection refused" >&2; exit 1; }
+        printf '%s' "$image"
+      elif [[ "$args" == *" -o json "* ]]; then
+        jq -n --arg i "$image" '{kind: "Deployment", metadata: {name: "pomerium-proxy", generation: 2},
+          spec: {replicas: 1, template: {spec: {containers: [{name: "pomerium", image: $i}]}}},
+          status: {observedGeneration: 2, replicas: 1, updatedReplicas: 1, availableReplicas: 1}}
+          | '"${STUB_DEPLOY_STATUS:-.}"
       else echo deployment.apps/pomerium-proxy; fi
     fi
     exit 0 ;;

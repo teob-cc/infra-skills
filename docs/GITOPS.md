@@ -495,14 +495,23 @@ outside a header value. The run stops before any write to the Pomerium Secret an
 upgrade or restart of Pomerium; other steps of the same script (a namespace, an Ingress, Dex) may
 have run before. The error names the file and key, never the value.
 
-The resolved routes are compared with the live ones, so what counts is the content, not the text:
+`identity.sh` always upgrades and restarts Pomerium. Only `apply-pomerium-routes.sh` and the route
+helpers skip both when nothing changed. They compare the resolved routes with the live ones, so what
+counts is the content, not the text:
 
 - Equal routes are not applied and Pomerium is not restarted, also when a reference was replaced by
-  another one with the same value.
+  another one with the same value. `apply-pomerium-routes.sh` also compares the rest of the live
+  `config.yaml`, the rendered release and the image, and it runs again when the rollout of the live
+  Deployment is not complete.
 - A rotated secret is a difference, although the routes file did not change. The next
   `tools/k3s/apply-pomerium-routes.sh <env>` applies it, and so does the next run of a route helper.
 - After a change, the Secret `pomerium-config` has the annotation `infra-skills/restart-pending` until
-  the restart worked. An identical rerun after a failed restart applies and restarts again.
+  the rollout of the restart has finished. An identical rerun after a failed or unfinished restart
+  applies and restarts again.
+
+Without a routes file, `identity.sh` keeps the routes of the Helm release. When it cannot read the
+release or the Secret, or a route of the release holds an unresolved reference, it stops before any
+write to Pomerium.
 
 `tools/k3s/apply-pomerium-routes.sh <env> --force` upgrades and restarts in any case, for example
 after a change to the Deployment by hand.

@@ -8,7 +8,8 @@
 #                                live pomerium-config; --set image.tag=T the Deployment's image
 #   ... --dry-run=client -o json prints {"manifest": ...} and changes nothing
 # STUB_HELM_FAIL_QUOTING=1: the upgrade fails with an error that quotes the values, as they are and
-# JSON-escaped, as a template error can. STUB_FAIL_GET_VALUES=1: `get values` fails.
+# JSON-escaped, as a template error can. STUB_HELM_EXIT: its exit status (1).
+# STUB_FAIL_GET_VALUES=1: `get values` fails; =quoting: it also quotes a value on stderr.
 # STUB_WAIT_AT=helm: the upgrade says it waits (${STUB_LOG}.waiting) until ${STUB_LOG}.go exists.
 set -uo pipefail
 printf "helm %s\n" "$*" >> "${STUB_LOG:?}"
@@ -20,7 +21,10 @@ case "${1:-}" in
     exit 0 ;;
   get)
     if [[ "${2:-}" == manifest ]]; then cat "${STUB_LOG}.manifest" 2>/dev/null; exit; fi
-    [[ "${STUB_FAIL_GET_VALUES:-0}" == 1 ]] && { echo "Error: release: not found" >&2; exit 1; }
+    case "${STUB_FAIL_GET_VALUES:-0}" in
+      1) echo "Error: release: not found" >&2; exit 1 ;;
+      quoting) echo "Error: near DUMMY-UCE-ROUTE-H-helm-0020" >&2; exit 1 ;;
+    esac
     if [[ -f "${STUB_LOG}.helm-values" ]]; then yq -o=json '.' "${STUB_LOG}.helm-values"; else echo '{}'; fi
     exit 0 ;;
   upgrade)
@@ -35,12 +39,13 @@ case "${1:-}" in
       echo "Error: UPGRADE FAILED: template: pomerium/templates/configsecret.yaml: values were:" >&2
       printf '%s\n' "$values" >&2
       printf '%s' "$values" | yq -o=json -I=0 '.' >&2
-      exit 1
+      exit "${STUB_HELM_EXIT:-1}"
     fi
     [[ $have == 1 ]] || values='{}'
     config=$(printf '%s\n' "$values" | yq -o=yaml '{"authenticate_service_url": "https://auth.example.test", "routes": .config.routes // []}')
     manifest=$(printf '%s' "$config" | jq -Rs '{kind: "Secret", metadata: {name: "pomerium-config"}, stringData: {"config.yaml": .}}'
-      printf -- '---\nkind: Deployment\nimage: pomerium/pomerium:%s\n' "$tag")
+      printf -- '---\n# an empty document\n---\nkind: Deployment\nmetadata: {name: pomerium-proxy}\n'
+      printf 'spec: {template: {spec: {containers: [{name: pomerium, image: "pomerium/pomerium:%s"}]}}}\n' "$tag")
     if [[ "$args" == *" --dry-run"* ]]; then printf '%s' "$manifest" | jq -Rs '{manifest: .}'; exit 0; fi
     if [[ "${STUB_WAIT_AT:-}" == helm ]]; then
       : > "${STUB_LOG}.waiting"
