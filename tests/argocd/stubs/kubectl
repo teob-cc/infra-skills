@@ -12,7 +12,10 @@
 #   STUB_NO_REPLICAS   a Deployment scaled to zero: its rollout is finished, no pod is available
 #   STUB_READ_FAIL     config | secret | deploy: reading Dex's ConfigMap, a dex-client Secret or
 #                      Dex's Deployment fails; late: the ConfigMap, once the script has waited for Dex
-#   STUB_APPLY_FAIL    Secret | ConfigMap: the API server rejects a write of this kind
+#   STUB_APPLY_FAIL    Secret | ConfigMap: the API server rejects a write of this kind, and its message
+#                      quotes the object, as the real one can; late: the ConfigMap, once the script has
+#                      waited for Dex
+#   STUB_FAIL_TEXT     how that message begins (default: Error from server (Forbidden):)
 #   STUB_APPLY_LOST    Secret | ConfigMap: the write succeeds, but the object keeps its old value;
 #                      uris: the ConfigMap is written without the newest redirect URI of argocd
 #   STUB_SECRET_DROPS  1: with the write of a dex-client Secret, argocd loses its newest redirect URI
@@ -24,6 +27,11 @@
 #   STUB_CHANGE_CLIENT a client id: that change adds this client, with the secret "replaced"
 #   STUB_LATE_CHANGE   once | always: something else adds a client to Dex's ConfigMap after Dex has
 #                      started and before its rollout is reported, the first time or each time
+#   STUB_LATE_RESTORE  once | always: at that moment something else puts the configuration from before
+#                      this script's last write back, and Dex loads that one
+#   STUB_LATE_KILL     1: the caller is killed while it waits for Dex, after such a change
+#   STUB_LATE_SECRET   <client id>=<value>: at that moment this client's Kubernetes Secret gets another
+#                      value; without a value it is deleted
 #   STUB_RESTART_FAIL  1: Dex cannot be restarted
 #   STUB_NO_DEX        1: there is no Deployment of Dex
 #   STUB_ARGOCD_OIDC   the client secret in argocd-secret (default: the one in the Helm values)
@@ -52,7 +60,9 @@ write() { # write <apply|replace> <file>
     [[ -z "${STUB_CHANGE_SECRET:-}" ]] || printf replaced > "$S/secrets/dex-client-$STUB_CHANGE_SECRET"
     [[ -z "${STUB_CHANGE_CLIENT:-}" ]] || yq -i '.staticClients += [{"id": strenv(STUB_CHANGE_CLIENT), "secret": "replaced"}]' "$S/dex-config.yaml"
   fi
-  [[ "$kind" != "${STUB_APPLY_FAIL:-}" ]] || { echo "Error from server (Forbidden): $kind $name" >&2; exit 1; }
+  if [[ "$kind" == "${STUB_APPLY_FAIL:-}" || ( "${STUB_APPLY_FAIL:-}/$kind" == late/ConfigMap && "$(cat "$STUB_LOG")" == *"rollout status"* ) ]]; then
+    printf '%s error when applying patch:\n%s\nto: "STDIN"\n' "${STUB_FAIL_TEXT-Error from server (Forbidden):}" "$doc" >&2; exit 1
+  fi
   [[ "$kind" != "${STUB_APPLY_HANG:-}" ]] || { touch "$S/hanging"; exec /bin/sleep 1; }
   [[ "$kind" != "${STUB_APPLY_LOST:-}" ]] || { echo "$kind/$name configured"; exit 0; }
   case "$kind/$name" in
@@ -69,6 +79,7 @@ write() { # write <apply|replace> <file>
           exit 1; }
         jq 'del(.data."config.yaml", .metadata.resourceVersion)' <<<"$doc" > "$S/config-map.json"
       fi
+      cp "$S/dex-config.yaml" "$S/previous.yaml"
       jq -j '.data."config.yaml"' <<<"$doc" > "$S/dex-config.yaml"
       [[ "${STUB_APPLY_LOST:-}" != uris ]] || yq -i 'del(.staticClients[0].redirectURIs[-1])' "$S/dex-config.yaml"
       bump ;;
@@ -83,12 +94,20 @@ case "$*" in
     if [[ "$*" == *"/dex "* && -n "${STUB_LATE_CHANGE:-}" && ! ( "$STUB_LATE_CHANGE" == once && -e "$S/changed-late" ) ]]; then
       touch "$S/changed-late"
       N="late$(version)" yq -i '.staticClients += [{"id": strenv(N), "secret": "of-" + strenv(N)}]' "$S/dex-config.yaml"; bump
-    fi ;;
+    fi
+    if [[ "$*" == *"/dex "* && -e "$S/previous.yaml" && -n "${STUB_LATE_RESTORE:-}" && ! ( "$STUB_LATE_RESTORE" == once && -e "$S/restored" ) ]]; then
+      touch "$S/restored"; cp "$S/previous.yaml" "$S/dex-config.yaml"; cp "$S/previous.yaml" "$S/loaded.yaml"; bump
+    fi
+    if [[ "$*" == *"/dex "* && -n "${STUB_LATE_SECRET:-}" ]]; then
+      f="$S/secrets/dex-client-${STUB_LATE_SECRET%%=*}"; rm -f "$f"
+      [[ -z "${STUB_LATE_SECRET#*=}" ]] || printf %s "${STUB_LATE_SECRET#*=}" > "$f"
+    fi
+    [[ -z "${STUB_LATE_KILL:-}" ]] || kill -KILL "$PPID" ;;
   "rollout restart deployment/dex"|"rollout restart deploy/dex"|"rollout restart deployment dex") restart_dex ;;
   "rollout restart "*) ;;
   "patch deployment dex --type=merge -p "*)
-    restart_dex
-    jq --argjson p "$6" '. * $p' "$S/dex.json" > "$S/dex.new" && mv "$S/dex.new" "$S/dex.json" ;;
+    ! jq -e '.spec.template' <<<"$6" >/dev/null || restart_dex # only a new pod template restarts it
+    jq --argjson p "$6" '. * $p | del(.. | nulls)' "$S/dex.json" > "$S/dex.new" && mv "$S/dex.new" "$S/dex.json" ;;
   "get deploy "*availableReplicas*) [[ "$3" == "${STUB_NO_REPLICAS:-}" ]] || printf 1 ;;
   "get deploy dex --ignore-not-found -o "*)
     [[ "${STUB_READ_FAIL:-}" != deploy ]] || { echo "Unable to connect to the server" >&2; exit 1; }

@@ -1441,11 +1441,18 @@ validate_deployment() {
       validation_failed=true
     fi
     
-    # Check cert-manager pods
-    local cert_manager_ready
-    cert_manager_ready=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -l app.kubernetes.io/instance=cert-manager -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | tr ' ' '\n' | grep -c "True" || true)
-    local cert_manager_total
-    cert_manager_total=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -l app.kubernetes.io/instance=cert-manager --no-headers 2>/dev/null | wc -l | tr -d ' ')
+    # Check cert-manager pods: one read, a line "<name> <Ready status>" for each pod
+    local cert_manager_pods pod_name pod_ready cert_manager_ready=0 cert_manager_total=0
+    if ! cert_manager_pods=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -l app.kubernetes.io/instance=cert-manager \
+      -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null); then
+      warn "  ✗ cert-manager pods could not be read"
+      cert_manager_pods=""
+    fi
+    while read -r pod_name pod_ready; do
+      [[ -n "$pod_name" ]] || continue
+      cert_manager_total=$((cert_manager_total + 1))
+      [[ "$pod_ready" != "True" ]] || cert_manager_ready=$((cert_manager_ready + 1))
+    done <<<"$cert_manager_pods"
     
     if [[ "$cert_manager_ready" -gt 0 && "$cert_manager_ready" -eq "$cert_manager_total" ]]; then
       info "  ✓ cert-manager pods ready: ${cert_manager_ready}/${cert_manager_total}"
