@@ -290,10 +290,15 @@ jobs:
 
   deploy:
     name: Deploy
-    # Never deploy from a pull_request build: this job commits the version bump that
-    # ArgoCD syncs. Push and workflow_dispatch still deploy. Same gate as in
-    # fullstack-build-and-deploy.yml.
-    if: github.event_name != 'pull_request'
+    # An allowlist: this job commits the version bump that ArgoCD syncs, so an event deploys only
+    # when it is named here, and no kind of pull request event is. A push deploys from the default
+    # branch only. A manual run deploys the ref it is started on, a branch included; a schedule
+    # always runs on the default branch. The event is the one of the calling workflow. Same gate
+    # in the four build-and-deploy workflows; tests/reusable-workflows/run.sh tries it per event.
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
+      (github.event_name == 'push' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on:
       - self-hosted
       - ${{ inputs.environment }}
