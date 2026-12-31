@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Stand-in for the Hetzner API as ci-autoscaler.sh calls it. In STUB_STATE: servers.json (a list), firewall (present:
+# it exists), open (present: it admits something).
+set -euo pipefail
+st="${STUB_STATE:?}" method=GET out="" url=""
+while (($#)); do
+  case "$1" in -X) method="$2"; shift ;; -o) out="$2"; shift ;; https://*) url="$1" ;; esac
+  shift
+done
+path="${url#https://api.hetzner.cloud/v1}"
+echo "$method $path" >>"${STUB_LOG:?}"
+code=200
+case "$method $path" in
+  "GET /ssh_keys?"*) echo '{"ssh_keys":[{"id":1}]}' >"$out" ;;
+  "GET /server_types?"*) echo '{"server_types":[{"architecture":"x86","prices":[{"location":"hel1"}]}]}' >"$out" ;;
+  "GET /images?"*) echo '{"images":[{"id":1}]}' >"$out" ;;
+  "GET /firewalls?"*)
+    rules='[]'; [[ ! -f "$st/open" ]] || rules='[{"direction":"in"}]'
+    if [[ -f "$st/firewall" ]]; then echo "{\"firewalls\":[{\"id\":5,\"rules\":$rules}]}" >"$out"; else echo '{"firewalls":[]}' >"$out"; fi ;;
+  "POST /firewalls") : >"$st/firewall"; echo '{}' >"$out"; code=201 ;;
+  "DELETE /firewalls/5") rm "$st/firewall"; echo '{}' >"$out"; code=204 ;;
+  "GET /servers?"*) jq '{servers: .}' "$st/servers.json" >"$out" ;;
+  "DELETE /servers/"*) jq --arg i "${path##*/}" 'map(select("\(.id)" != $i))' "$st/servers.json" >"$st/s"; mv "$st/s" "$st/servers.json"; echo '{}' >"$out" ;;
+  *) echo "curl stub: unexpected $method $path" >&2; exit 1 ;;
+esac
+printf '%s' "$code"

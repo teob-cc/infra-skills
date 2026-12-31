@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl as ci-autoscaler.sh calls it. Files in STUB_STATE:
+#   no-policy   present: nodes may register without quarantine      old-flannel   present: flannel is not on the gate
+set -euo pipefail
+st="${STUB_STATE:?}"
+echo "kubectl $*" >>"${STUB_LOG:?}"
+case " $* " in
+  *" config current-context "*) echo stub-fake ;;
+  *" version -o json "*) echo '{"serverVersion":{"gitVersion":"v1.36.7+k3s1"}}' ;;
+  *" get validatingadmissionpolicybinding "*) [[ ! -f "$st/no-policy" ]] || exit 1; echo '{"spec":{"validationActions":["Deny"]}}' ;;
+  *" get endpointslices "*) echo '{"items":[{"endpoints":[{"addresses":["203.0.113.7"]}]}]}' ;;
+  *" get nodes "*)
+    ip=10.90.0.1; [[ ! -f "$st/old-flannel" ]] || ip=203.0.113.7
+    jq -n --arg ip "$ip" '{items: [{metadata: {annotations: {"flannel.alpha.coreos.com/public-ip": $ip}}, status: {addresses: [{type: "InternalIP", address: "10.90.0.1"}, {type: "ExternalIP", address: "203.0.113.7"}]}}]}' ;;
+  *" get namespace "*) exit 1 ;;
+  *" apply "*" -f - "*) cat >/dev/null ;;
+  *" apply "* | *" delete "*) ;;
+  *) echo "kubectl stub: unexpected: $*" >&2; exit 1 ;;
+esac

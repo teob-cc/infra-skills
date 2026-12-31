@@ -1,0 +1,8 @@
+{"apiVersion":"v1","kind":"List","items":[
+  {"kind": "Pod", "metadata": {"namespace": "tools", "name": "bare"}, "spec": {"nodeName": "symbioen-1"}},
+  {"kind": "Pod", "metadata": {"namespace": "tools", "name": "operator-made", "ownerReferences": [{"apiVersion": "example.com/v1", "kind": "Widget", "name": "w", "controller": true}]}, "spec": {"nodeName": "symbioen-1"}},
+  {"kind": "Pod", "metadata": {"namespace": "tools", "name": "pinned-deployment-6c9f-abcde", "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "pinned-deployment-6c9f", "controller": true}]}, "spec": {"nodeName": "symbioen-1"}},
+  {"kind": "Pod", "metadata": {"namespace": "kube-system", "name": "static-symbioen-1", "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "name": "symbioen-1", "controller": true}]}, "spec": {"nodeName": "symbioen-1"}},
+  {"kind": "Pod", "metadata": {"namespace": "tools", "name": "bare-tolerating"}, "spec": {"nodeName": "symbioen-1", "tolerations": [{"key": "infra-skills/tenant", "operator": "Exists", "effect": "NoExecute"}]}},
+  {"kind": "Pod", "metadata": {"namespace": "shared-agents", "name": "bare-shared"}, "spec": {"nodeName": "symbioen-1", "tolerations": [{"key": "infra-skills/tenant", "operator": "Exists", "effect": "NoExecute"}]}}
+]}

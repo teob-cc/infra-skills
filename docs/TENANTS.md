@@ -67,7 +67,9 @@ Root on a k3s agent holds the following. Each row is closed by a primitive descr
     tenant taint, so ops watches tenant workers too.
 
   `--warn` binds the policies with `[Warn, Audit]`, for a first look at a live cluster.
-  `--plan` also lists the existing pods and nodes that the policies would refuse.
+  `--plan` also lists the existing pods and nodes that the policies would refuse, and the
+  Deployments, StatefulSets, DaemonSets, Jobs and CronJobs outside the tenant namespaces whose pod
+  template sets `spec.nodeName` to a `<tenant>-*` node, also when they have no pods.
 - **`tools/k3s/join-worker.sh <env> <tenant>-<n> --tenant <tenant> --ssh-user admin`** joins
   the tenant worker, logging in with the ops org's provisioning key:
   - it joins with a bootstrap token made for this join and deleted when the run ends

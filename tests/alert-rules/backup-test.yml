@@ -1,0 +1,167 @@
+# promtool unit tests for the backup rules in tools/k3s/observability.sh (docs/ALERTING.md,
+# "Backups" and "Workloads"). Render the rules first, for the fake environment:
+#   INFRA_ENVS_ROOT=tests/alertmanager-config/envs KUBECONFIG=/dev/null \
+#     PATH=tests/alertmanager-config/stubs:$PATH REAL_HELM=$(command -v helm) \
+#     STUB_SLACK_SECRET=absent STUB_DEADMAN_SECRET=absent \
+#     tools/k3s/observability.sh fake --dry-run    # ends with "Rendered files kept in <dir>"
+#   cp <dir>/alerting_rules.new tests/alert-rules/rules.yml
+#   cd tests/alert-rules && promtool test rules backup-test.yml
+# Time starts at 0, so a timestamp metric of 0 means "at the start of the test".
+rule_files:
+  - rules.yml
+evaluation_interval: 5m
+
+tests:
+  - name: one repo's stamp is gone, the other two are there
+    interval: 5m
+    input_series:
+      - series: nas_backup_last_success_timestamp_seconds{repo="fake"}
+        values: 0x30
+      - series: nas_backup_last_success_timestamp_seconds{repo="fake-k3s-server-state"}
+        values: 0x30
+    promql_expr_test:
+      - expr: ALERTS{alertname="NasBackupMetricMissing",alertstate="firing"}
+        eval_time: 50m
+        exp_samples: []
+      - expr: ALERTS{alertname="NasBackupMetricMissing",alertstate="firing"}
+        eval_time: 70m
+        exp_samples:
+          - labels: ALERTS{alertname="NasBackupMetricMissing",alertstate="firing",repo="fake-k3s-storage",severity="p2",app="infra"}
+            value: 1
+
+  - name: no stamp at all fires for each of the three repos
+    interval: 5m
+    input_series:
+      - series: up{job="any"}
+        values: 1x30
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="NasBackupMetricMissing",alertstate="firing"})
+        eval_time: 70m
+        exp_samples:
+          - value: 3
+
+  - name: all three stamps present and fresh, nothing fires
+    interval: 5m
+    input_series:
+      - series: nas_backup_last_success_timestamp_seconds{repo="fake"}
+        values: 0x30
+      - series: nas_backup_last_success_timestamp_seconds{repo="fake-k3s-storage"}
+        values: 0x30
+      - series: nas_backup_last_success_timestamp_seconds{repo="fake-k3s-server-state"}
+        values: 0x30
+    promql_expr_test:
+      - expr: ALERTS{alertname=~"NasBackup.*|BackupTarget.*"}
+        eval_time: 150m
+        exp_samples: []
+
+  - name: backup host below 15% free fires, 16% does not
+    interval: 5m
+    input_series:
+      - series: nas_backup_target_size_bytes{node="low"}
+        values: 100x30
+      - series: nas_backup_target_avail_bytes{node="low"}
+        values: 14x30
+      - series: nas_backup_target_size_bytes{node="fine"}
+        values: 100x30
+      - series: nas_backup_target_avail_bytes{node="fine"}
+        values: 16x30
+    promql_expr_test:
+      - expr: ALERTS{alertname="BackupTargetSpaceLow",alertstate="firing"}
+        eval_time: 70m
+        exp_samples:
+          - labels: ALERTS{alertname="BackupTargetSpaceLow",alertstate="firing",node="low",severity="p2",app="infra"}
+            value: 1
+
+  - name: the free space was last read at 0 and the old value stays
+    interval: 5m
+    input_series:
+      - series: nas_backup_target_checked_timestamp_seconds{node="a"}
+        values: 0x100
+    promql_expr_test:
+      - expr: ALERTS{alertname="BackupTargetSpaceUnknown",alertstate="firing"}
+        eval_time: 6h20m
+        exp_samples: []
+      - expr: ALERTS{alertname="BackupTargetSpaceUnknown",alertstate="firing"}
+        eval_time: 6h40m
+        exp_samples:
+          - labels: ALERTS{alertname="BackupTargetSpaceUnknown",alertstate="firing",severity="p3",app="infra"}
+            value: 1
+
+  - name: the free-space metric vanished after an hour
+    interval: 5m
+    input_series:
+      - series: nas_backup_target_checked_timestamp_seconds{node="a"}
+        values: 0+300x12 stale
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="BackupTargetSpaceUnknown",alertstate="firing"})
+        eval_time: 8h
+        exp_samples:
+          - value: 1
+
+  - name: the free space is read every hour, nothing fires
+    interval: 1h
+    input_series:
+      - series: nas_backup_target_checked_timestamp_seconds{node="a"}
+        values: 0+3600x12
+    promql_expr_test:
+      - expr: ALERTS{alertname="BackupTargetSpaceUnknown"}
+        eval_time: 10h
+        exp_samples: []
+
+  # Daily run due at 0; its predecessor succeeded a day earlier.
+  - name: a run that hangs fires after 2.5 hours, and KubeCronJobLastRunFailed stays silent
+    interval: 5m
+    input_series:
+      - series: kube_cronjob_status_last_schedule_time{namespace="db",cronjob="dump"}
+        values: 86400x400
+      - series: kube_cronjob_status_last_successful_time{namespace="db",cronjob="dump"}
+        values: 600x400
+      - series: kube_cronjob_status_active{namespace="db",cronjob="dump"}
+        values: 0x287 1x112
+      - series: kube_cronjob_spec_suspend{namespace="db",cronjob="dump"}
+        values: 0x400
+    promql_expr_test:
+      - expr: ALERTS{alertname="KubeCronJobRunStuck",alertstate="firing"}
+        eval_time: 26h20m
+        exp_samples: []
+      - expr: ALERTS{alertname=~"KubeCronJob.*",alertstate="firing"}
+        eval_time: 26h40m
+        exp_samples:
+          - labels: ALERTS{alertname="KubeCronJobRunStuck",alertstate="firing",namespace="db",cronjob="dump",severity="p2",app="infra"}
+            value: 1
+
+  - name: the first run ever hangs
+    interval: 5m
+    input_series:
+      - series: kube_cronjob_status_last_schedule_time{namespace="db",cronjob="new"}
+        values: 0x60
+      - series: kube_cronjob_status_active{namespace="db",cronjob="new"}
+        values: 1x60
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="KubeCronJobRunStuck",alertstate="firing"})
+        eval_time: 2h40m
+        exp_samples:
+          - value: 1
+
+  - name: a run of 100 minutes, a good run long ago, and a job each minute stay silent
+    interval: 5m
+    input_series:
+      - series: kube_cronjob_status_last_schedule_time{namespace="db",cronjob="long"}
+        values: 0x60
+      - series: kube_cronjob_status_last_successful_time{namespace="db",cronjob="long"}
+        values: _x19 6000x40
+      - series: kube_cronjob_status_active{namespace="db",cronjob="long"}
+        values: 1x19 0x40
+      - series: kube_cronjob_status_last_schedule_time{namespace="db",cronjob="tick"}
+        values: 0+300x60
+      - series: kube_cronjob_status_last_successful_time{namespace="db",cronjob="tick"}
+        values: 0+300x60
+      - series: kube_cronjob_status_active{namespace="db",cronjob="tick"}
+        values: 1x60
+    promql_expr_test:
+      - expr: ALERTS{alertname="KubeCronJobRunStuck"}
+        eval_time: 2h30m
+        exp_samples: []
+      - expr: ALERTS{alertname="KubeCronJobRunStuck"}
+        eval_time: 4h30m
+        exp_samples: []

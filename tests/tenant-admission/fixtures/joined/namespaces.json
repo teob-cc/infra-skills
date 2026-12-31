@@ -1,0 +1,7 @@
+{"apiVersion":"v1","kind":"List","items":[
+  {"kind": "Namespace", "metadata": {"name": "default", "labels": {"kubernetes.io/metadata.name": "default"}}},
+  {"kind": "Namespace", "metadata": {"name": "observability", "labels": {"kubernetes.io/metadata.name": "observability"}}},
+  {"kind": "Namespace", "metadata": {"name": "tools", "labels": {"kubernetes.io/metadata.name": "tools"}}},
+  {"kind": "Namespace", "metadata": {"name": "shared-agents", "labels": {"kubernetes.io/metadata.name": "shared-agents"}}},
+  {"kind": "Namespace", "metadata": {"name": "symbioen-app", "labels": {"kubernetes.io/metadata.name": "symbioen-app", "infra-skills/tenant": "symbioen"}}}
+]}

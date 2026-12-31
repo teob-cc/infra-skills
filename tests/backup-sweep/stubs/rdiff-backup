@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stand-in for rdiff-backup: one argument per line into $STUB_RDIFF, exit code $STUB_RC.
+printf '%s\n' "$@" > "${STUB_RDIFF:?}"
+exit "${STUB_RC:-0}"

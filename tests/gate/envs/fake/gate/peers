@@ -1,0 +1,6 @@
+# Peers of the gate of fake (tests/gate/run.sh). The keys are made up.
+laptop operator 10.99.0.10 laptopAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+phone operator 10.90.0.11 phoneAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=   # an operator inside the gate's own network
+worker1 node 10.90.0.50 worker1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+gpu node 10.90.0.51 gpuAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= tcp/9696
+store target 10.99.0.5 storeAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= tcp/42422

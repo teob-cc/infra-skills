@@ -42,8 +42,11 @@ envs/
     pomerium-routes.yaml    # auth-proxy routing rules
     apps/                   # ArgoCD Application manifests + Helm charts
     alerts/                 # optional Prometheus alert-group fragments (merged by observability.sh)
+    ci-pools/<pool>.properties, ci-autoscaler.properties   # optional CI pools (docs/CI-POOL.md)
     kafka-users/            # optional Strimzi KafkaUsers from kafka.sh --provision-credentials
                             #   (no secrets in them; re-applied by every kafka.sh run)
+    guests/<guest>/         # optional KVM guests on the host: guest.properties + authorized_keys
+                            #   or user-data.yml (public keys only; tools/kvm/guest.sh)
     secrets.plain/          # plaintext secrets — gitignored, NEVER committed
     secrets.sops/           # age-encrypted secrets — committed
                             #   (incl. `kubeconfig`: sops-binary copy, tools/sops/kubeconfig.sh)
@@ -71,6 +74,20 @@ service hostname is derived from it: `dex.<HOSTNAME>`, `harbor.<HOSTNAME>`, `arg
    an environment lists the ones it needs in `env.properties` `UP_OPTIONAL_STEPS`; `tools/up.sh <env>`
    runs steps 2–8 in order, resumable. Env-specific leftovers live in `envs/<env>/CLAUDE.md`
    under "Post-provision checklist".
+
+Outside this sequence: `tools/kvm/guest.sh <env> <guest> <command>` runs a virtual machine on a
+host next to (or instead of) Kubernetes — `up`, `status`, `backup`, `boot-test`, `restore`, `down`
+(docs/KVM-GUESTS.md). `down` needs `--confirm <guest>`; it keeps the disk and the backup sets.
+
+`tools/gate/gate.sh <env> <command>` runs the gate of a server: an AmneziaWG tunnel end on the host,
+outside Kubernetes, that operators' devices, worker nodes and backup targets dial, with a firewall
+table that says what each kind of peer may reach (docs/GATE.md). Peers are a committed file,
+`envs/<env>/gate/peers`; `down` needs `--confirm <env>`.
+
+`tools/k3s/runner-scale-sets.sh <env> <command> [<pool>]` runs CI pools as GitHub runner scale sets, one
+pod per job, beside or instead of `github-action-runner.sh`; pools are committed files,
+`envs/<env>/ci-pools/<pool>.properties`. `tools/k3s/ci-autoscaler.sh <env> <command>` rents Hetzner servers
+for jobs that wait (docs/CI-POOL.md): `up` allows spending, `down --confirm <env>` deletes the rented servers.
 
 ## Conventions all scripts follow
 

@@ -112,12 +112,14 @@ NAMESPACE_HARBOR="${NAMESPACE_HARBOR:-harbor}"
 NAMESPACE_ARGOCD="${NAMESPACE_ARGOCD:-argocd}"
 NAMESPACE_SSO="${NAMESPACE_SSO:-sso}"
 
-# Version pins. goharbor has no chart for Harbor 2.14.5 (1.18.4 ships 2.14.4), so the chart
-# stays on 1.18.4 and every component image is set to v2.14.5, which patches the 2026-10-06
-# advisories (robot -> system admin, webhook SSRF, signed-image policy bypass). 2.14.4 -> 2.14.5
-# has no database migration. Empty HARBOR_IMAGE_TAG = the chart's appVersion; raise deliberately.
-HARBOR_CHART_VERSION="${HARBOR_CHART_VERSION:-1.18.4}"
-HARBOR_IMAGE_TAG="${HARBOR_IMAGE_TAG-v2.14.5}"
+# Version pins. Chart 1.18.6 ships Harbor 2.14.6, which keeps the 2026-10-06 advisory patches of
+# 2.14.5 (robot -> system admin, webhook SSRF, signed-image policy bypass) and repairs two
+# regressions of that release: webhooks to private networks and legacy signer pulls. No database
+# migration from 2.14.4 or 2.14.5. The tag stays explicit although the chart has the same one: a
+# release installed with image tags set keeps them in its values. Empty HARBOR_IMAGE_TAG = the
+# chart's appVersion; raise deliberately.
+HARBOR_CHART_VERSION="${HARBOR_CHART_VERSION:-1.18.6}"
+HARBOR_IMAGE_TAG="${HARBOR_IMAGE_TAG-v2.14.6}"
 HARBOR_IMAGE_COMPONENTS=(nginx portal core jobservice registry.registry registry.controller trivy database.internal redis.internal exporter)
 
 # The ingress certificate. cert-manager issues it into this secret (ingress-shim, from the
