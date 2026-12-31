@@ -25,6 +25,9 @@ set -euo pipefail
 #   CI_ENV              environment of the runner from Secrets: NAME=<secret>:<key>, separated by spaces. The Secrets
 #                       are copied from CI_SECRETS_NAMESPACE; every job of the pool can read them
 #   CI_ENV_VALUES       more environment, not secret: NAME=<value>, separated by spaces
+#   CI_BACKENDS         services in the cluster the jobs may reach, as pods: <namespace>/<name>:<port>, separated by
+#                       spaces; <name> is the pods' label app.kubernetes.io/name, <port> the pod's own port (not the
+#                       Service's). Everything else in the cluster stays closed (default: none)
 #   CI_SECRETS_NAMESPACE  default actions-runner-system
 #   CI_MAVEN_SETTINGS   true: ConfigMap maven-settings of that namespace at /root/.m2 (default false)
 #   CI_CACHE_DIR        cache on the node (default /var/lib/github-runner-cache/<env>); a rented server starts empty
@@ -155,6 +158,14 @@ load_pool() {
     [[ "$entry" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.+)$ ]] || die "CI_ENV_VALUES entries are NAME=<value>: ${entry%%=*}"
     ENV_J=$(jq -c --arg n "${BASH_REMATCH[1]}" --arg v "${BASH_REMATCH[2]}" '. + [{name: $n, value: $v}]' <<<"$ENV_J")
   done
+  BACKENDS_J='[]'
+  for entry in ${CI_BACKENDS:-}; do
+    if ! [[ "$entry" =~ ^([a-z0-9-]+)/([A-Za-z0-9._-]+):([1-9][0-9]{0,4})$ ]] || ((BASH_REMATCH[3] > 65535)); then
+      die "CI_BACKENDS entries are <namespace>/<name>:<port>: ${entry}"
+    fi
+    BACKENDS_J=$(jq -c --arg ns "${BASH_REMATCH[1]}" --arg n "${BASH_REMATCH[2]}" --argjson p "${BASH_REMATCH[3]}" \
+      '. + [{ns: $ns, name: $n, port: $p}]' <<<"$BACKENDS_J")
+  done
 }
 
 # Private ranges and every address of a node: the API server and the kubelets answer there. The environment's public
@@ -169,7 +180,7 @@ blocked_ranges() {
 
 # Namespace and network policies. No Secret here.
 render_manifest() {
-  jq -n --arg ns "$NS" --arg pool "$POOL" --argjson blocked "$(blocked_ranges)" '
+  jq -n --arg ns "$NS" --arg pool "$POOL" --argjson blocked "$(blocked_ranges)" --argjson backends "$BACKENDS_J" '
     {"app.kubernetes.io/managed-by": "infra-skills-ci-pool", "infra-skills/ci-runner-pool": $pool} as $l
     | def pods($name): {namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "kube-system"}},
         podSelector: {matchLabels: $name}};
@@ -178,10 +189,12 @@ render_manifest() {
         "pod-security.kubernetes.io/enforce": "privileged"})}},
       {apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy",
        metadata: {name: "ci-runners", namespace: $ns, labels: $l},
-       spec: {podSelector: {}, policyTypes: ["Ingress", "Egress"], ingress: [], egress: [
+       spec: {podSelector: {}, policyTypes: ["Ingress", "Egress"], ingress: [], egress: ([
          {to: [pods({"k8s-app": "kube-dns"})], ports: [{port: 53, protocol: "UDP"}, {port: 53, protocol: "TCP"}]},
-         {to: [pods({"app.kubernetes.io/name": "traefik"}), pods({"svccontroller.k3s.cattle.io/svcname": "traefik"})]},
-         {to: [{ipBlock: {cidr: "0.0.0.0/0", except: $blocked}}]}]}}]}'
+         {to: [pods({"app.kubernetes.io/name": "traefik"}), pods({"svccontroller.k3s.cattle.io/svcname": "traefik"})]}]
+         + ($backends | map({to: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": .ns}},
+             podSelector: {matchLabels: {"app.kubernetes.io/name": .name}}}], ports: [{port: .port, protocol: "TCP"}]}))
+         + [{to: [{ipBlock: {cidr: "0.0.0.0/0", except: $blocked}}]}])}}]}'
 }
 
 # The pod keeps the layout of the summerwind pool: the runner lives in /runner and works in /runner/_work, dockerd

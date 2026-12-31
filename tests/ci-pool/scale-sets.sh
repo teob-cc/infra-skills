@@ -29,6 +29,8 @@ check "plain environment keeps its value" q '.values.template.spec.containers[0]
 check "a runner group is passed on" q '.values.runnerGroup == "trusted"' "$WORK/fixed.json"
 check "maven settings are mounted when asked for" q '.values.template.spec.volumes | any(.name == "maven-settings")' "$WORK/fixed.json"
 check "no traffic into the runners" q '.manifest.items[1].spec | .ingress == [] and .podSelector == {}' "$WORK/acme.json"
+check "a pool without backends reaches only DNS, Traefik and the Internet" q '.manifest.items[1].spec.egress | length == 3 and (.[-1].to[0] | has("ipBlock"))' "$WORK/acme.json"
+check "a backend is opened by namespace, name and port, and nothing else" q '.manifest.items[1].spec.egress | length == 5 and .[2:4] == [["kafka", 19092], ["scylla", 9042] | {to: [{namespaceSelector: {matchLabels: {"kubernetes.io/metadata.name": "ci-backends"}}, podSelector: {matchLabels: {"app.kubernetes.io/name": .[0]}}}], ports: [{port: .[1], protocol: "TCP"}]}]' "$WORK/fixed.json"
 
 pool up fixed >/dev/null
 check "node addresses are blocked, the public one too" q 'select(.kind == "NetworkPolicy") | .spec.egress[-1].to[0].ipBlock.except | contains(["203.0.113.7/32", "10.0.0.0/8", "169.254.0.0/16"])' "$STUB_STATE/applied.jsonl"
@@ -74,5 +76,8 @@ bad 'CI_LABELS=""'; refuses "no labels" "CI_LABELS is empty" pool render bad
 bad 'CI_RUNNER_MEMORY_REQUEST=9G'; refuses "memory in another unit" "Memory must be written" pool render bad
 bad 'CI_ENV="TOKEN=abc"'; refuses "a value where a Secret belongs, without repeating it" "this one is not: TOKEN" pool render bad
 bad 'CI_BURST=yes'; refuses "burst is true or false" "CI_BURST must be" pool render bad
+bad 'CI_BACKENDS=ci-backends/kafka'; refuses "a backend without a port" "CI_BACKENDS entries are" pool render bad
+bad 'CI_BACKENDS=ci-backends/kafka:70000'; refuses "a port that does not exist" "CI_BACKENDS entries are" pool render bad
+bad 'CI_BACKENDS=kafka:19092'; refuses "a backend without a namespace" "CI_BACKENDS entries are" pool render bad
 refuses "an unknown pool" "No pool file" pool render nope
 finish
