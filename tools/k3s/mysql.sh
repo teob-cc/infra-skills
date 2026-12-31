@@ -1091,6 +1091,24 @@ plain_password() {
   [[ "$1" =~ ^[A-Za-z0-9+/=_.:@~-]+$ ]]
 }
 
+# exporter_login <pod>: tries the password on stdin for the MySQL user 'exporter'. Returns 0 when
+# MySQL accepts it, 1 on "access denied" (another password, or no such user), and 2, after an error,
+# when it cannot tell. The password is in no argument; of mysql's error only the number is shown.
+exporter_login() {
+  local out
+  # shellcheck disable=SC2016  # expanded by the pod's shell
+  out=$(kubectl -n "$NAMESPACE_MYSQL" exec -i "$1" -c mysql -- sh -c \
+    'IFS= read -r MYSQL_PWD && export MYSQL_PWD && exec mysql -uexporter -e "SELECT 1"' 2>&1 >/dev/null) && return 0
+  case "$out" in
+    *'ERROR 1045 '*) return 1 ;;
+    *'ERROR 1203 '*|*'ERROR 1226 '*) return 0 ;;   # its connections are used up: checked after the password
+  esac
+  [[ "$out" =~ ERROR\ [0-9]+ ]] && out="mysql: ${BASH_REMATCH[0]}" || out="no answer from mysql"
+  err "Could not find out whether the MySQL user 'exporter' has the password of its Secret (${out}); nothing was changed."
+  err "Re-run when MySQL answers. If it does answer, delete Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials to get a new password, and re-run."
+  return 2
+}
+
 deploy_mysql_exporter() {
   log "=== Phase 3: MySQL Exporter Deployment ==="
 
@@ -1104,20 +1122,25 @@ deploy_mysql_exporter() {
     return 0
   fi
 
-  local mysql_pod my_cnf_checksum
+  local mysql_pod mysql_host my_cnf_checksum
   mysql_pod=$(live_mysql_pod) || exit 1
   if [[ -z "$mysql_pod" ]]; then
     warn "No MySQL pod found - skipping exporter user creation"
     return 0
   fi
 
+  mysql_host=$(get_mysql_host) && [[ -n "$mysql_host" ]] || {
+    err "Could not tell the host name of the MySQL service; nothing was changed"
+    exit 1
+  }
+
   # The order is user, Secret, Deployment, and a failure stops there, so a rerun converges: with a
-  # Secret it sets the same password again, without one it sets and writes a new one.
+  # Secret the user gets that password unless it has it, without one both get a new one.
   # No xtrace from here to the restore below: it prints the password.
   provision::xtrace_off
   # The Secret's password when there is a Secret; a new one only when the API server says that there
   # is none. The name comes with the field, because a missing field reads as empty too.
-  local exporter_pass live_exporter
+  local exporter_pass live_exporter login=1 sql=""
   live_exporter=$(read_live "Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials" \
     -n "$NAMESPACE_MYSQL" get secret mysql-exporter-credentials \
     -o jsonpath='{.metadata.name}/{.data.MYSQL_PASSWORD}') || exit 1
@@ -1141,15 +1164,24 @@ deploy_mysql_exporter() {
       err "Delete the Secret to get a new password, and re-run."
       exit 1
     fi
+    login=0
+    printf '%s\n' "$exporter_pass" | exporter_login "$mysql_pod" || login=$?
+    [[ "$login" == 0 || "$login" == 1 ]] || exit 1
   else
-    exporter_pass=$(openssl rand -base64 16 | tr -d '\n')
+    # 16 bytes in base64. openssl or tr can fail after a part of it, or give nothing.
+    exporter_pass=$(openssl rand -base64 16 | tr -d '\n') && [[ "$exporter_pass" =~ ^[A-Za-z0-9+/]{22}==$ ]] || {
+      err "Could not generate a password for the MySQL user 'exporter'; nothing was changed"
+      exit 1
+    }
   fi
 
   # CREATE USER IF NOT EXISTS keeps the password of a user that is already there; ALTER USER makes
-  # it the Secret's. mysql's own error stays hidden: it can quote the SQL, which has the password.
+  # it the Secret's. Not when the user has it: a password history policy refuses the same one again.
+  # mysql's own error stays hidden: it can quote the SQL, which has the password.
+  [[ "$login" == 0 ]] || sql="CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; ALTER USER 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; "
   info "Creating mysqld-exporter user..."
   printf '%s\n' \
-    "CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; ALTER USER 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" 2>/dev/null || {
+    "${sql}GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" 2>/dev/null || {
     if [[ -z "$live_exporter" && "${MYSQL_READY:-false}" != "true" ]]; then
       # First install, MySQL still starting (create_mysql_instance lets the run go on to Adminer).
       warn "MySQL is not ready yet, so the exporter user could not be created - skipping mysqld-exporter deployment"
@@ -1168,7 +1200,7 @@ deploy_mysql_exporter() {
 [client]
 user=exporter
 password=${exporter_pass}
-host=$(get_mysql_host)
+host=${mysql_host}
 port=3306
 EOF
 )
