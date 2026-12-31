@@ -1,5 +1,6 @@
 # The part of GitHub's expression language that the workflows use, so that a test takes its values from
-# the workflow file and not from a copy: literals, contexts, ! == != && || ( ), format and contains.
+# the workflow file and not from a copy: literals, contexts, ! == != && || ( ), format, contains, and
+# success() and always() of a run in which nothing failed.
 # Anything else is an error, and so is an input that the workflow does not declare; another property
 # that is missing is null, as on GitHub.
 
@@ -30,6 +31,7 @@ def expr_call($name; $args):
     $args[1] as $item
     | if ($args[0] | type) == "array" then any($args[0][]; expr_equal(.; $item))
       else ($args[0] | expr_string | ascii_downcase) | contains($item | expr_string | ascii_downcase) end
+  elif ($name == "success" or $name == "always") and $args == [] then true
   else error("unknown function: " + $name) end;
 
 # Input: the tokens. Output: the value, and the tokens that are left.
@@ -84,3 +86,7 @@ def fill($context):
 # The value of an `if:`, which may stand without ${{ }}.
 def condition($context):
   gsub("^\\s*\\$\\{\\{|\\}\\}\\s*$"; "") | expr($context) | expr_truthy;
+
+# Input: a job or a step. Whether its `if:` lets it run. `if: false` is a boolean in YAML, not a text.
+def runs($context):
+  if has("if") then .if | tostring | condition($context) else true end;

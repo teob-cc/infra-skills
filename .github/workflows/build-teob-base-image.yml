@@ -109,6 +109,12 @@ jobs:
             echo "No base_domain input and no BASE_DOMAIN repository variable set" >&2
             exit 1
           fi
+          case "$HARBOR_REGISTRY" in
+            *$'\n'*|*$'\r'*)
+              # It would end the record in GITHUB_OUTPUT and start another one.
+              echo "ERROR: a line break in harbor_registry or base_domain" >&2
+              exit 1 ;;
+          esac
           echo "registry=${HARBOR_REGISTRY}" >> "$GITHUB_OUTPUT"
           echo "Using Harbor registry: ${HARBOR_REGISTRY}"
 
