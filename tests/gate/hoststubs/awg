@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for awg: the tunnel exists when $STUB_HOST/port does; "dump" prints $STUB_HOST/dump.
+set -uo pipefail
+printf 'awg %s\n' "$*" >> "${STUB_LOG:?}.host"
+case "${1:-}" in
+  show)
+    [[ -f "$STUB_HOST/port" ]] || exit 1
+    case "${3:-}" in
+      listen-port) cat "$STUB_HOST/port" ;;
+      dump) cat "$STUB_HOST/dump" 2>/dev/null || true ;;
+    esac ;;
+  --version) echo "awg stand-in" ;;
+esac

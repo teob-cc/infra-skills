@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Stand-in for ssh to the server: answers what ci-autoscaler.sh asks, and keeps what it installs in STUB_STATE/host.
+#   no-peers   present: the gate has none of the reserved peers
+set -euo pipefail
+st="${STUB_STATE:?}"
+echo "ssh ${*: -1}" | head -1 >>"${STUB_LOG:?}"
+bash -n <(printf '%s\n' "${*: -1}")
+case "${*: -1}" in
+  *"allowed-ips"*) [[ -f "$st/no-peers" ]] || for i in 0 1 2 3; do printf 'key%s\t10.90.0.5%s/32\n' "$i" "$i"; done ;;
+  *"tar "*) mkdir -p "$st/host"; tar -C "$st/host" -xf - ;;
+esac

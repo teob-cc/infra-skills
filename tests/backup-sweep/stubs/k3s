@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stand-in for k3s: one CloudNativePG volume, or a failed lookup with $STUB_K3S_FAIL.
+[[ -z "${STUB_K3S_FAIL:-}" ]] || exit 1
+echo "pvc-1_db_main-1"

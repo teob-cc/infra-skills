@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl. The cluster is files in STUB_STATE:
+#   legacy        how many runners the old pool wants      busy      how many it still has (one less per read)
+#   listener      present: the listener is Ready           ns        present: the pool's namespace exists
+#   controller    present: the scale-set controller is installed     no-crd    present: no old controller
+#   down          present: every read fails
+# Applied objects are appended to applied.jsonl. A call that is not listed fails.
+set -uo pipefail
+st="${STUB_STATE:?}"
+printf 'kubectl %s\n' "$*" >>"${STUB_LOG:?}"
+a=" $* "
+[[ "$a" == *" config current-context "* ]] && { echo stub-fake; exit 0; }
+[[ ! -f "$st/down" ]] || { echo "connection refused" >&2; exit 1; }
+b64() { printf '%s' "$1" | base64; }
+case "$a" in
+  *" get nodes -o json "*) echo '{"items":[{"status":{"addresses":[{"type":"InternalIP","address":"10.91.0.1"},{"type":"ExternalIP","address":"203.0.113.7"},{"type":"Hostname","address":"n"}]}}]}' ;;
+  *" get crd "*) [[ -f "$st/no-crd" ]] || echo crd/x ;;
+  *" get runnerdeployments.actions.summerwind.dev "*) jq -n --argjson r "$(cat "$st/legacy")" '{spec: {replicas: $r}}' ;;
+  *" get runners.actions.summerwind.dev "*)
+    n=$(cat "$st/busy"); jq -n --argjson n "$n" '{items: [range($n)]}'; ((n == 0)) || echo $((n - 1)) >"$st/busy" ;;
+  *" patch runnerdeployments.actions.summerwind.dev "*) printf '%s' "$*" | sed -E 's/.*"replicas":([0-9]+).*/\1/' >"$st/legacy" ;;
+  *" get deployment arc-gha-rs-controller "*) [[ -f "$st/controller" ]] ;;
+  *" get namespace "*) [[ -f "$st/ns" ]] ;;
+  *" delete namespace "*) rm -f "$st/ns" ;;
+  *" get secret harbor-robot-runner "*) jq -n --arg u "$(b64 robot)" --arg p "$(b64 stub-robot-password)" '{data: {username: $u, password: $p}}' ;;
+  *" get secret "*) jq -n --arg v "$(b64 stub-secret-value)" '{apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {uid: "x"}, data: {username: $v, password: $v}}' ;;
+  *" get configmap maven-settings "*) echo '{"apiVersion":"v1","kind":"ConfigMap","data":{"settings.xml":"<settings/>"}}' ;;
+  *" get pods -l actions.github.com/scale-set-name="*)
+    if [[ -f "$st/listener" ]]; then echo '{"items":[{"metadata":{"name":"x-listener"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}'; else echo '{"items":[]}'; fi ;;
+  *" apply "*) jq -c 'if .kind == "List" then .items[] else . end' >>"$st/applied.jsonl"; [[ "$a" == *dry-run* ]] || : >"$st/ns" ;;
+  *) echo "kubectl stub: unexpected: $*" >&2; exit 1 ;;
+esac

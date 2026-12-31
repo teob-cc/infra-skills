@@ -75,6 +75,8 @@ env:
 
 jobs:
   build-and-push:
+    # A push has no inputs. Skip it in repositories without a configured runner.
+    if: inputs.environment != '' || vars.RUNNER_ENVIRONMENT != ''
     runs-on:
       - self-hosted
       - ${{ inputs.environment || vars.RUNNER_ENVIRONMENT }}
@@ -130,9 +132,11 @@ jobs:
 
           TAGS="${IMAGE_REGISTRY}/${IMAGE_REPO}:${SHA_TAG},${IMAGE_REGISTRY}/${IMAGE_REPO}:${DATE_TAG},${IMAGE_REGISTRY}/${IMAGE_REPO}:latest"
 
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
-          echo "image=${IMAGE_REGISTRY}/${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
-          echo "date=$(date -u --iso-8601=seconds)" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags=${TAGS}"
+            echo "image=${IMAGE_REGISTRY}/${IMAGE_REPO}"
+            echo "date=$(date -u --iso-8601=seconds)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

@@ -1,0 +1,10 @@
+{"apiVersion":"v1","kind":"List","items":[
+  {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"namespace": "tools", "name": "pinned-deployment"}, "spec": {"template": {"spec": {"nodeName": "symbioen-1"}}}},
+  {"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": {"namespace": "tools", "name": "pinned-statefulset"}, "spec": {"template": {"spec": {"nodeName": "symbioen-1"}}}},
+  {"apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"namespace": "tools", "name": "pinned-daemonset"}, "spec": {"template": {"spec": {"nodeName": "symbioen-1"}}}},
+  {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"namespace": "tools", "name": "pinned-job"}, "spec": {"template": {"spec": {"nodeName": "symbioen-1"}}}},
+  {"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"namespace": "tools", "name": "pinned-cronjob"}, "spec": {"jobTemplate": {"spec": {"template": {"spec": {"nodeName": "symbioen-1"}}}}}},
+  {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"namespace": "default", "name": "pinned-to-later-node"}, "spec": {"template": {"spec": {"nodeName": "symbioen-2"}}}},
+  {"apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"namespace": "shared-agents", "name": "pinned-shared"}, "spec": {"template": {"spec": {"nodeName": "symbioen-1"}}}},
+  {"apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"namespace": "observability", "name": "node-exporter-pinned"}, "spec": {"template": {"spec": {"nodeName": "symbioen-1", "serviceAccountName": "prometheus-prometheus-node-exporter", "tolerations": [{"key": "infra-skills/tenant", "operator": "Exists", "effect": "NoExecute"}]}}}}
+]}
