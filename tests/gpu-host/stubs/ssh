@@ -17,7 +17,9 @@ holds22() { # holds22 <ports>[/<protocol>]
   return 1
 }
 matches() { # matches <rule without action> <interface> <networks the client is in>: it concerns SSH from there
-  local n; set -- "$1" "$2" "$3" $1
+  local n
+  # shellcheck disable=SC2086  # a rule is split into its words
+  set -- "$1" "$2" "$3" $1
   local on=$2 nets=$3; shift 3
   [[ "$1" != out ]] || return 1
   while [[ $# -gt 0 ]]; do

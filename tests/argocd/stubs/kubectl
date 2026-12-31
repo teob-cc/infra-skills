@@ -18,6 +18,7 @@
 #   STUB_APPLY_HANG    Secret | ConfigMap: the write takes a second ($STUB_STATE/hanging exists then)
 #   STUB_CHANGE        once | always: something else adds a client to Dex's ConfigMap just before
 #                      this script's first write, or before each
+#   STUB_CHANGE_DROP   a client id: that change deletes the Kubernetes Secret of this client as well
 #   STUB_RESTART_FAIL  1: Dex cannot be restarted
 #   STUB_NO_DEX        1: there is no Deployment of Dex
 #   STUB_ARGOCD_OIDC   the client secret in argocd-secret (default: the one in the Helm values)
@@ -42,6 +43,7 @@ write() { # write <apply|replace> <file>
   if [[ "$kind" == ConfigMap && -n "${STUB_CHANGE:-}" && ! ( "$STUB_CHANGE" == once && -e "$S/changed" ) ]]; then
     touch "$S/changed"
     N="other$(version)" yq -i '.staticClients += [{"id": strenv(N), "secret": "of-" + strenv(N)}]' "$S/dex-config.yaml"; bump
+    [[ -z "${STUB_CHANGE_DROP:-}" ]] || rm -f "$S/secrets/dex-client-$STUB_CHANGE_DROP"
   fi
   [[ "$kind" != "${STUB_APPLY_FAIL:-}" ]] || { echo "Error from server (Forbidden): $kind $name" >&2; exit 1; }
   [[ "$kind" != "${STUB_APPLY_HANG:-}" ]] || { touch "$S/hanging"; exec /bin/sleep 1; }

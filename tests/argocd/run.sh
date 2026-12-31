@@ -58,6 +58,7 @@ staticClients:
     name: Bare
     redirectURIs: [https://bare.fake.example.com/callback]
 Y
+  # shellcheck disable=SC2028  # the \n belongs to the JSON
   echo '{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "dex-config", "namespace": "sso", "labels": {"app": "dex"},
     "annotations": {"note": "keep"}}, "data": {"other.yaml": "keep\n"}}' >"$STUB_STATE/config-map.json"
   echo '{"kind": "Deployment", "metadata": {"name": "dex"}, "spec": {"template": {"metadata": {"labels": {"app": "dex"}}}}}' >"$STUB_STATE/dex.json"
@@ -188,6 +189,9 @@ for id in argocd bare app; do
   check "$id, changed once: Dex runs the result" loaded
 done
 check "a new secret is the same in every attempt: the Secret is written once" test "$(writes Secret/dex-client-app)" = 1
+fresh change-drop; STUB_CHANGE=once STUB_CHANGE_DROP=app check "changed once, and the new Secret is gone: runs" register app "$NEW"
+check "changed once, and the new Secret is gone: written again with the same value, the same everywhere" bash -c '[[ "$1 $2 $3" == "2 1 yes" ]]' _ \
+  "$(writes Secret/dex-client-app)" "$(yq -N 'select(.kind == "Secret") | .data.secret' "$STUB_LOG.applied" | sort -u | grep -c .)" "$(in_step app && echo yes)"
 fresh change-always; STUB_CHANGE=always check "changed before every write: an error" refused app "$NEW"
 check "changed before every write: stops after five attempts, and says why" \
   bash -c '[[ "$1" == 5 ]] && grep -q "kept changing" "$2"' _ "$(writes ConfigMap/dex-config)" "$WORK/reg.err"
@@ -220,7 +224,9 @@ check "another client: runs" register app "$NEW"
 check "another client: those newlines are kept" test "$(dex argocd '.secret | length')" = 7
 for c in 'newline|with-newline\n' 'NUL|with\0nul' 'bytes|\xff\xfe'; do
   for id in bare argocd app; do
-    fresh "k8s-${c%%|*}-$id"; printf "${c#*|}" >"$STUB_STATE/secrets/dex-client-$id"; cp "$STUB_STATE/secrets/dex-client-$id" "$WORK/bytes"; keep
+    fresh "k8s-${c%%|*}-$id"
+    # shellcheck disable=SC2059  # the format is the test case, with its escapes
+    printf "${c#*|}" >"$STUB_STATE/secrets/dex-client-$id"; cp "$STUB_STATE/secrets/dex-client-$id" "$WORK/bytes"; keep
     check "Kubernetes Secret with ${c%%|*}, client $id: an error" refused "$id" "$NEW"
     check "Kubernetes Secret with ${c%%|*}, client $id: nothing written, the Secret as it was" \
       bash -c '"$1" && cmp "$2" "$3"' _ "$(untouched && echo true || echo false)" "$WORK/bytes" "$STUB_STATE/secrets/dex-client-$id"
