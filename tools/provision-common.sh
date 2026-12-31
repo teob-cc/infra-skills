@@ -2223,7 +2223,9 @@ provision::nodeport_guard_check() {
 # Managed by infra-skills (provision::nodeport_guard_check). Usage: infra-nodeport-guard-check [interfaces|load]
 # Succeeds only when new connections to the Kubernetes NodePorts are dropped on every public interface this host
 # has now. k3s does not start while it fails. With "interfaces" it prints those interfaces and checks no rules.
-# With "load" it first loads the rules of /etc/infra-nodeport-guard.nft, unless the loaded ones pass.
+# With "load" it first loads the rules of /etc/infra-nodeport-guard.nft, but only when none are loaded or the loaded
+# ones are wrong. It exits 0 when they are right, 3 when they are wrong and 1 when it cannot tell; for all who call
+# it, only 0 is good.
 # The way back: NodePorts in .claude/skills/provision/SKILL.md of infra-skills.
 NODEPORT_GUARD_CHECK_HEAD
   printf "public_interfaces='%s'\n" "$1" || return 1
@@ -2232,23 +2234,26 @@ set -uf -o pipefail
 export LC_ALL=C
 say() { echo "[nodeport-guard] $*" >&2; }
 fail() { say "ERROR: $*"; exit 1; }
+wrong() { say "ERROR: $*"; exit 3; }
 user=$(id -u) && [ "$user" = 0 ] || fail "must run as root"
 
 # 0. "load", for the guard's unit: loaded rules that pass stay as they are, because the file may be older than they
-#    are. Any others are replaced by the file's, and then the check decides. No rules yet is normal at boot.
+#    are. Wrong ones are replaced by the file's, and then the check decides. No rules yet is normal at boot.
 if [ "${1:-}" = load ]; then
   rules=/etc/infra-nodeport-guard.nft
-  if said=$("$0" 2>&1); then
+  judged=0
+  said=$("$0" 2>&1) || judged=$?
+  if [ "$judged" = 0 ]; then
     printf '%s\n' "$said" >&2
     exit 0
   fi
   tables=$(nft list tables inet 2>&1) || fail "the loaded tables cannot be read: $tables"
   if [[ $'\n'"$tables"$'\n' != *$'\ntable inet infra_nodeports\n'* ]]; then
     say "No rules are loaded yet. Loading $rules"
-  elif "$0" interfaces >/dev/null 2>&1; then
+  elif [ "$judged" = 3 ]; then
     say "The loaded rules do not pass (${said#*ERROR: }). Loading $rules"
   else
-    # Nobody can tell now whether the loaded rules are right, so the file does not replace them either.
+    # Something could not be read, so nobody can tell whether the loaded rules are right: they stay.
     printf '%s\n' "$said" >&2
     exit 1
   fi
@@ -2320,7 +2325,7 @@ if [ "${1:-}" = interfaces ]; then
 fi
 
 # 2. The loaded table, line by line: the guard's chain and its one rule, and nothing else.
-loaded=$(nft list table inet infra_nodeports 2>&1) || fail "the rules are not loaded: $loaded"
+loaded=$(nft list table inet infra_nodeports 2>&1) || fail "the rules are not loaded, or cannot be read: $loaded"
 part=0
 rule=""
 while IFS= read -r line; do
@@ -2333,18 +2338,18 @@ while IFS= read -r line; do
     "2:type filter hook prerouting priority -150; policy accept;") ;;
     "3:iifname "*) rule=$line ;;
     "4:}" | "5:}") ;;
-    *) fail "the loaded table is not the guard's; unexpected: $line" ;;
+    *) wrong "the loaded table is not the guard's; unexpected: $line" ;;
   esac
   part=$((part + 1))
 done <<<"$loaded"
-[ "$part" = 6 ] || fail "the loaded table is not complete: $loaded"
+[ "$part" = 6 ] || wrong "the loaded table is not complete: $loaded"
 # nft lists a set of one without braces, and protocols as numbers where it knows no names. A name is what the
 # installer accepts, in quotes of its own: "eth0,eth1" is one name, and no interface has it.
 name='"[A-Za-z0-9._-]+"'
 protocol='(tcp|udp|sctp|6|17|132)'
 form="^iifname ($name|\{ $name(, $name)* \}) ct state new meta l4proto \{ ($protocol(, $protocol)*) \}"
 form="$form th dport 30000-32767 counter packets [0-9]+ bytes [0-9]+ drop\$"
-[[ "$rule" =~ $form ]] || fail "the loaded rule is not the guard's: $rule"
+[[ "$rule" =~ $form ]] || wrong "the loaded rule is not the guard's: $rule"
 names=${BASH_REMATCH[1]}
 protocols=${BASH_REMATCH[3]}
 closed=""
@@ -2357,13 +2362,13 @@ done
 for dev in $wanted; do
   case "$closed " in
     *" $dev "*) ;;
-    *) fail "the loaded rule closes the range on:$closed; wanted: $(echo $wanted)" ;;
+    *) wrong "the loaded rule closes the range on:$closed; wanted: $(echo $wanted)" ;;
   esac
 done
 for protocol in tcp udp sctp; do
   case "$covered " in
     *" $protocol "*) ;;
-    *) fail "the loaded rule covers these protocols only:$covered" ;;
+    *) wrong "the loaded rule covers these protocols only:$covered" ;;
   esac
 done
 for dev in $closed; do
@@ -2412,6 +2417,8 @@ provision::postinstall_state() {
 # Usage: provision::require_postinstall <host> <ssh command and options...>
 provision::require_postinstall() {
   local host="$1" state tries=0 pause; shift
+  # Not "this command": with --wipe it would reinstall the server, and --confirm-server-name answers the question.
+  local again="run the provisioner again, without --wipe and --confirm-server-name."
   while :; do
     state="$(provision::postinstall_state "$host" "$@")"
     tries=$((tries + 1)) pause=5
@@ -2434,8 +2441,8 @@ provision::require_postinstall() {
       return 0 ;;
     incomplete)
       provision::error "The postinstall did not complete on $host (see its output above): the server is NOT provisioned."
-      provision::error "Fix the cause and run this command again: it continues at the step that failed. When SSH is"
-      provision::error "open over Tailscale only by then, run on the host: sudo bash /root/postinstall.sh (or /tmp/postinstall.sh)" ;;
+      provision::error "Fix the cause, then $again It continues at the step that failed."
+      provision::error "When SSH is open over Tailscale only by then, run on the host: sudo bash /root/postinstall.sh (or /tmp/postinstall.sh)" ;;
     unguarded)
       provision::error "The NodePort guard does not hold on $host: ports 30000-32767 may answer on its public address, now or"
       provision::error "after a reboot, and k3s may not start there. The reason, on the host:"
@@ -2443,10 +2450,10 @@ provision::require_postinstall() {
       provision::error "Rules gone or unit disabled:"
       provision::error "  sudo systemctl enable infra-nodeport-guard; sudo systemctl reload-or-restart infra-nodeport-guard"
       provision::error "Interfaces changed or a file gone: install the guard again (NodePorts in"
-      provision::error ".claude/skills/provision/SKILL.md). Then run this command again." ;;
+      provision::error ".claude/skills/provision/SKILL.md). Then $again" ;;
     *)
       provision::error "$host does not answer over SSH, so nobody can tell whether its postinstall completed: NOT counted as provisioned."
-      provision::error "Run this command again when the host can be reached." ;;
+      provision::error "When the host can be reached, $again" ;;
   esac
   return 1
 }

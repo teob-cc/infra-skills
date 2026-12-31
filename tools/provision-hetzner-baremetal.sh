@@ -2311,12 +2311,12 @@ if $DEFAULT_RUN_ALL; then
               REMOTE_STATE="installed"
             else
               err "SSH answers on ${HOSTNAME}, but neither root nor admin can log in: its state is unknown, NOT counted as provisioned."
-              err "Check the SSH key and the Tailscale connection, then run this again. --wipe reinstalls the server and erases it."
+              err "Check the SSH key and the Tailscale connection, then run this again, without --wipe: that reinstalls the server and erases it."
               exit 1
             fi
           else
             err "SSH answers on ${HOSTNAME}, but neither root nor admin can log in: its state is unknown, NOT counted as provisioned."
-            err "Check the SSH key and the Tailscale connection, then run this again. --wipe reinstalls the server and erases it."
+            err "Check the SSH key and the Tailscale connection, then run this again, without --wipe: that reinstalls the server and erases it."
             exit 1
           fi
         fi
@@ -3060,21 +3060,31 @@ if $RUN_FOLLOWUP; then
   fi
 fi
 
+# Ends the run: without the kubeconfig the environment cannot be used from here.
+# Usage: kubeconfig_not_fetched <ssh host> <reason>
+function kubeconfig_not_fetched(){
+  err "The kubeconfig was NOT fetched: $2. ${ENV_DIR}/kubeconfig.yaml is missing, old or incomplete."
+  err "See how k3s is doing: ssh -p ${SSH_PORT_FINAL} admin@$1 sudo systemctl status k3s"
+  err "Then run: tools/provision-hetzner-baremetal.sh ${ENV_NAME}"
+  exit 1
+}
+
 # Fetch kubeconfig from remote and write local per-env file and try to merge into ~/.kube/config
 function fetch_kubeconfig(){
   local host="${1:-${HOSTNAME}}" env_name="${ENV_NAME}"
   local tailscale_ip="${2:-${TAILSCALE_IP}}"
   local out_dir="${ENV_DIR}"
   mkdir -p "${out_dir}" 2>/dev/null || true
-  # Try to read remote kubeconfig via admin with sudo
-  set +e
-  KCFG_CONTENT=$(ssh -p ${SSH_PORT_FINAL} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null)
-  rc=$?
-  set -e
-  if [[ $rc -ne 0 || -z "${KCFG_CONTENT}" ]]; then
-    warn "Could not read remote kubeconfig /etc/rancher/k3s/k3s.yaml yet. Skipping extraction for now."
-    return 0
-  fi
+  # Read the remote kubeconfig via admin with sudo
+  # On a first run k3s may still be starting, so ask 24 times, 5 seconds apart.
+  local tries=0
+  until KCFG_CONTENT=$(ssh -p ${SSH_PORT_FINAL} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null) \
+    && [[ -n "${KCFG_CONTENT}" ]]; do
+    tries=$((tries + 1))
+    [[ $tries -lt 24 ]] || kubeconfig_not_fetched "${host}" "/etc/rancher/k3s/k3s.yaml on ${host} cannot be read or is empty"
+    [[ $tries -gt 1 ]] || info "Waiting for the kubeconfig of k3s on ${host} ..."
+    sleep 5
+  done
   # Adjust server to use Tailscale IP (if available) or HOSTNAME, and rename context/user/cluster names to env
   local api_server_host="${HOSTNAME}"
   if [[ -n "${tailscale_ip}" ]]; then
@@ -3093,8 +3103,8 @@ function fetch_kubeconfig(){
       /^[[:space:]]*current-context:/ { print "current-context: " env; next }
       { print }
     ')
-  ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" )
-  chmod 600 "${out_dir}/kubeconfig.yaml"
+  ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" ) && chmod 600 "${out_dir}/kubeconfig.yaml" \
+    || kubeconfig_not_fetched "${host}" "${out_dir}/kubeconfig.yaml cannot be written"
   ok "Wrote kubeconfig to ${out_dir}/kubeconfig.yaml (context: ${env_name}, server: https://${api_server_host}:6443)"
   # The plaintext is git-ignored; commit the encrypted copy so another checkout can restore it.
   "${REPO_ROOT}/tools/sops/kubeconfig.sh" save "${ENV_NAME}" \

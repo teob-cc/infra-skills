@@ -176,7 +176,8 @@ Every postinstall sets these on a new host:
 - **NodePorts** 30000-32767 (TCP, UDP, SCTP) are closed on the public interfaces, by an nftables table and a
   systemd unit of their own, `infra-nodeport-guard`. This happens before Tailscale and k3s are installed, and
   the postinstall stops there when it fails: no completion marker, no reboot, SSH open as before, and the
-  provisioner exits 1. Fix the cause it names and run the same command again. k3s starts only while the
+  provisioner exits 1. Fix the cause it names and run the provisioner again, without `--wipe` and
+  `--confirm-server-name`: `--wipe` reinstalls the server and erases it. k3s starts only while the
   guard's check passes, at every boot and every restart ("When the NodePort guard fails" below). Public interfaces are
   those with a default route and a public address. When that is ambiguous (a default route on an interface with only private
   addresses behind NAT, for one) it refuses; name them then in env.properties: `PUBLIC_INTERFACES="eth0 eth1"`.
@@ -270,9 +271,9 @@ agent) stays down; SSH, Tailscale and the network do not wait for it. systemd tr
 comes up by itself after the repair:
 
 - the rules are gone or changed: `sudo systemctl reload-or-restart infra-nodeport-guard`. It loads
-  `/etc/infra-nodeport-guard.nft` only when the loaded rules do not pass the check, and then checks again; rules that
-  pass stay as they are, also when the file is older than they are. A plain `systemctl start` does nothing while the
-  unit counts as active;
+  `/etc/infra-nodeport-guard.nft` only when none are loaded or the loaded ones are wrong, and then checks again; rules
+  that pass stay as they are, and so do rules that cannot be judged because something could not be read. A plain
+  `systemctl start` does nothing while the unit counts as active;
 - the check passes, but a provisioner says that the guard does not hold: the unit is disabled, so the rules would not
   come back after a reboot. `systemctl is-enabled infra-nodeport-guard` says so, and
   `sudo systemctl enable infra-nodeport-guard` repairs it;
@@ -287,8 +288,10 @@ is restarted and held back, the pods and port redirects of the earlier k3s stay 
 
 The provisioners ask the server the same question over SSH at the end of every run, on a finished server too. So a
 finished server that does not answer over SSH, or whose admin login fails, now ends the run with exit 1, also when root
-still answers: without admin no worker is joined and no kubeconfig is fetched, and the last lines say which. After a
-reboot they ask for up to 3 minutes, because SSH answers before the guard's unit has run.
+still answers: without admin no worker is joined and no kubeconfig is fetched, and the last lines say which. A kubeconfig
+that cannot be read there or written here ends it with exit 1 too. After a reboot they ask for up to 3 minutes, because
+SSH answers before the guard's unit has run. On Hetzner Cloud a rerun finds a finished server over Tailscale, also with
+public SSH closed; it takes a device of that name only when the instance id on the host is the server's id.
 
 Tests: `tests/host-hardening/run.sh` (no server needed) and `tests/host-hardening/live.sh` (the guard with a real nft and
 systemd, in a Docker container without network).

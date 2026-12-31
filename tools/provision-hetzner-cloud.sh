@@ -1249,6 +1249,20 @@ function tailscale::get_device_ip(){
   tailscale::devices "$1" | jq -r '.addresses[]? | select(test("^100\\."))' | head -1
 }
 
+# Prints the Tailscale address on which admin can log in to this server, the one with HCLOUD_SERVER_ID. The name alone
+# does not tell: a device of an earlier server with the same name can still be listed, and can even answer. On Hetzner
+# Cloud the instance id that cloud-init keeps on the host is the id of the server.
+function tailscale::this_server(){
+  local ip id
+  for ip in $(tailscale::devices "${HOSTNAME}" | jq -r '.addresses[]? | select(test("^100\\."))'); do
+    id=$(ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${ip}" 'sudo cat /var/lib/cloud/data/instance-id' 2>/dev/null </dev/null) || continue
+    [[ -n "$id" && "$id" == "${HCLOUD_SERVER_ID:-}" ]] || continue
+    echo "$ip"
+    return 0
+  done
+  return 1
+}
+
 function tailscale::delete_device(){
   local device_id="$1"
   info "Deleting Tailscale device ${device_id}..."
@@ -2359,20 +2373,29 @@ POSTINSTALL_EOF
 # Kubeconfig extraction
 # ============================================================================
 
+# Ends the run: without the kubeconfig the environment cannot be used from here.
+# Usage: kubeconfig_not_fetched <ssh host> <reason>
+function kubeconfig_not_fetched(){
+  err "The kubeconfig was NOT fetched: $2. ${ENV_DIR}/kubeconfig.yaml is missing, old or incomplete."
+  err "See how k3s is doing: ssh -p ${SSH_PORT} admin@$1 sudo systemctl status k3s"
+  err "Then run: tools/provision-hetzner-cloud.sh ${ENV_NAME} --provision-only"
+  exit 1
+}
+
 function fetch_kubeconfig(){
   local host="${1:-${HOSTNAME}}" tailscale_ip="${2:-}"
   local out_dir="${ENV_DIR}"
   mkdir -p "${out_dir}" 2>/dev/null || true
 
-  set +e
-  KCFG_CONTENT=$(ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null)
-  rc=$?
-  set -e
-
-  if [[ $rc -ne 0 || -z "${KCFG_CONTENT}" ]]; then
-    warn "Could not read remote kubeconfig yet. Skipping."
-    return 0
-  fi
+  # On a first run k3s may still be starting, so ask 24 times, 5 seconds apart.
+  local tries=0
+  until KCFG_CONTENT=$(ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null) \
+    && [[ -n "${KCFG_CONTENT}" ]]; do
+    tries=$((tries + 1))
+    [[ $tries -lt 24 ]] || kubeconfig_not_fetched "${host}" "/etc/rancher/k3s/k3s.yaml on ${host} cannot be read or is empty"
+    [[ $tries -gt 1 ]] || info "Waiting for the kubeconfig of k3s on ${host} ..."
+    sleep 5
+  done
 
   local api_server_host="${HOSTNAME}"
   if [[ -n "${tailscale_ip}" ]]; then
@@ -2392,8 +2415,8 @@ function fetch_kubeconfig(){
       /^[[:space:]]*current-context:/ { print "current-context: " env; next }
       { print }
     ')
-  ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" )
-  chmod 600 "${out_dir}/kubeconfig.yaml"
+  ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" ) && chmod 600 "${out_dir}/kubeconfig.yaml" \
+    || kubeconfig_not_fetched "${host}" "${out_dir}/kubeconfig.yaml cannot be written"
   ok "Wrote kubeconfig to ${out_dir}/kubeconfig.yaml (context: ${ENV_NAME}, server: https://${api_server_host}:6443)"
   # The plaintext is git-ignored; commit the encrypted copy so another checkout can restore it.
   "${REPO_ROOT}/tools/sops/kubeconfig.sh" save "${ENV_NAME}" \
@@ -3535,37 +3558,48 @@ if $PROVISION_SERVER; then
     fi
   fi
 
-  # Wait for cloud-init to finish and SSH to be ready
+  # Wait for SSH. A finished server may answer over Tailscale only, so look there too. An unfinished one is set up over
+  # its public address: the setup starts by deleting the Tailscale devices of this name.
   cleanup_known_hosts
-  info "Waiting for SSH to become available on ${EXTERNAL_IP}..."
-  if ! wait_for_ssh "${EXTERNAL_IP}" ${SSH_PORT} 120; then
-    err "SSH did not become available on ${EXTERNAL_IP}:${SSH_PORT}"
-    exit 1
-  fi
-
-  # Wait for cloud-init to complete
-  info "Waiting for cloud-init to finish..."
-  for i in {1..60}; do
-    if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'cloud-init status --wait' >/dev/null 2>&1; then
-      ok "cloud-init completed"
+  POSTINSTALL_DONE=false
+  TAILSCALE_IP=""
+  SSH_HOST="${EXTERNAL_IP}"
+  info "Waiting for SSH to become available on ${EXTERNAL_IP}, or over Tailscale when the server is finished..."
+  for round in {1..20}; do
+    if ! $SKIP_TAILSCALE && tailscale::read_api_token 2>/dev/null && TS_FOUND=$(tailscale::this_server) \
+      && ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${TS_FOUND}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null; then
+      POSTINSTALL_DONE=true
+      TAILSCALE_IP="${TS_FOUND}"
+      SSH_HOST="${TS_FOUND}"
+      ok "Postinstall already applied; skipping. Using Tailscale IP for SSH: ${TAILSCALE_IP}"
       break
     fi
-    # Alternative check
-    if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'test -f /var/lib/cloud/instance/boot-finished' 2>/dev/null; then
-      ok "cloud-init completed (boot-finished marker found)"
-      break
+    ! wait_for_ssh "${EXTERNAL_IP}" ${SSH_PORT} 6 || break
+    if [[ $round -eq 20 ]]; then
+      err "SSH did not become available on ${EXTERNAL_IP}:${SSH_PORT}"
+      exit 1
     fi
-    sleep 5
   done
 
-  # Check if postinstall already done
-  POSTINSTALL_DONE=false
-  if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'test -f /etc/infra-postinstall.done' 2>/dev/null; then
-    POSTINSTALL_DONE=true
-    info "Postinstall already applied; skipping."
-  fi
   if [[ "$POSTINSTALL_DONE" == "false" ]]; then
-    if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${EXTERNAL_IP}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null; then
+    # Wait for cloud-init to complete
+    info "Waiting for cloud-init to finish..."
+    for i in {1..60}; do
+      if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'cloud-init status --wait' >/dev/null 2>&1; then
+        ok "cloud-init completed"
+        break
+      fi
+      # Alternative check
+      if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'test -f /var/lib/cloud/instance/boot-finished' 2>/dev/null; then
+        ok "cloud-init completed (boot-finished marker found)"
+        break
+      fi
+      sleep 5
+    done
+
+    # Check if postinstall already done
+    if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'test -f /etc/infra-postinstall.done' 2>/dev/null \
+      || ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${EXTERNAL_IP}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null; then
       POSTINSTALL_DONE=true
       info "Postinstall already applied; skipping."
     fi
@@ -3635,24 +3669,19 @@ if $PROVISION_SERVER; then
   fi
 
   # After reboot, detect Tailscale IP
-  TAILSCALE_IP=""
-  SSH_HOST="${EXTERNAL_IP}"
-  if ! $SKIP_TAILSCALE && tailscale::read_api_token 2>/dev/null; then
+  if ! $SKIP_TAILSCALE && [[ -z "$TAILSCALE_IP" ]] && tailscale::read_api_token 2>/dev/null; then
     info "Detecting Tailscale IP after reboot..."
-    for i in {1..12}; do
-      TAILSCALE_IP=$(tailscale::get_device_ip "${HOSTNAME}" 2>/dev/null || true)
-      if [[ -n "$TAILSCALE_IP" ]]; then
-        ok "Detected Tailscale IP: ${TAILSCALE_IP}"
+    for i in {1..72}; do
+      if TAILSCALE_IP=$(tailscale::this_server); then
+        SSH_HOST="${TAILSCALE_IP}"
+        ok "Using Tailscale IP for SSH: ${TAILSCALE_IP}"
         break
       fi
+      # One minute for a device of this name to appear; then the server has the rest of the time to answer there.
+      if [[ $i -ge 12 && -z "$(tailscale::get_device_ip "${HOSTNAME}" 2>/dev/null || true)" ]]; then break; fi
       sleep 5
     done
-    if [[ -n "$TAILSCALE_IP" ]]; then
-      if wait_for_ssh "${TAILSCALE_IP}" ${SSH_PORT} 60 2>/dev/null; then
-        SSH_HOST="${TAILSCALE_IP}"
-        ok "Using Tailscale IP for SSH"
-      fi
-    fi
+    [[ -n "$TAILSCALE_IP" ]] || warn "No Tailscale device named ${HOSTNAME} answers as this server; going on with ${SSH_HOST}"
   fi
 
   # Wait for admin SSH
