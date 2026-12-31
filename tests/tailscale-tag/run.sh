@@ -456,6 +456,8 @@ serverkey() { # <script> <tag> <mint: ok|deny> <xtrace: true|false> [notoken] ->
     VLAN_IP=192.168.100.1/24; EXTERNAL_IP=192.0.2.10; WORKER_MODE=false; PRIVATE_IP_ADDR=10.0.0.2; NODE_ROLE=server
     UFW_ALLOW_MINECRAFT=false; UFW_ALLOW_WG1=false; K3S_AUDIT_LOG=false
     tailscale::get_tailnet(){ echo -; }
+    # A server without Tailscale: earlier devices of its name go, and it needs a key.
+    ssh(){ echo absent; }; SSH_PORT=22 ACTIVE_SSH_PORT=22 SSH_OPTS=(-o BatchMode=yes) PROVISION_USER=root PROVISION_HOST=192.0.2.10
     POSTINSTALL_CONTENT="authkey=@TAILSCALE_AUTHKEY@ tag=@TAILSCALE_TAG@"
     eval "$(cat)"
     # bare metal reads the API key in its pre-flight; the cloud block reads it itself
