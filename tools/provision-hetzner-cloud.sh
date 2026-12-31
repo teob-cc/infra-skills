@@ -52,6 +52,8 @@
 #   TAILSCALE_TAG=tag:env-<env>      # the device's tailnet tag (auth key + --advertise-tags);
 #                                    #   unset: the device joins untagged (user-owned), with a warning
 #   K3S_AUDIT_LOG=true               # optional: the Kubernetes API audit log, about 1 GB at most (off by default)
+#   PUBLIC_INTERFACES=eth0           # optional, in any mode: the interfaces on which the NodePort range is closed;
+#                                    #   default: those with a default route and a public address
 #   # Optional: private worker mode
 #   # MASTER_PRIVATE_IP=10.0.0.1
 #   # MASTER_HOSTNAME=master.example.domain.tld
@@ -455,6 +457,7 @@ if $SCOPE_MODE; then
     SCOPE_PRIVATE_IP=$(scope::node_ip "$SCOPE_NETWORK_RANGE" "$SCOPE_INDEX")
     if ! $DESTROY; then
       SCOPE_NODE_ENV_SOURCE=$(scope::write_node_env "$ENV_FILE") || exit 1
+      unset PUBLIC_INTERFACES  # from the file only, like the keys of the other modes below
       # shellcheck disable=SC1090
       source "$SCOPE_NODE_ENV_SOURCE"
       $DRY_RUN && rm -f "$SCOPE_NODE_ENV_SOURCE"
@@ -478,10 +481,12 @@ else
   # bash sets HOSTNAME to the local machine's name; a tenant worker's env.properties need not set it.
   $TENANT_MODE && unset HOSTNAME
   # The tailnet tag, the tenant and the audit switch come from this file only, never from the operator's shell.
-  unset TAILSCALE_TAG TENANT K3S_AUDIT_LOG
+  unset TAILSCALE_TAG TENANT K3S_AUDIT_LOG PUBLIC_INTERFACES
   # shellcheck disable=SC1090
   source "${ENV_FILE}"
 fi
+# Names of interfaces, checked now rather than on a server that has been created.
+$DESTROY || provision::nodeport_guard_script "${PUBLIC_INTERFACES:-}" >/dev/null || exit 1
 
 if $SCOPE_MODE; then
   :  # set up above
@@ -1761,6 +1766,21 @@ APT_TIMEOUT_EOF
   mark_step "02b-apt-daily-timeout"
 fi
 
+# Step 2c: Close the NodePort range on the public interfaces. UFW cannot: Kubernetes redirects those ports before
+# UFW sees them. The text comes from provision::nodeport_guard_script.
+# It runs before Tailscale and k3s and stops the postinstall when it fails: until then there are no NodePorts, SSH
+# is open as it was, and no completion marker is written, so the next run starts here again. It is not skipped
+# when it has run before: it replaces its rules in one step.
+echo "[postinstall] Closing the NodePort range on the public interfaces"
+if (
+@NODEPORT_GUARD@
+); then
+  mark_step "02c-nodeport-guard"
+else
+  echo "[postinstall] ERROR: the NodePort range is not closed (see [nodeport-guard] above). Stopped; nothing after this step has run."
+  exit 1
+fi
+
 # Step 3: Configure locales
 if skip_if_done "03-configure-locales" "Locale configuration"; then
   :
@@ -2267,18 +2287,6 @@ else
   mark_step "15-ufw-enable"
 fi
 
-# Step 15a: Close the NodePort range on the uplink. UFW cannot: Kubernetes redirects those ports before
-# UFW sees them. The text comes from provision::nodeport_guard_script.
-if skip_if_done "15a-nodeport-guard" "NodePort range closed on the uplink"; then
-  :
-elif (
-@NODEPORT_GUARD@
-); then
-  mark_step "15a-nodeport-guard"
-else
-  echo "[postinstall] WARNING: NodePorts answer on the public address (see [nodeport-guard] above)"
-fi
-
 # Step 16: SSH hardening - disable root login, password login and X11 forwarding
 if skip_if_done "16-ssh-hardening" "SSH hardening (keys only, no root login)"; then
   :
@@ -2314,6 +2322,13 @@ SSHD_EOF
 fi
 
 # Step 17: Mark completion and reboot
+# Never complete while NodePorts may be open (step 2c): no marker, no reboot, and the next run repeats step 2c.
+if ! is_step_done "02c-nodeport-guard" || ! systemctl is-active --quiet infra-nodeport-guard.service \
+  || ! nft list table inet infra_nodeports >/dev/null 2>&1; then
+  echo "[postinstall] ERROR: the NodePort range is not closed (systemctl status infra-nodeport-guard). Not marked as complete."
+  echo "[postinstall] Fix the cause, then run this script again on the host, as root: bash $0"
+  exit 1
+fi
 echo "[postinstall] Postinstall completion summary:"
 echo "[postinstall] ============================================"
 ls -1 "$MARKER_DIR" | sed 's/^/[postinstall]   ✓ /'
@@ -2725,7 +2740,7 @@ function tenant::provision(){
     local sshd_hardening nodeport_guard
     sshd_hardening=$(provision::sshd_hardening_script admin) || return 1
     content=${content//@SSHD_HARDENING@/"${sshd_hardening}"}
-    nodeport_guard=$(provision::nodeport_guard_script) || return 1
+    nodeport_guard=$(provision::nodeport_guard_script "${PUBLIC_INTERFACES:-}") || return 1
     content=${content//@NODEPORT_GUARD@/"${nodeport_guard}"}
     info "Running postinstall on ${NODE_NAME} (reboots at the end)..."
     if $DRY_RUN; then
@@ -2745,6 +2760,7 @@ function tenant::provision(){
       ok "Postinstall complete"
     fi
   fi
+  $DRY_RUN || provision::require_postinstall "${TAILSCALE_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || return 1
   tenant::verify "${TAILSCALE_IP}"
 }
 
@@ -3576,7 +3592,7 @@ if $PROVISION_SERVER; then
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_AUDIT_FILES@/"${K3S_AUDIT_FILES}"}
     SSHD_HARDENING=$(provision::sshd_hardening_script admin) || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@SSHD_HARDENING@/"${SSHD_HARDENING}"}
-    NODEPORT_GUARD=$(provision::nodeport_guard_script) || exit 1
+    NODEPORT_GUARD=$(provision::nodeport_guard_script "${PUBLIC_INTERFACES:-}") || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@NODEPORT_GUARD@/"${NODEPORT_GUARD}"}
     unset TAILSCALE_AUTHKEY
     provision::xtrace_restore
@@ -3584,8 +3600,12 @@ if $PROVISION_SERVER; then
     # Upload and execute
     info "Uploading and running postinstall script..."
     ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "cat >/root/postinstall.sh && chmod +x /root/postinstall.sh" <<< "$POSTINSTALL_CONTENT"
+    # No final marker: it stopped on the way, and there is no reboot to wait for. Anything else is judged after it.
     if ! ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "export TERM=xterm; /bin/bash /root/postinstall.sh"; then
-      warn "Postinstall script failed, but continuing..."
+      POSTINSTALL_STATE=$(provision::postinstall_state "${EXTERNAL_IP}" ssh -p ${SSH_PORT} "${SSH_OPTS[@]}")
+      if [[ "$POSTINSTALL_STATE" == incomplete ]]; then
+        provision::require_postinstall "${EXTERNAL_IP}" ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" || exit 1
+      fi
     fi
 
     # Wait for reboot
@@ -3623,6 +3643,9 @@ if $PROVISION_SERVER; then
   info "Waiting for admin SSH on ${SSH_HOST}..."
   if wait_for_ssh_user "${SSH_HOST}" ${SSH_PORT} admin 240; then
     ok "admin SSH is available"
+
+    # Nothing below may count the server as provisioned before its own marker and the NodePort guard say so.
+    provision::require_postinstall "${SSH_HOST}" ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" || exit 1
 
     if $WORKER_MODE; then
       # Worker node provisioning
@@ -3717,6 +3740,8 @@ AGENT
     fi
   else
     warn "admin SSH not available on ${SSH_HOST}:${SSH_PORT}"
+    # No admin login: the postinstall may still have stopped before step 4, or finished and be out of reach.
+    provision::require_postinstall "${SSH_HOST}" ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" || exit 1
   fi
 
   # Configure Tailscale device via API

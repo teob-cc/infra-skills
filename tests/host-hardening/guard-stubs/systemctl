@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Stand-in for systemctl in tests/host-hardening/run.sh. It runs the commands of the unit infra-nodeport-guard
+# as systemd does for a oneshot unit with RemainAfterExit, and keeps loaded, enabled and active in $G/systemd.
+# Like systemd it uses the unit as of the last daemon-reload. $G/fail/systemctl-<verb>: that call fails.
+echo "systemctl $*" >> "$G/calls"
+s="$G/systemd"; unit="$G/etc/systemd/system/infra-nodeport-guard.service"
+args=()
+for a in "$@"; do [[ "$a" == --quiet || "$a" == --now ]] || args+=("$a"); done
+verb="${args[0]}"
+[[ ! -e "$G/fail/systemctl-$verb" ]] || { echo "Failed to $verb" >&2; exit 1; }
+run() { # <key>: the unit's command; no such line: fails, as for a unit that cannot reload
+  local line; line="$(sed -n "s/^$1=//p" "$s/loaded")"
+  [[ -n "$line" ]] || return 1
+  # shellcheck disable=SC2086  # the command's words
+  $line >&2
+}
+start() { [[ -e "$s/active" ]] || { run ExecStart && touch "$s/active"; }; }
+stop() { [[ ! -e "$s/active" ]] || { rm "$s/active"; run ExecStop; }; }
+if [[ "$verb" == daemon-reload ]]; then
+  [[ ! -e "$unit" ]] || cp "$unit" "$s/loaded"; exit 0
+fi
+[[ "${args[1]:-}" == infra-nodeport-guard.service || "${args[1]:-}" == infra-nodeport-guard ]] || exit 0
+[[ -e "$s/loaded" ]] || { echo "Unit not found." >&2; exit 5; }
+case "$verb" in
+  enable) grep -q '^WantedBy=sysinit.target$' "$s/loaded" && touch "$s/enabled" ;;
+  disable) rm -f "$s/enabled"; [[ "$*" != *--now* ]] || stop ;;
+  is-enabled) [[ -e "$s/enabled" ]] ;;
+  is-active) [[ -e "$s/active" ]] ;;
+  start) start ;;
+  stop) stop ;;
+  restart) stop; start ;;
+  reload) [[ -e "$s/active" ]] && run ExecReload ;;
+  *) echo "systemctl stand-in: unexpected: $*" >&2; exit 64 ;;
+esac

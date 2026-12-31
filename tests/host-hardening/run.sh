@@ -13,7 +13,9 @@
 #   4. the API audit log: files written only when asked for, levels None and Metadata only, size caps,
 #      and step 14b takes the setting out again when the API does not come up, and only then;
 #   5. the sshd script: what it writes, and every case in which it must change nothing;
-#      and the NodePort guard: its rule, its unit, and the cases it refuses;
+#      and the NodePort guard, run against stand-ins that keep state (guard-stubs/): its rule, its unit, failed
+#      replacements, stale rules, a reboot, which interfaces it takes, and the cases it refuses; that neither
+#      postinstall writes its completion marker, and no provisioner reports success, without the guard;
 #   6. tools/doctor.sh: pending reboot, leftover rules, switches, unreachable hosts; only reads;
 #   7. shellcheck of the generated scripts, the stubs and this file (when installed).
 #
@@ -28,7 +30,7 @@ for tool in jq yq ssh-keygen; do command -v "$tool" >/dev/null 2>&1 || { echo "M
 WORK="$(mktemp -d -t host-hardening-test-XXXX)"
 mkdir -p "$WORK/home"
 export HOME="$WORK/home" INFRA_ENVS_ROOT="$HERE/envs" KUBECONFIG=/dev/null PATH="$HERE/stubs:$PATH"
-unset TAILSCALE_TAG TENANT UFW_ALLOW_MINECRAFT UFW_ALLOW_WG1 K3S_AUDIT_LOG NODE_SSH_USER NODE_SSH_HOST
+unset TAILSCALE_TAG TENANT UFW_ALLOW_MINECRAFT UFW_ALLOW_WG1 K3S_AUDIT_LOG PUBLIC_INTERFACES NODE_SSH_USER NODE_SSH_HOST
 
 failures=0
 ok() { echo "ok    $*"; }
@@ -327,39 +329,225 @@ done
 
 # --- 5a. NodePort guard -------------------------------------------------------------------------
 echo "== 5a. NodePort guard"
-# The script runs against a fake root directory with a stand-in ip, nft and systemctl. The rules
-# themselves need a kernel; what is checked here is their text and every case that must change nothing.
-guard() { # <name> <output of ip -4 route> [ip -6 route] -> $out, $rc, files in $g
-  g="$WORK/g-$1"; mkdir -p "$g/etc/systemd/system" "$g/bin"; : > "$g/calls"; rc=0
-  printf '#!/bin/sh\n[ -e "%s/nft-rejects" ] && [ "$1" = -c ] && { echo "syntax error"; exit 1; }\necho "nft $*" >> "%s/calls"\n' "$g" "$g" > "$g/bin/nft"
-  chmod +x "$g/bin/nft"
-  sed -e "s#/etc/infra-nodeport-guard#$g/etc/infra-nodeport-guard#g" -e "s#/etc/systemd/system#$g/etc/systemd/system#g" "$WORK/guard.sh" > "$g/guard.sh"
-  out="$(G="$g" R4="$2" R6="${3:-}" PATH="$g/bin:$PATH" bash -c '
-    id(){ echo "${FAKE_UID:-0}"; }; ip(){ if [ "$1" = -4 ]; then echo "$R4"; else echo "$R6"; fi; }
-    systemctl(){ echo "systemctl $*" >> "$G/calls"; [ ! -e "$G/unit-fails" ] || [ "$1" != restart ]; }
-    source "$G/guard.sh"' 2>&1)" || rc=$?
+# The script runs against a fake root directory. The stand-ins of guard-stubs/ keep state: nft the loaded table,
+# systemctl the unit, whose commands it really runs. What only a kernel can tell is whether the rule drops.
+GUARD_BIN="$WORK/guard-bin"; mkdir -p "$GUARD_BIN"
+cp "$HERE/guard-stubs/ip" "$HERE/guard-stubs/nft" "$HERE/guard-stubs/systemctl" "$GUARD_BIN/"
+for name in cat chmod install mktemp mv; do cp "$HERE/guard-stubs/fail-on-demand" "$GUARD_BIN/$name"; done
+host() { # <name>: a new fake host in $g, eth0 is its public interface
+  g="$WORK/g-$1"; mkdir -p "$g/etc/systemd/system" "$g/net" "$g/kernel" "$g/systemd" "$g/fail"; : > "$g/calls"
+  touch "$g/net/if_inet6"
+  echo "inet 192.0.2.10/32" > "$g/net/addr.eth0"; echo "inet 198.51.100.7/24" > "$g/net/addr.eth1"
+  echo "inet 192.168.100.1/24" > "$g/net/addr.vlan4000"; echo "inet 100.100.0.1/32" > "$g/net/addr.tailscale0"
+  routes "default via 192.0.2.1 dev eth0 proto static onlink" "default via fe80::1 dev eth0 metric 1024 pref medium"
 }
-untouched() { [[ "$rc" != 0 && ! -e "$g/etc/infra-nodeport-guard.nft" && ! -e "$g/etc/systemd/system/infra-nodeport-guard.service" ]] && ! grep -q systemctl "$g/calls"; }
-guard plain "default via 192.0.2.1 dev enp1s0 proto static onlink" "default via fe80::1 dev enp1s0 metric 1024 pref medium"
-check "one uplink: exit 0" [ "$rc" = 0 ]
-check "drops new TCP and UDP connections to the range, on the uplink only" grep -qxF \
-  '    iifname { "enp1s0" } ct state new meta l4proto { tcp, udp } th dport 30000-32767 counter drop' "$g/etc/infra-nodeport-guard.nft"
-check "before the redirect of kube-proxy (nat, priority -100)" grep -q 'hook prerouting priority mangle' "$g/etc/infra-nodeport-guard.nft"
+routes() { printf '%s\n' "$1" > "$g/net/route4"; printf '%s\n' "${2:-}" > "$g/net/route6"; }
+breaks() { rm -rf "$g/fail" "$g"/count.*; mkdir -p "$g/fail"; [[ $# -eq 0 ]] || printf '%s' "${2:-}" > "$g/fail/$1"; }
+rooted() { # the paths of a script moved below $g
+  sed -e "s#/etc/#$g/etc/#g" -e "s#/proc/net/#$g/net/#g"
+}
+on_host() { # <script> -> $out, $rc
+  rc=0
+  out="$(G="$g" PATH="$GUARD_BIN:$PATH" bash -c 'id(){ echo "${FAKE_UID:-0}"; }; sleep(){ :; }; reboot(){ echo reboot >> "$G/calls"; }
+    source "$1"' "/root/postinstall.sh" "$1" 2>&1)" || rc=$?
+}
+guard() { # [interfaces]: runs the guard on $g
+  : > "$g/calls"
+  provision::nodeport_guard_script "${1:-}" | rooted > "$g/guard.sh"; on_host "$g/guard.sh"
+}
+boot() { # a reboot: the kernel starts empty, systemd starts what is enabled
+  rm -f "$g/kernel/table" "$g/systemd/active" "$g/systemd/loaded"
+  G="$g" PATH="$GUARD_BIN:$PATH" bash -c 'systemctl daemon-reload; [[ ! -e "$G/systemd/enabled" ]] || systemctl start infra-nodeport-guard.service' >/dev/null 2>&1 || true
+}
+closed_on() { # the interfaces of the loaded rule
+  sed -n 's/^[[:space:]]*iifname \(.*\) ct state new .* drop$/\1/p' "$g/kernel/table" 2>/dev/null | tr -d '{}",' | xargs
+}
+RULES=etc/infra-nodeport-guard.nft; UNIT=etc/systemd/system/infra-nodeport-guard.service
+untouched() { [[ "$rc" != 0 && ! -e "$g/$RULES" && ! -e "$g/$UNIT" && ! -e "$g/kernel/table" && ! -e "$g/systemd/enabled" ]]; }
+no_leftovers() { [[ -z "$(find "$g/etc" -name 'infra-nodeport-guard.*.*' ! -name 'infra-nodeport-guard.nft')" ]]; }
+
+host plain; guard
+check "one uplink: exit 0, the range is closed on it" [ "$rc" = 0 -a "$(closed_on)" = eth0 ]
+check "the rule: new TCP, UDP and SCTP connections to the range, on the public interface only" grep -qxF \
+  '    iifname { "eth0" } ct state new meta l4proto { tcp, udp, sctp } th dport 30000-32767 counter drop' "$g/$RULES"
+check "one drop and nothing else that decides about a packet" [ "$(grep -cE 'drop|reject|accept' "$g/$RULES")" = 2 ]
+check "before the redirect of kube-proxy (nat, priority -100)" grep -q 'hook prerouting priority mangle; policy accept;' "$g/$RULES"
 check "never flushes the ruleset of others" bash -c '! grep -rq "flush" "$1/etc"' _ "$g"
 check "unit: starts before the network, without a cycle through sysinit" \
-  bash -c 'grep -qx "DefaultDependencies=no" "$1" && grep -q "^Before=network-pre.target" "$1"' _ "$g/etc/systemd/system/infra-nodeport-guard.service"
-check "unit enabled and started" bash -c 'grep -q "systemctl enable .*infra-nodeport-guard" "$1" && grep -q "systemctl restart infra-nodeport-guard" "$1"' _ "$g/calls"
-guard plain "default via 192.0.2.1 dev enp1s0"; check "again: exit 0" [ "$rc" = 0 ]
-guard two "default via 192.0.2.1 dev enp1s0" "default via fe80::1 dev eth1"
-check "IPv4 and IPv6 on different interfaces: both" grep -qF 'iifname { "enp1s0", "eth1" }' "$g/etc/infra-nodeport-guard.nft"
-guard none ""; check "no default route: refused, nothing written" untouched
-guard tailnet "default dev tailscale0"; check "default route through Tailscale: refused, nothing written" untouched
-guard odd 'default via 192.0.2.1 dev a"b'; check "odd interface name: refused, nothing written" untouched
-mkdir -p "$WORK/g-rejects"; touch "$WORK/g-rejects/nft-rejects"
-guard rejects "default via 192.0.2.1 dev enp1s0"; check "nft rejects the rules: refused, nothing written" untouched
-FAKE_UID=1000; export FAKE_UID; guard user "default via 192.0.2.1 dev enp1s0"; unset FAKE_UID; check "not root: refused, nothing written" untouched
-mkdir -p "$WORK/g-unit"; touch "$WORK/g-unit/unit-fails"
-guard unit "default via 192.0.2.1 dev enp1s0"; check "the unit does not start: exit code says so" [ "$rc" != 0 ]
+  bash -c 'grep -qx "DefaultDependencies=no" "$1" && grep -q "^Before=network-pre.target" "$1"' _ "$g/$UNIT"
+check "files are readable for all, writable for root, and no temporary file is left" bash -c '
+  [[ -z "$(find "$1" "$2" ! -perm 0644)" ]]' _ "$g/$RULES" "$g/$UNIT"
+check "no temporary file is left" no_leftovers
+boot; check "after a reboot the range is closed again" [ "$(closed_on)" = eth0 ]
+guard; check "again: exit 0, one rule" [ "$rc" = 0 -a "$(closed_on)" = eth0 ]
+check "again: never unprotected in between" bash -c '! grep -q UNPROTECTED "$1"' _ "$g/calls"
+G="$g" PATH="$GUARD_BIN:$PATH" systemctl disable --now infra-nodeport-guard; boot
+check "undo: disable --now removes the table, also after a reboot" [ ! -e "$g/kernel/table" ]
+
+echo "-- replacing rules"
+moved() { host "$1"; guard; routes "default via 198.51.100.1 dev eth1"; } # protected on eth0, the uplink is now eth1
+moved move; guard
+check "the uplink changed: closed on the new one" [ "$rc" = 0 -a "$(closed_on)" = eth1 ]
+check "the uplink changed: never unprotected in between" bash -c '! grep -q UNPROTECTED "$1"' _ "$g/calls"
+boot; check "the uplink changed: also after a reboot" [ "$(closed_on)" = eth1 ]
+moved load; breaks nft-load; guard
+check "the new rules do not load: exit code says so" [ "$rc" != 0 ]
+check "the new rules do not load: the old ones stay loaded" [ "$(closed_on)" = eth0 ]
+breaks; boot; check "the new rules do not load: the old ones come back after a reboot" [ "$(closed_on)" = eth0 ]
+moved stale; breaks nft-ignore; guard
+check "stale rules: not reported as success, and names what is loaded" \
+  [ "$rc" != 0 -a "$(contains "$out" "closes the range on: eth0; wanted: eth1" && echo yes)" = yes ]
+# Every write that can fail. `place` is the step that puts the finished files under /etc.
+moved place; breaks mv; breaks_install() { : > "$g/fail/install"; }; breaks_install; guard
+check "files cannot be put in place: exit code says so, no success message" [ "$rc" != 0 -a "$(lacks "$out" "are closed on" && echo yes)" = yes ]
+for w in mktemp:1 mktemp:2 cat:1 cat:2 chmod: mv:1 mv:2; do
+  moved "w-${w/:/-}"; breaks "${w%:*}" "${w#*:}"; guard
+  check "write fails ($w): exit code says so, still protected, no temporary file" \
+    [ "$rc" != 0 -a -n "$(closed_on)" -a "$(no_leftovers && echo yes)" = yes ]
+  breaks; guard; check "write fails ($w): the next run repairs it" [ "$rc" = 0 -a "$(closed_on)" = eth1 ]
+  host "n-${w/:/-}"; breaks "${w%:*}" "${w#*:}"; guard; check "write fails ($w) on a new host: not a success" [ "$rc" != 0 ]
+done
+for v in daemon-reload enable start is-enabled; do
+  host "s-$v"; breaks "systemctl-$v"; guard; check "systemctl $v fails: exit code says so" [ "$rc" != 0 ]
+done
+moved reload; breaks systemctl-reload; guard
+check "systemctl reload fails: exit code says so, still protected" [ "$rc" != 0 -a -n "$(closed_on)" ]
+
+echo "-- which interfaces"
+host two; routes "default via 192.0.2.1 dev eth0" "default via fe80::1 dev eth1"; guard
+check "IPv4 and IPv6 on different interfaces: both" [ "$rc" = 0 -a "$(closed_on)" = "eth0 eth1" ]
+host metric; routes "default via 192.0.2.1 dev eth0 proto static
+default via 192.168.100.254 dev vlan4000 proto static metric 500"; guard
+check "a private default beside the public one: only the public interface" [ "$rc" = 0 -a "$(closed_on)" = eth0 ]
+check "a private default beside the public one: the output names it" contains "$out" "no public address: vlan4000"
+host multi; routes 'default proto static metric 100 \	nexthop via 192.0.2.1 dev eth0 weight 1 \	nexthop via 198.51.100.1 dev eth1 weight 1'; guard
+check "multipath default: every nexthop's interface" [ "$rc" = 0 -a "$(closed_on)" = "eth0 eth1" ]
+host nov6; touch "$g/net/route6.fails"; guard; check "the IPv6 routes cannot be read: refused, nothing written" untouched
+rm "$g/net/if_inet6"; guard; check "a kernel without IPv6: the IPv4 routes are enough" [ "$rc" = 0 -a "$(closed_on)" = eth0 ]
+host nov4; touch "$g/net/route4.fails"; guard; check "the IPv4 routes cannot be read: refused, nothing written" untouched
+host unreach; routes "default via 192.0.2.1 dev eth0" "unreachable default dev lo metric 4294967295 error -101 pref medium"; guard
+check "an unreachable IPv6 default does not count" [ "$rc" = 0 -a "$(closed_on)" = eth0 ]
+host none; routes "" ""; guard; check "no default route: refused, nothing written" untouched
+host tailnet; routes "default dev tailscale0"; guard; check "default route through Tailscale only: refused, nothing written" untouched
+host exitnode; routes "default dev tailscale0 metric 5
+default via 192.0.2.1 dev eth0"; guard; check "a default through Tailscale beside the public one: Tailscale is left alone" [ "$rc" = 0 -a "$(closed_on)" = eth0 ]
+host odd; routes 'default via 192.0.2.1 dev a"b'; guard; check "odd interface name: refused, nothing written" untouched
+for a in "inet 10.0.0.2/24" "inet 172.31.1.5/20" "inet 192.168.1.5/24" "inet 100.64.0.9/10" "inet6 fd00::5/64" ""; do
+  host private; echo "$a" > "$g/net/addr.eth0"; guard
+  check "only ${a:-no address} on the uplink: ambiguous, refused, names the key" [ "$(untouched && contains "$out" PUBLIC_INTERFACES && echo yes)" = yes ]
+done
+for a in "inet 172.32.0.1/24" "inet 100.128.0.1/24" "inet6 2001:db8::1/64"; do
+  host public; echo "$a" > "$g/net/addr.eth0"; guard; check "$a counts as public" [ "$rc" = 0 -a "$(closed_on)" = eth0 ]
+done
+
+echo "-- named interfaces"
+host nat; echo "inet 10.0.0.2/24" > "$g/net/addr.eth0"; guard eth0; check "named: taken although its address is private" [ "$rc" = 0 -a "$(closed_on)" = eth0 ]
+host names; guard "eth0, eth1"; check "two names, separated by a comma" [ "$rc" = 0 -a "$(closed_on)" = "eth0 eth1" ]
+host named6; touch "$g/net/route6.fails"; guard eth0
+check "named, and the IPv6 routes cannot be read: goes on with a warning" [ "$rc" = 0 -a "$(contains "$out" WARNING && echo yes)" = yes ]
+host leaves; guard eth1; check "named, but the public uplink is left out: refused, nothing written" untouched
+host absent; guard "eth0 eth7"; check "a name that does not exist: refused, nothing written" untouched
+host alt; echo eth0 > "$g/net/altname.enp1s0"; guard "eth0 enp1s0"; check "an alternative name: refused (nft would not match it), nothing written" untouched
+host vlan; guard "eth0 vlan4000"; check "a VLAN interface can be named" [ "$rc" = 0 -a "$(closed_on)" = "eth0 vlan4000" ]
+for bad in tailscale0 lo cni0 flannel.1 'eth0;id' "eth0'" '*' 'a234567890123456' -eth0; do
+  check "PUBLIC_INTERFACES=$bad: refused before anything runs" bash -c 'source "$1"; ! provision::nodeport_guard_script "$2" >/dev/null 2>&1' _ "$REPO/tools/provision-common.sh" "$bad"
+done
+
+echo "-- refusals"
+host rejects; breaks nft-check; guard; check "nft rejects the rules: refused, nothing written" untouched
+host user; export FAKE_UID=1000; guard; unset FAKE_UID; check "not root: refused, nothing written" untouched
+
+# --- 5b. completion marker ----------------------------------------------------------------------
+echo "== 5b. the postinstall never completes without the guard"
+# The postinstall's own text: everything before step 1, the step that holds the guard, and the last step.
+completion() { # <rendered file> [command to run between the guard and the last step]
+  awk -v between="${2:-:}" '
+    function out() { if (n == 0 || chunk ~ /infra-nodeport-guard\.nft/) printf "%s", chunk; if (last) printf "%s\n%s", between, chunk }
+    /^# Step [0-9]+[a-z]?: / { out(); chunk = ""; n++; last = ($3 == "17:") }
+    { chunk = chunk $0 "\n" } END { out() }' "$1" | rooted | sed -e "s#^PATH=.*##" > "$g/postinstall.sh"
+}
+finished() { [[ -e "$g/etc/infra-postinstall.done" ]]; }
+line_of() { grep -nE "$2" "$1" | head -1 | cut -d: -f1; }
+for r in bm-default cloud-default tenant; do
+  host "p-$r"; echo 'VERSION_CODENAME=noble' > "$g/etc/os-release"; routes "" ""
+  completion "$WORK/$r.sh"; on_host "$g/postinstall.sh"
+  check "$r, no default route: exit code says so" [ "$rc" != 0 ]
+  check "$r, no default route: no completion marker, no reboot" [ "$(finished || grep -qx reboot "$g/calls" || echo yes)" = yes ]
+  routes "default via 192.0.2.1 dev eth0"; on_host "$g/postinstall.sh"
+  check "$r, next run: retries the guard, then completes and reboots" \
+    [ "$rc" = 0 -a "$(closed_on)" = eth0 -a "$(finished && grep -qx reboot "$g/calls" && echo yes)" = yes ]
+  boot; check "$r, after the reboot: protected" [ "$(closed_on)" = eth0 ]
+  on_host "$g/postinstall.sh"; check "$r, completed: a further run does nothing" contains "$out" "already applied"
+  for lost in "nft delete table inet infra_nodeports" "systemctl stop infra-nodeport-guard.service"; do
+    host "l-$r"; echo 'VERSION_CODENAME=noble' > "$g/etc/os-release"; completion "$WORK/$r.sh" "$lost"; on_host "$g/postinstall.sh"
+    check "$r, guard gone before the last step (${lost%% *}): no completion marker, no reboot" \
+      [ "$rc" != 0 -a "$(finished || grep -qx reboot "$g/calls" || echo yes)" = yes ]
+  done
+  # A stop has to leave the server as reachable as it was, and without a NodePort: before Tailscale, UFW, k3s, sshd.
+  at="$(line_of "$WORK/$r.sh" '^rules=/etc/infra-nodeport-guard.nft')"
+  for later in 'Step 4: ' 'Step 5: ' 'Step 11: ' 'Step 14: ' 'Step 15: ' 'Step 16: '; do
+    check "$r: the guard comes before ${later%: }" [ "$at" -lt "$(line_of "$WORK/$r.sh" "^# $later")" ]
+  done
+  check "$r: the guard comes after the packages (nft)" [ "$at" -gt "$(line_of "$WORK/$r.sh" '^# Step 2: ')" ]
+done
+
+# --- 5c. the operator's side --------------------------------------------------------------------
+echo "== 5c. a provisioner never reports a server as finished without its marker"
+flow() { # <bm|cloud|tenant>: the script's own text, from the run of the postinstall to what follows it
+  case "$1" in
+    bm) echo 'if true; then if [[ $MARKED == 1 ]]; then SSH_HOST_AFTER_REBOOT=100.100.0.9; else'
+      awk '/^    # Upload and execute postinstall script/ { on = 1 } /^# Post-provisioning: Configure Tailscale/ { exit } on' "$BM" ;;
+    cloud) echo 'if true; then if [[ $MARKED == 0 ]]; then'
+      awk '/^    # Upload and execute$/ { on = 1 } /^  # Configure Tailscale device via API/ { exit } on' "$CLOUD"; echo 'fi' ;;
+    tenant) awk '/^function tenant::provision\(\)\{/ { on = 1 } on { print } on && /^}/ { exit }' "$CLOUD"; echo 'tenant::provision || exit 1' ;;
+  esac
+}
+# The host's state: 0 complete, 3 no marker, 4 no guard, 5 from before the guard, 255 no answer.
+provisioner() { # <flow> <exit code of the ssh that runs the postinstall> <state> [1: the marker was there before]
+  rc=0; flow "$1" > "$WORK/flow.sh"
+  # shellcheck disable=SC2034  # read by the text that is sourced
+  out="$(RUN="$2" STATE="$3" MARKED="${4:-0}" bash -euo pipefail -c '
+    source "$1"
+    ssh() {
+      case "${*: -1}" in
+        *cat*postinstall.sh*) cat > /dev/null ;;
+        *infra-postinstall.done*is-active*) return "$STATE" ;;
+        *infra-postinstall.done*) # the older question, about the marker only
+          [[ "$MARKED" == 1 || -e "$RAN" ]] || return 1
+          case "$STATE" in 3) return 1 ;; 255) return 255 ;; esac ;;
+        *bash*postinstall.sh*) : > "$RAN"; return "$RUN" ;;
+        true) return 255 ;;
+      esac; }
+    sleep() { :; }; ssh-keygen() { :; }
+    info() { :; }; ok() { :; }; warn() { :; }; dbg() { :; }; err() { echo "ERR $*"; }
+    detect_tailscale_ip() { return 1; }; wait_for_ssh() { return 0; }; show_system_info() { :; }
+    wait_for_ssh_user() { return 0; }; tailscale::read_api_token() { return 1; }; fetch_kubeconfig() { :; }
+    tailscale::get_device_ip() { echo 100.100.0.9; }; env_set() { :; }; gen_postinstall() { echo "echo postinstall"; }
+    tenant::lookup_server() { :; }; tenant::verify() { :; }; tenant::ssh() { shift; ssh "$@"; }
+    RAN="$2.ran"; rm -f "$RAN"
+    HOSTNAME=fake.example.com EXTERNAL_IP=192.0.2.10 PROVISION_HOST=192.0.2.10 PROVISION_USER=root POSTINSTALL_CONTENT=x
+    ACTIVE_SSH_PORT=22 SSH_PORT_FINAL=22 SSH_PORT=22 SSH_OPTS=(-o BatchMode=yes) TAILSCALE_IP="" SKIP_TAILSCALE=true WORKER_MODE=false
+    DRY_RUN=false NODE_NAME=acme-1 NODE_ROLE=tenant-worker TAILSCALE_TAG=tag:tenant-acme SCOPE_UFW_RANGE=""
+    source "$2"; echo REPORTED-AS-FINISHED' _ "$REPO/tools/provision-common.sh" "$WORK/flow.sh" 2>&1)" || rc=$?
+}
+for f in bm cloud tenant; do
+  provisioner "$f" 255 0; check "$f: complete, the connection cut by the reboot: goes on" [ "$rc" = 0 -a "$(contains "$out" REPORTED-AS-FINISHED && echo yes)" = yes ]
+  for c in "1 3 the postinstall stopped" "255 3 no marker after the reboot" "255 4 the guard did not come back" "255 255 no answer"; do
+    read -r run state what <<<"$c"; provisioner "$f" "$run" "$state"
+    check "$f: $what: stops with an error" [ "$rc" != 0 -a "$(contains "$out" REPORTED-AS-FINISHED || echo yes)" = yes ]
+  done
+  provisioner "$f" 0 4 1; check "$f, the marker was there before, the guard is down: stops with an error" \
+    [ "$rc" != 0 -a "$(contains "$out" "guard is not up" && echo yes)" = yes ]
+  provisioner "$f" 0 5 1; check "$f, a server from before the guard: goes on with a warning" \
+    [ "$rc" = 0 -a "$(contains "$out" "before the NodePort guard" && contains "$out" REPORTED-AS-FINISHED && echo yes)" = yes ]
+done
+for f in "$BM" "$CLOUD"; do
+  check "$(basename "$f"): PUBLIC_INTERFACES is unset, then sourced, then checked" awk '
+    /^ *unset / && /PUBLIC_INTERFACES/ { u = NR }
+    /^ *source "\$\{?ENV_FILE/ && u { s = NR }
+    /nodeport_guard_script "\$\{PUBLIC_INTERFACES:-\}" >\/dev\/null \|\| exit 1/ && s && !c { c = NR }
+    END { exit !(u && s > u && c > s) }' "$f"
+done
 
 # --- 6. doctor ----------------------------------------------------------------------------------
 echo "== 6. tools/doctor.sh: hosts and the audit switch"
@@ -433,7 +621,7 @@ check "doctor made no writing call" [ ! -e "$WORK/doctor.log.writes" ]
 # --- 7. shellcheck ------------------------------------------------------------------------------
 echo "== 7. shellcheck"
 if command -v shellcheck >/dev/null 2>&1; then
-  check "generated scripts, stubs and this file" shellcheck -S warning -s bash -e SC2174 "$WORK/sshd.sh" "$WORK/audit.sh" "$WORK/guard.sh" "$HERE"/stubs/* "$HERE/run.sh"
+  check "generated scripts, stubs and this file" shellcheck -S warning -s bash -e SC2174 "$WORK/sshd.sh" "$WORK/audit.sh" "$WORK/guard.sh" "$HERE"/stubs/* "$HERE"/guard-stubs/* "$HERE/run.sh"
 else
   echo "skip  shellcheck not installed"
 fi

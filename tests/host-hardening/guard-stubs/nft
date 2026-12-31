@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Stand-in for nft in tests/host-hardening/run.sh. It keeps the loaded table in $G/kernel/table, in the form in
+# which nft lists it: a set of one without braces, protocols in the order of their numbers, the counter's values.
+# $G/fail/nft-check, nft-load: that call fails, and a failed load leaves the table as it was (nft files are
+# transactions). $G/fail/nft-ignore: the load says it worked and changes nothing.
+echo "nft $*" >> "$G/calls"
+state="$G/kernel/table"
+case "$1" in
+  -c)
+    [[ ! -e "$G/fail/nft-check" ]] || { echo "Error: syntax error"; exit 1; }
+    grep -q '^table inet infra_nodeports {$' "$3" ;;
+  -f)
+    [[ ! -e "$G/fail/nft-load" ]] || { echo "Error: Could not process rule: Device or resource busy"; exit 1; }
+    [[ ! -e "$G/fail/nft-ignore" ]] || exit 0
+    [[ -r "$2" ]] || { echo "Error: Could not open file \"$2\""; exit 1; }
+    kept=""
+    if [[ -e "$state" ]] && ! grep -qx 'delete table inet infra_nodeports' "$2"; then kept="$(grep iifname "$state")"; fi
+    rule="$(sed -n 's/^ *iifname { \(.*\) } ct state new meta l4proto { \(.*\) } th dport \(.*\) counter drop$/\1|\2|\3/p' "$2")"
+    [[ -n "$rule" ]] || { echo "Error: no rule"; exit 1; }
+    IFS='|' read -r names protocols range <<<"$rule"
+    [[ "$names" != *,* ]] || names="{ $names }"
+    { printf 'table inet infra_nodeports {\n\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n'
+      [[ -z "$kept" ]] || printf '%s\n' "$kept"
+      printf '\t\tiifname %s ct state new meta l4proto { %s } th dport %s counter packets 0 bytes 0 drop\n\t}\n}\n' "$names" "$protocols" "$range"
+    } > "$state.new" && mv "$state.new" "$state" ;;
+  list)
+    [[ -e "$state" ]] || { echo "Error: No such file or directory"; exit 1; }
+    cat "$state" ;;
+  delete)
+    [[ -e "$state" ]] || { echo "Error: No such file or directory"; exit 1; }
+    rm "$state"; echo "UNPROTECTED" >> "$G/calls" ;;
+  *) echo "nft stand-in: unexpected: $*" >&2; exit 64 ;;
+esac
