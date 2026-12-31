@@ -92,9 +92,10 @@ jobs:
     environment:
       name: ${{ inputs.environment }}
 
+    # GITHUB_TOKEN only checks out the calling repository. Images and charts go to Harbor
+    # with the HARBOR_* secrets, so no write and no packages permission is needed.
     permissions:
-      contents: write
-      packages: write
+      contents: read
 
     env:
       PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -139,18 +140,27 @@ jobs:
       - name: Compute version and tags
         id: meta
         shell: bash
+        env:
+          CUSTOM_TAG: ${{ inputs.image_tag }}
         run: |
           set -euo pipefail
-          if [ -z "${{ env.HARBOR_REGISTRY }}" ] || [ -z "${{ env.HARBOR_PROJECT }}" ]; then
+          if [ -z "$HARBOR_REGISTRY" ] || [ -z "$HARBOR_PROJECT" ]; then
             echo "HARBOR_REGISTRY/HARBOR_PROJECT secrets are required" >&2
             exit 1
           fi
 
-          IMAGE_REGISTRY='${{ env.HARBOR_REGISTRY }}'
-          IMAGE_REPO='${{ env.HARBOR_PROJECT }}/${{ env.IMAGE_NAME }}'
+          # A line break would end the record in GITHUB_OUTPUT and start another one.
+          case "${HARBOR_REGISTRY}${IMAGE_NAME}${CUSTOM_TAG}" in
+            *$'\n'*|*$'\r'*)
+              echo "ERROR: a line break in one of the inputs image_name, image_tag, harbor_registry, base_domain" >&2
+              exit 1 ;;
+          esac
+
+          IMAGE_REGISTRY="$HARBOR_REGISTRY"
+          IMAGE_REPO="${HARBOR_PROJECT}/${IMAGE_NAME}"
 
           SHORT_SHA="${GITHUB_SHA::8}"
-          RUN_ID='${{ github.run_id }}'
+          RUN_ID="$GITHUB_RUN_ID"
           YYYYMM=$(date -u +%Y%m)
           DD=$(date -u +%d)
 
@@ -161,8 +171,8 @@ jobs:
           IMAGE="${IMAGE_REGISTRY}/${IMAGE_REPO}"
           TAGS="${IMAGE}:${IMAGE_TAG},${IMAGE}:latest"
 
-          if [ -n "${{ inputs.image_tag }}" ]; then
-            TAGS="${IMAGE}:${{ inputs.image_tag }},${TAGS}"
+          if [ -n "$CUSTOM_TAG" ]; then
+            TAGS="${IMAGE}:${CUSTOM_TAG},${TAGS}"
           fi
 
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
@@ -174,7 +184,7 @@ jobs:
       - name: Install and build (npm)
         run: |
           set -euo pipefail
-          cd "${{ env.CONTEXT }}"
+          cd "$CONTEXT"
           echo "Working directory: $(pwd)"
           echo "Node: $(node -v) / NPM: $(npm -v)"
           if [ -f package-lock.json ]; then
@@ -188,21 +198,22 @@ jobs:
           npm run build
 
       - name: Build and push (docker)
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          BUILD_DATE: ${{ steps.meta.outputs.date }}
         run: |
           set -euo pipefail
-          CONTEXT="${{ env.CONTEXT }}"
-          DOCKERFILE="${{ env.DOCKERFILE }}"
-
           # Parse tags into an array
-          IFS=',' read -ra TAGS_ARR <<< "${{ steps.meta.outputs.tags }}"
+          IFS=',' read -ra TAGS_ARR <<< "$IMAGE_TAGS"
           FIRST_TAG="${TAGS_ARR[0]}"
 
           echo "Building ${FIRST_TAG} from $CONTEXT using $DOCKERFILE"
           
           docker build \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --label "org.opencontainers.image.created=${{ steps.meta.outputs.date }}" \
-            --label "org.opencontainers.image.version=${{ steps.meta.outputs.image_tag }}" \
+            --label "org.opencontainers.image.created=${BUILD_DATE}" \
+            --label "org.opencontainers.image.version=${IMAGE_TAG}" \
             -f "$DOCKERFILE" -t "$FIRST_TAG" "$CONTEXT"
 
           # Apply remaining tags to the same image
@@ -218,55 +229,80 @@ jobs:
           done
 
       - name: Show pushed tags
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          echo "Pushed to: ${{ steps.meta.outputs.image }}"
+          echo "Pushed to: ${IMAGE}"
           echo "Tags:"
-          IFS=',' read -ra T <<< "${{ steps.meta.outputs.tags }}"
+          IFS=',' read -ra T <<< "$IMAGE_TAGS"
           for t in "${T[@]}"; do echo " - $t"; done
 
       - name: Helm login & push chart as OCI
         env:
           IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          CHART_VERSION: ${{ steps.meta.outputs.version }}
+          CHART_SRC: ${{ inputs.helm_chart_path }}
         run: |
           set -euo pipefail
-          helm registry login '${{ env.HARBOR_REGISTRY }}' -u '${{ env.HARBOR_USERNAME }}' -p '${{ env.HARBOR_PASSWORD }}'
-          CHART_SRC="${{ inputs.helm_chart_path }}"
-          CHART_REF="oci://${{ env.HARBOR_REGISTRY }}/${{ env.HARBOR_PROJECT }}/charts"
+          printf '%s' "$HARBOR_PASSWORD" | helm registry login "$HARBOR_REGISTRY" -u "$HARBOR_USERNAME" --password-stdin
+          CHART_REF="oci://${HARBOR_REGISTRY}/${HARBOR_PROJECT}/charts"
+
+          # helm can quote a value of the chart in a warning (with exit code 0) or in an error, so its
+          # own messages stay out of the log.
+          quiet_helm() {
+            local rc=0
+            helm "$@" > /dev/null 2>&1 || rc=$?
+            [ "$rc" -ne 0 ] || return 0
+            echo "ERROR: helm $1 failed with exit code $rc. Its messages are not shown: they can hold chart values." >&2
+            echo "To see them, run on your computer, in the root of the repository: helm lint$(printf ' %q' "$CHART_SRC"); helm package$(printf ' %q' "$CHART_SRC")" >&2
+            [ "$1" != push ] || echo "If both work there, check that $HARBOR_REGISTRY is reachable and accepts a push from this account." >&2
+            return "$rc"
+          }
 
           # Update image tag in values.yaml using IMAGE_TAG env var
           VALUES_FILE="${CHART_SRC}/values.yaml"
-          cat $VALUES_FILE
           sed -i -E "s/^([[:space:]]*tag:)[[:space:]]*(\"[^\"]*\"|[^[:space:]]+)$/\1 \"${IMAGE_TAG}\"/" "$VALUES_FILE"
           
-          echo "Verifying image tag in values.yaml contains IMAGE_TAG=$IMAGE_TAG"
+          # Only the expected tag goes to the log: values.yaml can hold anything.
           if grep -Eq "^[[:space:]]*tag:[[:space:]]*\"${IMAGE_TAG}\"" "$VALUES_FILE"; then
-            echo "OK: Found expected tag line:"
-            grep -n "^[[:space:]]*tag:" "$VALUES_FILE"
+            echo "OK: $VALUES_FILE has the image tag $IMAGE_TAG"
           else
-            echo "ERROR: Didn't find expected tag in $VALUES_FILE"
-            echo "--- $VALUES_FILE ---"
-            sed -n '1,200p' "$VALUES_FILE"
+            echo "ERROR: no image tag $IMAGE_TAG in $VALUES_FILE: it needs a line 'tag: <value>'" >&2
             exit 1
           fi
 
           # Validate chart before packaging
-          helm lint "$CHART_SRC"
+          quiet_helm lint "$CHART_SRC"
+          echo "helm lint passed. Its warnings are not shown: run it on your computer to see them."
           
           # Package chart with identical version and appVersion
-          helm package "$CHART_SRC" \
-            --version '${{ steps.meta.outputs.version }}' \
-            --app-version '${{ steps.meta.outputs.version }}'
+          quiet_helm package "$CHART_SRC" \
+            --version "$CHART_VERSION" \
+            --app-version "$CHART_VERSION"
 
-          CHART_TGZ=$(ls -1 ${{ env.IMAGE_NAME }}-*.tgz | head -n1)
+          CHART_TGZ=$(ls -1 "${IMAGE_NAME}"-*.tgz | head -n1)
           echo "Pushing chart: $CHART_TGZ to $CHART_REF"
-          helm push "$CHART_TGZ" "$CHART_REF"
+          quiet_helm push "$CHART_TGZ" "$CHART_REF"
+          echo "Pushed chart version $CHART_VERSION"
 
   deploy:
     name: Deploy
+    # An allowlist: this job commits the version bump that ArgoCD syncs, so an event deploys only
+    # when it is named here, and no kind of pull request event is. A push deploys from the default
+    # branch only. A manual run deploys the ref it is started on, a branch included; a schedule
+    # always runs on the default branch. The event is the one of the calling workflow. Same gate
+    # in the four build-and-deploy workflows; tests/reusable-workflows/run.sh tries it per event.
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
+      (github.event_name == 'push' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on:
       - self-hosted
       - ${{ inputs.environment }}
     needs: build-and-publish
+    # The GitOps checkout and push use the GitHub App token, never GITHUB_TOKEN.
+    permissions: {}
     env:
       VERSION: ${{ needs.build-and-publish.outputs.version }}
       IMAGE_TAG: ${{ needs.build-and-publish.outputs.image_tag }}
@@ -274,6 +310,27 @@ jobs:
     outputs:
       app_token: ${{ steps.mint.outputs.token }}
     steps:
+      # GitHub compares text without case, in contains() and startsWith() too: with the default branch
+      # `main` the `if:` above also lets a push to `MAIN` through. bash compares exactly. This step
+      # stays the first one, before anything that reads a secret.
+      - name: Check the ref that deploys
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            workflow_dispatch|schedule) ;;
+            push)
+              if [ -z "$DEFAULT_BRANCH" ] || [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+                printf 'ERROR: a push deploys only from the default branch (%q), not from %q\n' "$DEFAULT_BRANCH" "$REF" >&2
+                exit 1
+              fi ;;
+            *) printf 'ERROR: the event %q does not deploy\n' "$EVENT_NAME" >&2; exit 1 ;;
+          esac
+
       - id: read-env
         shell: bash
         run: |
@@ -305,18 +362,20 @@ jobs:
           fetch-depth: 0
 
       - name: Update version in GitOps repo
+        env:
+          CI_EMAIL: ${{ inputs.ci_email }}
         run: |
           set -euo pipefail
           cd gitops
           git config user.name "ci-bot"
-          git config user.email "${{ inputs.ci_email }}"
-          APP_DIR="envs/${{ env.ENV_NAME }}/apps/${{ env.IMAGE_NAME }}"
+          git config user.email "$CI_EMAIL"
+          APP_DIR="envs/${ENV_NAME}/apps/${IMAGE_NAME}"
           CHART_FILE="${APP_DIR}/Chart.yaml"
           
           sed -i -E "s/^([[:space:]]+)version:.*/\1version: ${VERSION}/" "$CHART_FILE"
           grep -E "^[[:space:]]+version:" "$CHART_FILE"
           
           git add "$CHART_FILE"
-          git commit -m "${{ env.IMAGE_NAME }}: set chart/app version=${VERSION}; deps.${{ env.IMAGE_NAME }}.version=${VERSION}; image.tag=${IMAGE_TAG}" || echo "No changes to commit"
+          git commit -m "${IMAGE_NAME}: set chart/app version=${VERSION}; deps.${IMAGE_NAME}.version=${VERSION}; image.tag=${IMAGE_TAG}" || echo "No changes to commit"
           # push back to infra repo
           git push

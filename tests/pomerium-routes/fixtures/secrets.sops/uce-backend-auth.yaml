@@ -1,0 +1,18 @@
+# DUMMY values for tests/pomerium-routes only; the stub sops prints this file as it is.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: uce-backend-auth
+  namespace: uce
+type: Opaque
+stringData:
+  route-a: DUMMY-UCE-ROUTE-A-not-a-real-secret-0001
+  # the same value under another key, and one that JSON and YAML have to escape
+  route-a-copy: DUMMY-UCE-ROUTE-A-not-a-real-secret-0001
+  quoted: 'DUMMY-UCE-ROUTE-C-"quo\te"-0003'
+  empty: ""
+  two-lines: |
+    DUMMY-line-1
+    DUMMY-line-2
+data:
+  route-b: RFVNTVktVUNFLVJPVVRFLUItbm90LWEtcmVhbC1zZWNyZXQtMDAwMg==

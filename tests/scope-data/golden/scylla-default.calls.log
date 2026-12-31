@@ -19,7 +19,6 @@ kubectl -n scylla get secret scylla-superuser -o jsonpath={.data.password}
 kubectl apply -f -
 kubectl -n scylla rollout status deployment/cassandra-web --timeout=180s
 kubectl apply -f -
-kubectl -n sso get secret pomerium-config --ignore-not-found -o jsonpath={.data.config\.yaml}
-kubectl apply -f -
-kubectl -n sso create secret generic pomerium-config --from-file=config.yaml=<mktemp> --dry-run=client -o yaml
+kubectl -n sso get secret pomerium-config --ignore-not-found -o json
+kubectl -n sso apply -f -
 kubectl -n sso get deploy pomerium-proxy --ignore-not-found -o name
