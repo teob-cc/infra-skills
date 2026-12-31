@@ -244,6 +244,21 @@ apply_mysql_secret() {
   } | kubectl apply -f -
 }
 
+# read_live <what> <kubectl get args...>: one object as kubectl prints it. Empty output means the
+# API server answered that the object is not there. A read that fails for any other reason (a
+# timeout, no permission, an unknown resource type) returns 1 after an error, so call it as
+# x=$(read_live ...) || exit 1: a failed read must never pass for "not installed".
+# (postgres.sh has the same helper.)
+read_live() {
+  local what="$1" out; shift
+  if ! out=$(kubectl "$@" --ignore-not-found); then
+    err "Could not read ${what} (kubectl's error is above), so this script cannot tell whether it is there."
+    err "Stopping before anything is installed or changed on that guess; re-run when the cluster answers."
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
 # ============================================================================
 # Show Credentials Mode
 # ============================================================================
@@ -810,25 +825,19 @@ install_percona_operator() {
     info "Force cleanup completed"
   fi
 
-  # Check if already installed
-  if kubectl get crd perconaservermysqls.ps.percona.com >/dev/null 2>&1; then
-    info "Percona PS CRDs already configured"
-
-    # Check if operator is running
-    if kubectl -n "$PERCONA_NAMESPACE" get deploy ps-operator >/dev/null 2>&1; then
-      info "Percona PS operator already installed and running"
-      return 0
-    else
-      warn "Percona PS CRDs exist but operator deployment not found"
-      warn "This might indicate an incomplete installation"
-    fi
-  fi
-
-  # Additional check for deployment
-  if kubectl get ns "$PERCONA_NAMESPACE" >/dev/null 2>&1 && \
-     kubectl -n "$PERCONA_NAMESPACE" get deploy ps-operator >/dev/null 2>&1; then
+  # Already there? The Deployment decides; the install below runs only once the API server has said
+  # that there is none.
+  local live_operator live_crd
+  live_operator=$(read_live "Deployment ${PERCONA_NAMESPACE}/ps-operator" \
+    -n "$PERCONA_NAMESPACE" get deploy ps-operator -o name) || exit 1
+  if [[ -n "$live_operator" ]]; then
     info "Percona PS operator already installed"
     return 0
+  fi
+  live_crd=$(read_live "CRD perconaservermysqls.ps.percona.com" get crd perconaservermysqls.ps.percona.com -o name) || exit 1
+  if [[ -n "$live_crd" ]]; then
+    warn "Percona PS CRDs exist but operator deployment not found"
+    warn "This might indicate an incomplete installation"
   fi
 
   # Add Helm repo
@@ -868,8 +877,11 @@ create_mysql_instance() {
   # Create namespace
   kubectl get ns "$NAMESPACE_MYSQL" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_MYSQL"
 
-  # Check if cluster already exists
-  if kubectl -n "$NAMESPACE_MYSQL" get perconaservermysql "$MYSQL_CLUSTER_NAME" >/dev/null 2>&1; then
+  # Check if cluster already exists. For a new one this writes fresh passwords into its Secret.
+  local live_cluster
+  live_cluster=$(read_live "PerconaServerMySQL ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}" \
+    -n "$NAMESPACE_MYSQL" get perconaservermysql "$MYSQL_CLUSTER_NAME" -o name) || exit 1
+  if [[ -n "$live_cluster" ]]; then
     info "MySQL cluster already exists"
 
     # Check cluster status
@@ -1045,23 +1057,27 @@ deploy_mysql_exporter() {
   fi
 
   # Create exporter user in MySQL
-  local mysql_pod
+  local mysql_pod my_cnf_checksum
   mysql_pod=$(get_mysql_pod)
   if [[ -n "$mysql_pod" ]]; then
-    # The Secret's password when there is one: the exporter reads it only at start, so a new one
-    # on every run would lock out a pod that this run does not restart. CREATE USER IF NOT EXISTS
-    # keeps the password of a user that is already there; ALTER USER makes it the Secret's.
-    local exporter_pass
-    exporter_pass=$(kubectl -n "$NAMESPACE_MYSQL" get secret mysql-exporter-credentials -o jsonpath='{.data.MYSQL_PASSWORD}' 2>/dev/null | base64 -d 2>/dev/null || true)
+    # The Secret's password when there is one; a new one only when the API server says that there is
+    # none. CREATE USER IF NOT EXISTS keeps the password of a user that is already there; ALTER USER
+    # makes it the Secret's.
+    local exporter_pass live_pass
+    live_pass=$(read_live "Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials" \
+      -n "$NAMESPACE_MYSQL" get secret mysql-exporter-credentials -o jsonpath='{.data.MYSQL_PASSWORD}') || exit 1
+    live_pass=$(printf '%s' "$live_pass" | base64 -d) || {
+      err "MYSQL_PASSWORD in Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials is not base64; nothing was changed"
+      exit 1
+    }
+    exporter_pass="$live_pass"
     [[ -n "$exporter_pass" ]] || exporter_pass=$(openssl rand -base64 16 | tr -d '\n')
 
     info "Creating mysqld-exporter user..."
     printf '%s\n' \
       "CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; ALTER USER 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" 2>/dev/null || {
       warn "Failed to create exporter user (may already exist)"
-      # Try to retrieve existing password from secret
-      exporter_pass=$(kubectl -n "$NAMESPACE_MYSQL" get secret mysql-exporter-credentials -o jsonpath='{.data.MYSQL_PASSWORD}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-      if [[ -z "$exporter_pass" ]]; then
+      if [[ -z "$live_pass" ]]; then
         warn "No existing exporter credentials found - skipping exporter deployment"
         return 0
       fi
@@ -1081,6 +1097,9 @@ port=3306
 EOF
 )
     apply_mysql_secret mysql-exporter-credentials .my.cnf "$my_cnf" MYSQL_PASSWORD "$exporter_pass"
+    # The exporter reads .my.cnf only at start: this checksum in the pod template restarts it when
+    # the password (or host) changed, and only then. openssl reads the value on stdin.
+    my_cnf_checksum=$(printf '%s' "$my_cnf" | openssl dgst -sha256 -r | cut -d' ' -f1)
   else
     warn "No MySQL pod found - skipping exporter user creation"
     return 0
@@ -1107,6 +1126,8 @@ spec:
       labels:
         app: mysql-exporter
         component: monitoring
+      annotations:
+        checksum/my-cnf: "${my_cnf_checksum}"
     spec:
       containers:
       - name: mysqld-exporter
