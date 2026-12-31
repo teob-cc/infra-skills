@@ -8,17 +8,19 @@
 #   1. every *_DIGEST / *_SHA default in tools/k3s/observability.sh has the form its chart wants;
 #      the exporters, the curl image and the amneziawg chart's images are pinned by tag and digest;
 #   2. postgres.sh: the operator drift warning compares the chart and the image, and its command
-#      carries both pins; the Barman Cloud plugin refuses an operator older than 1.30; the default
-#      operator image goes with its own chart version only; a read that fails is never taken for
-#      "not installed" (operator, plugin, cluster, Secrets, pods) and a failed write fails the run;
+#      carries both pins; the Barman Cloud plugin is not installed beside an operator older than
+#      1.30, and one that is there is left alone; the default operator image goes with its own chart
+#      version only; a read that fails is never taken for "not installed" (operator, plugin, cluster,
+#      Secrets, pods, the folders and files of saved Secrets) and a failed write fails the run;
 #      a generated password survives a failed apply, and is on no command line and in no trace; from
 #      a file with several objects only the one Secret is applied, and only when it is complete;
 #   3. mysql.sh: the exporter's user and Secret get one password, a re-run keeps it, a changed one
 #      restarts the exporter; a failed read, SQL statement or write stops the run before the next
-#      step; no password is in a trace (bash -x); one with an unsupported character is refused;
+#      step; no password is in a trace (bash -x); one with an unsupported character is refused; the
+#      user is changed only when it does not have the Secret's password;
 #   4. observability.sh: the prune-dashboards init container deletes the dashboard files that the
 #      values no longer list, and nothing else, also when a provider folder is a link; without the
-#      whole list there is no such container;
+#      whole list, or with a name that Helm could read as another one, there is no such container;
 #   5. the pins arrive in the rendered manifests: a misspelt chart value is ignored by Helm without
 #      an error, so each pinned chart is rendered and its image compared with the pin.
 #
@@ -118,7 +120,7 @@ done < <(yq '.images | del(.pullPolicy) | to_entries | .[] | .key + "\t" + .valu
 # --- 2. CloudNativePG and the Barman Cloud plugin ------------------------------------------------
 echo "== 2. postgres.sh: operator drift, plugin minimum"
 { cat "$WORK/xtrace.sh"
-  for f in read_live live_primary_pod secret_in_file only_secret secret_manifest ensure_generated_secret pg_backup_s3_manifest \
+  for f in read_live live_primary_pod secret_in_file saved_copy only_secret secret_manifest ensure_generated_secret pg_backup_s3_manifest \
            pg_readonly_manifest ensure_cluster_login_secret; do fn_if "$PG" "$f"; done
   for f in warn_cnpg_chart_drift install_cnpg_operator cnpg_operator_minor install_barman_plugin \
            ensure_backup_s3_secret ensure_pg_readonly_secret create_postgres_cluster pg_readonly_role_json \
@@ -145,7 +147,8 @@ pg() {
     sleep() { :; }
     # Another password at every call, so that a second one shows.
     openssl() { echo "openssl $*" >> "$CALLS"; echo x >> "$WORK/openssl"; echo "generated$(grep -c x "$WORK/openssl")"; }
-    sops() { [[ "${SOPS:-present}" == present ]] && cat "$2"; }
+    # <file>.clear is the decrypted text of a file whose metadata is encrypted too.
+    sops() { [[ "${SOPS:-present}" == present ]] && if [[ -f "$2.clear" ]]; then cat "$2.clear"; else cat "$2"; fi; }
     [[ "${B64:-ok}" == ok ]] || base64() { return 1; }
     helm() { echo "helm $*"; echo "helm $*" >> "$CALLS"; }
     live_chart_label="$1" live_operator_image="$2"
@@ -267,6 +270,9 @@ check "plugin: ... and the difference is reported" contains "$out" "runs an unkn
 out="$(PLUGIN=present PLUGIN_CHART=plugin-barman-cloud-0.8.0 pg x "$IMG:1.30.3" install_barman_plugin)"
 check "plugin: an older one is left alone" changed_nothing
 check "plugin: ... with the restart warning" contains "$out" "so every instance restarts"
+out="$(PLUGIN=present PLUGIN_CHART=plugin-barman-cloud-0.8.1 pg x "$IMG:1.29.4" install_barman_plugin)"
+check "plugin: one that is there beside operator 1.29 -> left alone, exit 0, a warning" \
+  bash -c '[[ "$1" == *"warn "*"Upgrade the"*rc=0 && ! -s "$2" ]]' _ "$out" "$CALLS"
 out="$(OPERATOR=fail pg x "$IMG:1.30.3" install_barman_plugin)"
 check "plugin: operator version unreadable -> no helm call" changed_nothing
 check "plugin: operator version unreadable -> exit 1" contains "$out" "rc=1"
@@ -286,6 +292,7 @@ check "cluster: another image runs -> warns, changes nothing" \
   bash -c '[[ "$1" == *"runs live-image"*rc=0 && ! -s "$2" ]]' _ "$out" "$CALLS"
 out="$(CLUSTER=absent pg x x create_postgres_cluster)"
 check "cluster: absent -> created" grep -q '^kubectl apply' "$CALLS"
+fresh_envs
 for f in ensure_backup_s3_secret ensure_pg_readonly_secret; do
   out="$(SECRET=fail pg x x "$f")"
   check "$f: failed read -> no new key" changed_nothing
@@ -363,6 +370,58 @@ EOF
     check "$f: ${file#"$WORK/envs/"}: the Secret twice -> failure, nothing applied" \
       bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
   done
+
+  # Where a saved copy can be: any name that the SOPS tools take, and never "none" without a look.
+  for v in secrets.sops/bundle.yml secrets.sops/bundle.yaml; do
+    fresh_envs; printf '%s\n' "$mine" > "$WORK/envs/fake/$v"
+    out="$(SECRET=absent pg x x "$f")"
+    check "$f: saved in $v -> that value is applied, none generated" \
+      bash -c '[[ "$1" == *rc=0 && "$2" == saved-value ]] && ! grep -q "^openssl" "$3"' _ "$out" "$(field "$WORK/applied")" "$CALLS"
+  done
+  fresh_envs; v="$WORK/envs/fake/secrets.sops/bundle.yml"
+  printf 'kind: ENC[x]\nmetadata: {name: "ENC[x]"}\n' > "$v"; printf '%s\n' "$mine" > "$v.clear"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: saved in a file with encrypted metadata -> that value is applied" \
+    bash -c '[[ "$1" == *rc=0 && "$2" == saved-value ]]' _ "$out" "$(field "$WORK/applied")"
+  out="$(COND=1 SECRET=absent SOPS=fail pg x x "$f")"
+  check "$f: ... that cannot be decrypted -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+  fresh_envs; mkdir "$WORK/envs/fake/secrets.plain"; printf '%s\n' "$mine" > "$WORK/envs/fake/secrets.plain/bundle.yml"
+  out="$(COND=1 SECRET=absent pg x x "$f")"
+  check "$f: saved only in secrets.plain/bundle.yml -> failure that names it, no new value" \
+    bash -c '[[ "$1" == *"fake/secrets.plain/bundle.yml"*rc=1 && "$1" != *saved-value* && ! -s "$2" ]]' _ "$out" "$CALLS"
+  for v in secrets.sops secrets.plain; do
+    fresh_envs; mkdir -p "$WORK/envs/fake/$v"; ln -s /nonexistent/file "$WORK/envs/fake/$v/bundle.yaml"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: a dangling link in $v -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+    fresh_envs; rm -rf "$WORK/envs/fake/$v"; ln -s /nonexistent/folder "$WORK/envs/fake/$v"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: $v is a dangling link -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+    # Root can read everything, so there is nothing to see as root.
+    [[ "$(id -u)" != 0 ]] || continue
+    for mode in "0600 $v" "0300 $v" "0000 $v" "0000 $v/bundle.yml" "0600"; do
+      fresh_envs; mkdir -p "$WORK/envs/fake/$v"; printf '%s\n' "$mine" > "$WORK/envs/fake/$v/bundle.yml"
+      file="$WORK/envs/fake"; [[ "$mode" != *" "* ]] || file="$file/${mode#* }"
+      chmod "${mode%% *}" "$file"
+      out="$(COND=1 SECRET=absent pg x x "$f")"
+      chmod 0700 "$file"
+      check "$f: copy in $v, mode ${mode%% *} on fake${file#"$WORK/envs/fake"} -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+    done
+  done
+  fresh_envs; printf -- '- a list\n' > "$WORK/envs/fake/secrets.sops/list.yaml"; : > "$WORK/envs/fake/secrets.sops/empty.yml"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: files without any object are no copy and no failure" \
+    bash -c '[[ "$1" == *rc=0 && "$2" == generated* ]]' _ "$out" "$(field "$WORK/applied")"
+  rm -rf "$WORK/envs"; mkdir -p "$WORK/envs/fake"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: a new environment without those folders -> a value is generated" \
+    bash -c '[[ "$1" == *rc=0 && "$2" == generated* ]]' _ "$out" "$(field "$WORK/applied")"
+  # Line breaks at the end of the value, which is the last thing in the file.
+  fresh_envs
+  printf 'kind: Secret\nmetadata: {name: %s, namespace: postgres}\nstringData:\n  %s: u\n  %s: |+\n    saved-value\n\n\n' "$name" "$other_key" "$key" > "$copy"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: line breaks at the end of the saved value arrive" \
+    [ "$(yq -N -o=json '.' "$WORK/applied" | jq -c ".stringData.$key")" = '"saved-value\n\n\n"' ]
+
   fresh_envs
   out="$(SECRET=absent TRACE=1 pg x x "$f")"
   check "$f: bash -x does not print the value" bash -c '[[ "$1" == *"+ "* && "$1" != *generated[0-9]* ]]' _ "$out"
@@ -440,7 +499,7 @@ check "PostgreSQL exporter: no Secret -> a skip" bash -c '[[ "$1" == *rc=0 && ! 
 echo "== 3. mysql.sh: exporter user and Secret carry the same password"
 { cat "$WORK/xtrace.sh"
   sed -n "/^MYSQL_ROOT_SH='/,/'\$/p" "$MY"
-  for f in read_live live_mysql_pod get_mysql_root_password get_mysql_pod get_mysql_host secret_manifest plain_password; do fn_if "$MY" "$f"; done
+  for f in read_live live_mysql_pod get_mysql_root_password get_mysql_pod get_mysql_host secret_manifest plain_password exporter_login; do fn_if "$MY" "$f"; done
   for f in mysql_root apply_mysql_secret; do fn "$MY" "$f"; done
   for f in install_percona_operator create_mysql_instance deploy_mysql_exporter provision_credentials; do fn "$MY" "$f"; done
   # Its dashboard JSON has a lone } too, so this one is cut up to the line that calls it.
@@ -450,6 +509,11 @@ echo "== 3. mysql.sh: exporter user and Secret carry the same password"
 mkdir -p "$WORK/bin" "$WORK/users-secret"; printf rootpw > "$WORK/users-secret/root"
 cat > "$WORK/bin/mysql" <<EOF
 #!/bin/sh
+if [ "\$1" = -uexporter ]; then
+  [ -z "\$LOGIN_ERROR" ] || { echo "\$LOGIN_ERROR" >&2; exit 1; }
+  [ -n "\$MYSQL_PWD" ] && [ "\$MYSQL_PWD" = "\$USER_PW" ] && exit 0
+  echo "ERROR 1045 (28000): Access denied for user 'exporter'@'localhost' (using password: YES)" >&2; exit 1
+fi
 [ "\$1 \$MYSQL_PWD" = "-uroot rootpw" ] || exit 1
 sql="\$(cat)"
 printf '%s\n' "\$sql" >> "$WORK/sql"
@@ -459,19 +523,22 @@ EOF
 chmod +x "$WORK/bin/mysql"
 # my <password in the live Secret> [function] -> output and "rc=<n>"; EXPORTER_SECRET, OPERATOR, CRD
 # CLUSTER, ROOT_SECRET, PODS and OBS_NS are the states of the live objects, STATE is the cluster's status.
+# USER_PW is the password that the user exporter has in MySQL (none: every login is refused), LOGIN_ERROR
+# what its login says instead; HOST=fail|empty: get_mysql_host; RAND=fail|short: openssl rand.
 # SQL=<text>: the statement with that text fails; SECRET_WRITE=fail, APPLY=fail, HELM=fail; B64=fail: base64
 # cannot encode; TRACE=1: set -x. A Secret that kubectl got is in secret.yaml, its values, encoded and
 # decoded, in secret-values; every other manifest is in exporter.yaml.
 # shellcheck disable=SC2329  # helpers of the sourced function
 my() {
-( for f in "$CALLS" "$WORK"/{sql,secret-password,secret-values,secret.yaml,exporter.yaml}; do : > "$f"; done
+( for f in "$CALLS" "$WORK"/{sql,exec-args,secret-password,secret-values,secret.yaml,exporter.yaml}; do : > "$f"; done
   log() { :; }; info() { :; }; warn() { echo "warn $*" >&2; }; err() { echo "err $*" >&2; }
   pod_exec() { # -n mysql exec [-i] <pod> -c mysql -- sh -c <script> <args...>
-    echo "mysql_root" >> "$CALLS"
+    printf '%s\n' "$*" >> "$WORK/exec-args"
+    [[ "$*" == *-uexporter* ]] || echo "mysql_root" >> "$CALLS"   # a login changes nothing
     [[ "$*" == "-n mysql exec -i mysql-0 -c mysql -- sh -c "* ]] || return 1
     shift 10
     local script="${1//\/etc\/mysql\/mysql-users-secret/$WORK/users-secret}"; shift
-    PATH="$WORK/bin:$PATH" FAIL_SQL="${SQL:-}" sh -c "$script" "$@"
+    PATH="$WORK/bin:$PATH" FAIL_SQL="${SQL:-}" USER_PW="${USER_PW:-}" LOGIN_ERROR="${LOGIN_ERROR:-}" sh -c "$script" "$@"
   }
   got_manifest() { # stdin
     cat > "$WORK/got.yaml"
@@ -514,6 +581,14 @@ my() {
   MYSQL_CLUSTER_NAME=mysql MYSQL_IMAGE=x MYSQL_STORAGE_CLASS=x MYSQL_STORAGE_SIZE=1Gi
   # shellcheck disable=SC1091
   source "$WORK/my.sh"
+  case "${HOST:-}" in
+    fail) get_mysql_host() { return 1; } ;;
+    empty) get_mysql_host() { :; } ;;
+  esac
+  case "${RAND:-}" in
+    fail) openssl() { [[ "$1" != rand ]] || return 1; command openssl "$@"; } ;;
+    short) openssl() { if [[ "$1" == rand ]]; then echo c2hvcnQ=; else command openssl "$@"; fi; } ;;
+  esac
   set +e
   # shellcheck disable=SC2086  # a function and its argument
   ( set -e; [[ -z "${TRACE:-}" ]] || set -x; ${2:-deploy_mysql_exporter} ) 2>&1; echo "rc=$?" )
@@ -529,7 +604,31 @@ check "an existing user gets the Secret's password" contains "$sql" "ALTER USER 
 check "the user is created first" contains "${sql%%ALTER USER*}" "CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${pw}'"
 my "already-there" >/dev/null
 check "a re-run keeps the Secret's password" [ "$(cat "$WORK/secret-password")" = "already-there" ]
-check "... and sets it on the user" contains "$(cat "$WORK/sql")" "ALTER USER 'exporter'@'%' IDENTIFIED BY 'already-there'"
+check "... and sets it on a user that has another one" contains "$(cat "$WORK/sql")" "ALTER USER 'exporter'@'%' IDENTIFIED BY 'already-there'"
+for c in "USER_PW=already-there" "LOGIN_ERROR=ERROR 1226 (42000): User 'exporter' has exceeded the 'max_user_connections' resource" \
+         "LOGIN_ERROR=ERROR 1203 (42000): User exporter already has more than 'max_user_connections' active connections"; do
+  # shellcheck disable=SC2163  # an assignment
+  out="$(export "$c"; SQL='IDENTIFIED BY' my "already-there")"
+  check "the user has the Secret's password (${c:0:22}) -> its account is not changed, only the grant, exit 0" \
+    bash -c '[[ "$1" == *rc=0 && "$(cat "$2")" == "GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO "* && "$3" == already-there ]]' _ "$out" "$WORK/sql" "$(cat "$WORK/secret-password")"
+done
+check "the login's password is not in kubectl's arguments" bash -c 'grep -q -- -uexporter "$1" && ! grep -q already-there "$1"' _ "$WORK/exec-args"
+for c in "ERROR 2002 (HY000): Can't connect to local MySQL server" "ERROR 1862 (HY000): already-there" "error: unable to upgrade connection: already-there"; do
+  out="$(LOGIN_ERROR="$c" my "already-there")"
+  check "the login fails with '${c%%:*}' -> exit 1, nothing changed, the error text is not shown" \
+    bash -c '[[ "$1" == *"Could not find out"*rc=1 && "$1" != *already-there* && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+for c in HOST=fail HOST=empty; do
+  # shellcheck disable=SC2163
+  out="$(export "$c"; my "already-there")"
+  check "MySQL's host name: $c -> exit 1, nothing changed" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+for c in RAND=fail RAND=short; do
+  # shellcheck disable=SC2163
+  out="$(export "$c"; EXPORTER_SECRET=absent my "")"
+  check "new password: $c -> exit 1 before any SQL" bash -c '[[ "$1" == *"Could not generate"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+my "already-there" >/dev/null
 first="$(template)"
 my "already-there" >/dev/null
 check "the same password -> the same pod template, no restart" [ "$first" = "$(template)" ]
@@ -579,7 +678,7 @@ check "Secret there without MYSQL_PASSWORD -> exit 1, says so" \
 for v in $'live-secret-pw\n' $'live-secret\npw' "live-secret'pw" 'live-secret\pw' 'live-secret pw' 'live-secret#pw' 'live-secret"pw' 'live-secret-pé'; do
   out="$(my "$v")"
   check "exporter password $(printf %q "$v"): refused before any SQL, not shown" \
-    bash -c '[[ "$1" == *"does not support"*rc=1 && "$1" != *live-secret* && ! -s "$2" ]]' _ "$out" "$CALLS"
+    bash -c '[[ "$1" == *"does not support"*"Delete the Secret to get a new password"*rc=1 && "$1" != *live-secret* && ! -s "$2" ]]' _ "$out" "$CALLS"
 done
 my 'aZ09+/=_.:@~-' >/dev/null
 check "every supported character arrives unchanged" [ "$(cat "$WORK/secret-password")" = 'aZ09+/=_.:@~-' ]
@@ -633,11 +732,12 @@ check "app credentials: bash -x does not print the password" bash -c '[[ -n "$1"
 my "already-there" >/dev/null
 check "MySQL exporter: its only argument is --config.my-cnf with the mounted file" \
   [ "$(template | yq '.spec.containers[0].args | join(" ")')" = "--config.my-cnf=/etc/mysql-exporter/.my.cnf" ]
-check "MySQL exporter: that file is the .my.cnf of the Secret that was written" \
-  bash -c '[[ "$1" == "$2" && "$3" == *"password=already-there"* ]]' _ \
+check "MySQL exporter: that file is the .my.cnf of the Secret that was written, with user, password, host and port" \
+  bash -c '[[ "$1" == "$2" && "$3" == "$4" ]]' _ \
   "$(template | yq -o=json | jq -r '.spec as $s | $s.containers[0].volumeMounts[] | . as $m | $s.volumes[] | select(.name == $m.name) | .secret | .secretName + " " + .items[0].key + " " + $m.mountPath + "/" + .items[0].path')" \
   "$(yq .metadata.name "$WORK/secret.yaml") .my.cnf $(template | yq '.spec.containers[0].args[0] | sub("--config.my-cnf=", "")')" \
-  "$(yq '.data[".my.cnf"] | @base64d' "$WORK/secret.yaml")"
+  "$(yq '.data[".my.cnf"] | @base64d' "$WORK/secret.yaml")" \
+  $'[client]\nuser=exporter\npassword=already-there\nhost=mysql-mysql.mysql.svc.cluster.local\nport=3306'
 check "the manifest parses" bash -c 'yq eval -e "select(.kind == \"Deployment\")" "$1" >/dev/null' _ "$WORK/exporter.yaml"
 
 # --- 4. dashboard files that the values no longer list -----------------------------------------------
@@ -701,7 +801,8 @@ check "no dashboards key -> no container either" lacks "$out" "extraInitContaine
 # The step of the script itself, from the call to the line before the values are used.
 sed -n '/^  grafana_prune_block=/,/^  grafana_values_guard "\$grafana_values"$/p' "$OBS" | sed '$d' > "$WORK/prune-step.sh"
 # shellcheck disable=SC2030,SC2034,SC2329  # read by the pieces of the script
-prune_step() { # <values file>: adds the block to the file, as a run does; FAIL=<yq|jq|tr|block>
+prune_step() { # <values file>: adds the block to the file, as a run does; FAIL=<yq|jq|tr|block>,
+# or a list that is short without a failure: FAIL=<yq-short|jq-short>, or an unknown count: FAIL=count
   ( set +e
     ( set -e
       warn() { echo "warn $*" >&2; }
@@ -713,6 +814,9 @@ prune_step() { # <values file>: adds the block to the file, as a run does; FAIL=
         yq) yq() { command yq -o=yaml "${@/-o=json/}" 2>/dev/null | head -n 1; return 1; } ;;
         jq) jq() { command jq "$@" | cut -d' ' -f1; return 1; } ;;
         tr) tr() { command tr "$@" | cut -d' ' -f1; return 1; } ;;
+        yq-short) yq() { if [[ "$*" == *-o=json* ]]; then command yq "$@" | command jq -c 'del(.kubernetes.nodes)'; else command yq "$@"; fi; } ;;
+        jq-short) jq() { command jq "$@" | sed 's/ [^ ]*$//'; } ;;
+        count) yq() { [[ "$*" != *length* ]] || return 1; command yq "$@"; } ;;
         block) grafana_prune_init_container() { printf 'extraInitContainers:\n  - name: prune-dashboards\n'; return 1; } ;;
       esac
       # shellcheck disable=SC1091
@@ -721,7 +825,7 @@ prune_step() { # <values file>: adds the block to the file, as a run does; FAIL=
 cp "$WORK/values.yaml" "$WORK/step.yaml"; out="$(prune_step "$WORK/step.yaml")"
 check "the script adds the container to the Grafana values" \
   [ "$(yq '.extraInitContainers | map(.name) | join(" ")' "$WORK/step.yaml") $out" = "prune-dashboards rc=0" ]
-for v in yq jq tr block; do
+for v in yq jq tr block yq-short jq-short count; do
   cp "$WORK/values.yaml" "$WORK/step.yaml"; out="$(FAIL=$v prune_step "$WORK/step.yaml")"
   # The script has no tr here any more; when it does not fail, the container has the whole list.
   if [[ "$out" == *warn* || "$v" != tr ]]; then
@@ -750,7 +854,19 @@ kubernetes: {"end\n": {}}
 kubernetes: {"$(id)": {}}
 kubernetes: {a/b: {}}
 kubernetes: [x]
+kubernetes: {on: {}}
+kubernetes: {No: {}}
+kubernetes: {y: {}}
+kubernetes: {TRUE: {}}
+kubernetes: {null: {}}
+kubernetes: {1e3: {}}
+kubernetes: {0x10: {}}
+kubernetes: {2001-01-01: {}}
+off: {x: {}}
 EOF
+printf 'dashboards:\n  default: {on-call: {}, node: {}, _yes: {}}\n' > "$WORK/step.yaml"; prune_step "$WORK/step.yaml" >/dev/null
+check "a name that only starts like such a word is fine" \
+  grep -qF 'keep=" default/_yes.json default/node.json default/on-call.json "' "$WORK/step.yaml"
 
 # --- 5. the pins in the rendered manifests -------------------------------------------------------------
 echo "== 5. rendered manifests"
