@@ -347,6 +347,7 @@ cp "$HERE/guard-stubs/nft" "$GUARD_BIN/nft.package"
 }
 chmod +x "$GUARD_BIN"/*
 # The parts below do not depend on each other: four at a time, printed in the order given.
+# shellcheck disable=SC2030,SC2031  # the count of a part leaves its subshell in a file
 parts() { # <"function argument...">...: runs each in a process of its own, with hosts of its own ($PART)
   local p file
   for p in "$@"; do
@@ -431,6 +432,12 @@ rules() { # the files, the rule, a reboot, a second run
     "$g/$CHECK" "$g/$RULES" "$g/$UNIT" "$g/$DROP_IN" "$g/$AGENT_DROP_IN"
   check "no temporary file is left" no_leftovers
   check "unit: after the network, whose interfaces it checks" [ "$(grep -cE '^(Wants|After)=network-online.target$' "$g/$UNIT")" = 2 ]
+  # systemd's default dependencies bring local file systems (the rules, nft) and a stop at shutdown.
+  check "unit: keeps systemd's default dependencies" bash -c '! grep -q DefaultDependencies "$1"' _ "$g/$UNIT"
+  for d in k3s k3s-agent; do
+    check "drop-in of $d: wants the guard's unit and starts after it" \
+      [ "$(grep -cE '^(Wants|After)=infra-nodeport-guard.service$' "$g/etc/systemd/system/$d.service.d/infra-nodeport-guard.conf")" = 2 ]
+  done
   check "unit: stopping it does not open the range" bash -c '! grep -q "^ExecStop" "$1"' _ "$g/$UNIT"
   boot; check "after a reboot the range is closed again" [ "$(closed_on)" = eth0 ]
   guard; check "again: exit 0, one rule" [ "$rc" = 0 -a "$(closed_on)" = eth0 ]
@@ -454,11 +461,14 @@ replaced() { # rules that change
 }
 # Every write that can fail, call by call: the check, the rules, the unit, the two drop-ins. The stand-ins' own
 # commands are not counted, so each number is a call of the script.
+installed() { (cd "$g" && find etc usr -type f -exec cksum {} + | sort); }
 writes() { # <command:call>...: every write that can fail
   for w in "$@"; do
-    moved "w-${w/:/-}"; breaks "${w%:*}" "${w#*:}"; guard
+    moved "w-${w/:/-}"; before="$(installed)"; breaks "${w%:*}" "${w#*:}"; guard
     check "write fails ($w): exit code says so, no success message, still protected, no temporary file" \
       [ "$rc" != 0 -a "$(lacks "$out" "are closed on" && echo yes)" = yes -a -n "$(closed_on)" -a "$(no_leftovers && echo yes)" = yes ]
+    # Until the first mv everything is written beside its target.
+    [[ "$w" == mv:* ]] || check "write fails ($w): every installed file is as it was" [ -n "$before" -a "$(installed)" = "$before" ]
     breaks; guard; check "write fails ($w): the next run repairs it" [ "$rc" = 0 -a "$(closed_on)" = eth1 ]
   done
 }

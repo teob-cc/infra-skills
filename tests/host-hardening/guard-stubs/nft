@@ -3,7 +3,7 @@
 # which nft 1.0.9 and 1.1 list it (live.sh compares with the real ones): a set of one without braces, protocols in
 # the order of their numbers, as numbers when $G/no-protocol-names exists, the counter's values.
 # $G/fail/nft-check, nft-load: that call fails, and a failed load leaves the table as it was (nft files are
-# transactions). $G/fail/nft-ignore: the load says it worked and changes nothing.
+# transactions). $G/fail/nft-ignore: the load says it worked and changes nothing. An empty file is right for nft, too.
 # Its own commands go through `command -p`, past the fail-on-demand stand-ins: an injected failure is the script's.
 echo "nft $*" >> "$G/calls"
 state="$G/kernel/table"
@@ -11,11 +11,12 @@ missing() { echo "Error: No such file or directory"; exit 1; }
 case "$1" in
   -c)
     [[ ! -e "$G/fail/nft-check" ]] || { echo "Error: syntax error"; exit 1; }
-    command -p grep -q '^table inet infra_nodeports {$' "$3" ;;
+    [[ -e "$3" && ! -s "$3" ]] || command -p grep -q '^table inet infra_nodeports {$' "$3" ;;
   -f)
     [[ ! -e "$G/fail/nft-load" ]] || { echo "Error: Could not process rule: Device or resource busy"; exit 1; }
     [[ ! -e "$G/fail/nft-ignore" ]] || exit 0
     [[ -r "$2" ]] || { echo "Error: Could not open file \"$2\""; exit 1; }
+    [[ -s "$2" ]] || exit 0
     declared="$(command -p grep -nx 'table inet infra_nodeports' "$2" | command -p head -1 | command -p cut -d: -f1)"
     deleted="$(command -p grep -nx 'delete table inet infra_nodeports' "$2" | command -p head -1 | command -p cut -d: -f1)"
     # Deleting a table that is not there is an error, and the file is one transaction.
