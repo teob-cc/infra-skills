@@ -243,17 +243,13 @@ jobs:
 
           # Update image tag in values.yaml using IMAGE_TAG env var
           VALUES_FILE="${CHART_SRC}/values.yaml"
-          cat "$VALUES_FILE"
           sed -i -E "s/^([[:space:]]*tag:)[[:space:]]*(\"[^\"]*\"|[^[:space:]]+)$/\1 \"${IMAGE_TAG}\"/" "$VALUES_FILE"
           
-          echo "Verifying image tag in values.yaml contains IMAGE_TAG=$IMAGE_TAG"
+          # Only the expected tag goes to the log: values.yaml can hold anything.
           if grep -Eq "^[[:space:]]*tag:[[:space:]]*\"${IMAGE_TAG}\"" "$VALUES_FILE"; then
-            echo "OK: Found expected tag line:"
-            grep -n "^[[:space:]]*tag:" "$VALUES_FILE"
+            echo "OK: $VALUES_FILE has the image tag $IMAGE_TAG"
           else
-            echo "ERROR: Didn't find expected tag in $VALUES_FILE"
-            echo "--- $VALUES_FILE ---"
-            sed -n '1,200p' "$VALUES_FILE"
+            echo "ERROR: no image tag $IMAGE_TAG in $VALUES_FILE: it needs a line 'tag: <value>'" >&2
             exit 1
           fi
 
