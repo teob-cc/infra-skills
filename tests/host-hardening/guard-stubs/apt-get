@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for apt-get in tests/host-hardening/run.sh: installing nftables puts nft into $G/bin. It reads its
+# standard input to the end, as a real package script may: the caller's script must not be in there.
+# $G/fail/apt-update, apt-install: that call fails.
+command -p cat > "$G/apt-stdin"
+echo "apt-get $*" >> "$G/calls"
+case " $* " in
+  *" update "*) [[ ! -e "$G/fail/apt-update" ]] || { echo "E: Failed to fetch" >&2; exit 100; } ;;
+  *" install "*" nftables "*)
+    [[ ! -e "$G/fail/apt-install" ]] || { echo "E: Unable to locate package nftables" >&2; exit 100; }
+    command -p cp "$(dirname "$0")/nft.package" "$G/bin/nft" ;;
+  *) echo "apt-get stand-in: unexpected: $*" >&2; exit 64 ;;
+esac

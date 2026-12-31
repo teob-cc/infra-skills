@@ -1,34 +1,75 @@
 #!/usr/bin/env bash
-# Stand-in for systemctl in tests/host-hardening/run.sh. It runs the commands of the unit infra-nodeport-guard
-# as systemd does for a oneshot unit with RemainAfterExit, and keeps loaded, enabled and active in $G/systemd.
-# Like systemd it uses the unit as of the last daemon-reload. $G/fail/systemctl-<verb>: that call fails.
+# Stand-in for systemctl in tests/host-hardening/run.sh. It keeps enabled and active units in $G/systemd, runs the
+# commands of their files, and uses those files as of the last daemon-reload, like systemd. What it knows of
+# systemd (live.sh shows the same with the real one):
+#   infra-nodeport-guard  oneshot with RemainAfterExit: every ExecStart or ExecReload line in order, the first that
+#                         fails ends it; starting an active unit does nothing
+#   k3s, k3s-agent        there when $G/k3s-installed names them; a start first starts what the drop-ins name under
+#                         Wants= (its failure does not count) or Requires= (it does), then runs every
+#                         ExecStartPre=, and only then writes "<unit> runs" to $G/calls and a new $G/systemd/<unit>.pid.
+#                         Stopping or restarting a unit does the same to those that name it under Requires=.
+# $G/fail/systemctl-<verb>: that call fails.
 echo "systemctl $*" >> "$G/calls"
-s="$G/systemd"; unit="$G/etc/systemd/system/infra-nodeport-guard.service"
+s="$G/systemd"
 args=()
 for a in "$@"; do [[ "$a" == --quiet || "$a" == --now ]] || args+=("$a"); done
-verb="${args[0]}"
+verb="${args[0]}"; unit="${args[1]:-}"; unit="${unit%.service}"
 [[ ! -e "$G/fail/systemctl-$verb" ]] || { echo "Failed to $verb" >&2; exit 1; }
-run() { # <key>: the unit's command; no such line: fails, as for a unit that cannot reload
-  local line; line="$(sed -n "s/^$1=//p" "$s/loaded")"
-  [[ -n "$line" ]] || return 1
-  # shellcheck disable=SC2086  # the command's words
-  $line >&2
+lines() { # <unit> <key>: the values, from the unit as loaded
+  [[ ! -e "$s/loaded.$1" ]] || command -p sed -n "s/^$2=//p" "$s/loaded.$1"
 }
-start() { [[ -e "$s/active" ]] || { run ExecStart && touch "$s/active"; }; }
-stop() { [[ ! -e "$s/active" ]] || { rm "$s/active"; run ExecStop; }; }
+run() { # <unit> <key>: its commands; no such line: fails, as for a unit that cannot reload
+  local all line; all="$(lines "$1" "$2")"
+  [[ -n "$all" ]] || return 1
+  while IFS= read -r line; do
+    # shellcheck disable=SC2086  # the command's words
+    $line >&2 </dev/null || return 1
+  done <<<"$all"
+}
+known() { [[ -e "$s/loaded.$1" ]] && { [[ "$1" == infra-nodeport-guard ]] || command -p grep -qx "$1" "$G/k3s-installed" 2>/dev/null; }; }
+start() { # <unit>
+  local other
+  [[ ! -e "$s/active.$1" ]] || return 0
+  if [[ "$1" == infra-nodeport-guard ]]; then
+    run "$1" ExecStart || { : > "$s/failed.$1"; return 1; }
+    command -p rm -f "$s/failed.$1"
+  else
+    for other in $(lines "$1" Wants); do start "${other%.service}" || true; done
+    for other in $(lines "$1" Requires); do start "${other%.service}" || return 1; done
+    [[ -z "$(lines "$1" ExecStartPre)" ]] || run "$1" ExecStartPre || return 1
+    echo "$1 runs" >> "$G/calls"; echo "$RANDOM$RANDOM" > "$s/$1.pid"
+  fi
+  : > "$s/active.$1"
+}
+bound() { local u; for u in k3s k3s-agent; do [[ "$(lines "$u" Requires)" != *"$1"* || ! -e "$s/active.$u" ]] || echo "$u"; done; }
+stop() { # <unit>
+  local other
+  for other in $(bound "$1"); do stop "$other"; done
+  [[ -e "$s/active.$1" ]] || return 0
+  command -p rm -f "$s/active.$1" "$s/$1.pid"
+  [[ -z "$(lines "$1" ExecStop)" ]] || run "$1" ExecStop
+}
 if [[ "$verb" == daemon-reload ]]; then
-  [[ ! -e "$unit" ]] || cp "$unit" "$s/loaded"; exit 0
+  for u in infra-nodeport-guard k3s k3s-agent; do
+    command -p rm -f "$s/loaded.$u"
+    for f in "$G/etc/systemd/system/$u.service" "$G/etc/systemd/system/$u.service.d"/*.conf; do
+      [[ ! -e "$f" ]] || command -p cat "$f" >> "$s/loaded.$u"
+    done
+  done
+  exit 0
 fi
-[[ "${args[1]:-}" == infra-nodeport-guard.service || "${args[1]:-}" == infra-nodeport-guard ]] || exit 0
-[[ -e "$s/loaded" ]] || { echo "Unit not found." >&2; exit 5; }
+case "$unit" in infra-nodeport-guard|k3s|k3s-agent) ;; *) exit 0 ;; esac
+known "$unit" || { echo "Unit $unit.service not found." >&2; exit 5; }
 case "$verb" in
-  enable) grep -q '^WantedBy=sysinit.target$' "$s/loaded" && touch "$s/enabled" ;;
-  disable) rm -f "$s/enabled"; [[ "$*" != *--now* ]] || stop ;;
-  is-enabled) [[ -e "$s/enabled" ]] ;;
-  is-active) [[ -e "$s/active" ]] ;;
-  start) start ;;
-  stop) stop ;;
-  restart) stop; start ;;
-  reload) [[ -e "$s/active" ]] && run ExecReload ;;
+  enable) [[ "$unit" != infra-nodeport-guard || "$(lines "$unit" WantedBy)" == multi-user.target ]] && : > "$s/enabled.$unit" ;;
+  disable) command -p rm -f "$s/enabled.$unit"; [[ "$*" != *--now* ]] || stop "$unit" ;;
+  is-enabled) [[ -e "$s/enabled.$unit" ]] ;;
+  is-active) [[ -e "$s/active.$unit" ]] ;;
+  start) start "$unit" ;;
+  stop) stop "$unit" ;;
+  restart) again="$(bound "$unit")"; stop "$unit"; start "$unit" || exit 1; for u in $again; do start "$u"; done ;;
+  reload) [[ -e "$s/active.$unit" ]] && run "$unit" ExecReload ;;
+  reload-or-restart)
+    if [[ ! -e "$s/active.$unit" ]]; then start "$unit"; elif [[ -n "$(lines "$unit" ExecReload)" ]]; then run "$unit" ExecReload; else stop "$unit"; start "$unit"; fi ;;
   *) echo "systemctl stand-in: unexpected: $*" >&2; exit 64 ;;
 esac

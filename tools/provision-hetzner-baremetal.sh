@@ -22,8 +22,8 @@
 #   UFW_ALLOW_WG1=true (81/udp, a second WireGuard interface).
 # - sshd takes keys only: password login and X11 forwarding are turned off (provision::sshd_hardening_script).
 # - The NodePort range (30000-32767) is closed on the public interfaces, which UFW cannot do
-#   (provision::nodeport_guard_script). Without that a server is not marked as provisioned. PUBLIC_INTERFACES in
-#   env.properties names the interfaces when they cannot be told from the default routes.
+#   (provision::nodeport_guard_script). Without that a server is not marked as provisioned and k3s does not start.
+#   PUBLIC_INTERFACES in env.properties names the interfaces when they cannot be told from the default routes.
 # - K3S_AUDIT_LOG=true in env.properties turns on the Kubernetes API audit log (about 1 GB at most); off by default.
 # - NIC for VLAN link is auto-detected on the remote as the default route's iface.
 # - You can override with REMOTE_IFACE via env.properties if desired.
@@ -1237,6 +1237,13 @@ skip_if_done() {
 }
 
 if [[ -f "$MARKER_COMPLETE" ]]; then
+  # Finished once is not guarded now: ask again. A server from before the guard (step 2c) stays as it is.
+  if ! is_step_done "02c-nodeport-guard" && [[ ! -e /etc/systemd/system/infra-nodeport-guard.service ]]; then
+    echo "[postinstall] WARNING: this server is from before the NodePort guard: ports 30000-32767 answer on its public address."
+  elif ! /usr/local/sbin/infra-nodeport-guard-check || ! systemctl is-enabled --quiet infra-nodeport-guard.service; then
+    echo "[postinstall] ERROR: postinstall already applied, but the NodePort guard does not hold now (see NodePorts in .claude/skills/provision/SKILL.md)."
+    exit 1
+  fi
   echo "[INFO] Postinstall already applied; exiting."
   exit 0
 fi
@@ -1266,7 +1273,7 @@ else
   echo "[postinstall] Installing base packages (kernel, locales, tools) ..."
   OS_RELEASE=$(. /etc/os-release && echo "${VERSION_ID:-24.04}")
   apt install -y --install-recommends "linux-generic-hwe-${OS_RELEASE}" \
-    locales ufw nftables git vlan binutils make \
+    locales ufw git vlan binutils make \
     libcurl4-openssl-dev libsqlite3-dev curl \
     apt-transport-https gnupg2 sudo kubetail tailscale
   mark_step "02-apt-update-packages"
@@ -1319,7 +1326,8 @@ fi
 # UFW sees them. The text comes from provision::nodeport_guard_script.
 # It runs before Tailscale and k3s and stops the postinstall when it fails: until then there are no NodePorts, SSH
 # is open as it was, and no completion marker is written, so the next run starts here again. It is not skipped
-# when it has run before: it replaces its rules in one step.
+# when it has run before: it replaces its rules in one step. It also installs nftables when that is missing, which
+# is why step 2 does not: an installation that an older version began has step 2 behind it.
 echo "[postinstall] Closing the NodePort range on the public interfaces"
 if (
 @NODEPORT_GUARD@
@@ -1802,6 +1810,11 @@ if skip_if_done "14b-traefik-config" "Traefik externalTrafficPolicy configuratio
   :
 else
   if [[ "@WORKER_MODE@" != "true" ]]; then
+    # systemd would hold k3s back too (its drop-in from step 2c), but the wait below would blame the audit log.
+    if ! /usr/local/sbin/infra-nodeport-guard-check; then
+      echo "[postinstall] ERROR: the NodePort guard does not hold (see [nodeport-guard] above), so k3s is not started. Stopped."
+      exit 1
+    fi
     echo "[postinstall] Starting k3s temporarily to configure Traefik..."
     systemctl start k3s 2>/dev/null || true
     
@@ -1976,9 +1989,9 @@ fi
 
 # Step 17: Mark completion and reboot
 # Never complete while NodePorts may be open (step 2c): no marker, no reboot, and the next run repeats step 2c.
-if ! is_step_done "02c-nodeport-guard" || ! systemctl is-active --quiet infra-nodeport-guard.service \
-  || ! nft list table inet infra_nodeports >/dev/null 2>&1; then
-  echo "[postinstall] ERROR: the NodePort range is not closed (systemctl status infra-nodeport-guard). Not marked as complete."
+if ! is_step_done "02c-nodeport-guard" || ! /usr/local/sbin/infra-nodeport-guard-check \
+  || ! systemctl is-enabled --quiet infra-nodeport-guard.service; then
+  echo "[postinstall] ERROR: the NodePort guard does not hold (sudo /usr/local/sbin/infra-nodeport-guard-check). Not marked as complete."
   echo "[postinstall] Fix the cause, then run this script again on the host, as root: bash $0"
   exit 1
 fi
@@ -2297,14 +2310,14 @@ if $DEFAULT_RUN_ALL; then
               ACTIVE_SSH_PORT=22
               REMOTE_STATE="installed"
             else
-              info "SSH is reachable but neither root nor admin login is available. Assuming already provisioned; exiting."
-              info "Hint: Use --wipe flag to force full reprovisioning of an existing server."
-              exit 0
+              err "SSH answers on ${HOSTNAME}, but neither root nor admin can log in: its state is unknown, NOT counted as provisioned."
+              err "Check the SSH key and the Tailscale connection, then run this again. --wipe reinstalls the server and erases it."
+              exit 1
             fi
           else
-            info "SSH is reachable but neither root nor admin login is available. Assuming already provisioned; exiting."
-            info "Hint: Use --wipe flag to force full reprovisioning of an existing server."
-            exit 0
+            err "SSH answers on ${HOSTNAME}, but neither root nor admin can log in: its state is unknown, NOT counted as provisioned."
+            err "Check the SSH key and the Tailscale connection, then run this again. --wipe reinstalls the server and erases it."
+            exit 1
           fi
         fi
       fi

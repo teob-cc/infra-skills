@@ -2037,22 +2037,35 @@ SSHD_HARDENING_SCRIPT
 }
 
 # Prints a root shell script (bash) that closes the Kubernetes NodePort range (30000-32767; TCP, UDP and SCTP) on
-# the public interfaces.
+# the public interfaces, and keeps k3s down while that is not so.
 # Why not UFW: kube-proxy redirects a NodePort in the nat table, before UFW's INPUT rules see the packet, so
 # every Service of type NodePort or LoadBalancer answers on the public address whatever `ufw status` says.
 # The rule sits in a table of its own, after connection tracking and before that redirect. Only NEW
 # connections that arrive on a public interface are dropped: replies to the server's own connections from a
 # port in the range pass. Ingress on 80/443 is not affected (it is not in the range), nor are SSH, Tailscale, a
 # VLAN or private network interface, and traffic between pods.
-# A pod's hostPort is published the same way and is NOT covered: it is outside the range.
-# Which interfaces: those with a default route (IPv4 or IPv6, every nexthop) and a public address. A private
-# interface with a default route is left out, and named in the output. When none has a public address, or the
-# routes cannot be read, it refuses: name the interfaces then (PUBLIC_INTERFACES in env.properties).
-# The rules are replaced in one nft transaction, never through a stop of the unit (that deletes the table), and
-# success is reported only from what `nft list` shows afterwards.
-# The table is loaded at boot by a systemd unit of its own. Ubuntu's nftables.service stays off on purpose: it
-# starts with `flush ruleset`, which removes the rules of UFW, Kubernetes and Tailscale.
-# Nothing else is touched, and it is safe to run again. Undo: systemctl disable --now infra-nodeport-guard
+#
+# What it puts on the host:
+#   /usr/local/sbin/infra-nodeport-guard-check   the one check: the loaded rules are right for the public
+#                                                interfaces the host has now (provision::nodeport_guard_check)
+#   /etc/infra-nodeport-guard.nft                the rules
+#   infra-nodeport-guard.service                 loads the rules at boot, then runs the check, and fails with it
+#   k3s.service.d, k3s-agent.service.d           a drop-in each: k3s starts after that unit, and only when the
+#                                                check passes (ExecStartPre)
+# When the check fails, k3s stays down and nothing else does: SSH, Tailscale and the network do not wait for it.
+# systemd tries k3s again every 5 seconds, so it comes up by itself once the cause is gone.
+# The drop-ins say Wants= and not Requires=: Requires= would stop or restart a running k3s together with the
+# guard, and would not look again when k3s restarts later. Reloading, restarting, stopping or replacing the guard
+# never touches a running k3s, and never opens the range: the unit has no ExecStop.
+#
+# Not covered: a change of the interfaces between two checks (nothing watches them: the next start of k3s, a run
+# of the provisioner or of the check finds it); a public address on an interface without a default route in the
+# main routing table (name it in PUBLIC_INTERFACES); a pod's hostPort, which is published the same way, outside
+# the range.
+# Ubuntu's nftables.service stays off on purpose: it starts with `flush ruleset`, which removes the rules of UFW,
+# Kubernetes and Tailscale.
+# The rules are replaced in one nft transaction. Safe to run again. How to repair and to undo it: NodePorts in
+# .claude/skills/provision/SKILL.md.
 # Usage: provision::nodeport_guard_script ["<interface> ..."]   (separated by spaces or commas)
 provision::nodeport_guard_script() {
   local given="${1:-}" dev named=""
@@ -2070,94 +2083,56 @@ provision::nodeport_guard_script() {
     fi
     named="${named:+$named }${dev}"
   done
-  printf "public_interfaces='%s'\n" "$named"
   cat <<'NODEPORT_GUARD_SCRIPT'
+check=/usr/local/sbin/infra-nodeport-guard-check
 rules=/etc/infra-nodeport-guard.nft
 unit=/etc/systemd/system/infra-nodeport-guard.service
-new_rules=""
-new_unit=""
+server_drop_in=/etc/systemd/system/k3s.service.d/infra-nodeport-guard.conf
+agent_drop_in=/etc/systemd/system/k3s-agent.service.d/infra-nodeport-guard.conf
+temporary=""
 state="Nothing changed."
 set -f
 say() { echo "[nodeport-guard] $*"; }
 refuse() {
   say "ERROR: $*"
   say "$state"
-  rm -f ${new_rules:+"$new_rules"} ${new_unit:+"$new_unit"}
+  rm -f $temporary
   exit 1
+}
+# write <target> <mode>: standard input becomes a new file beside the target; its name is left in $new.
+write() {
+  new=$(mktemp "$1.XXXXXX") || refuse "cannot write beside $1"
+  temporary="$temporary $new"
+  cat >"$new" || refuse "cannot write $new"
+  chmod "$2" "$new" || refuse "cannot set the mode of $new"
 }
 
 [ "$(id -u)" = 0 ] || refuse "must run as root"
-nft_bin=$(command -v nft || true)
-[ -n "$nft_bin" ] || refuse "nft is not installed (package nftables)"
-
-# 1. The public interfaces: a default route leaves there, and they have a public address.
-routes=""
-unread=""
-for family in 4 6; do
-  if found=$(ip "-$family" -o route show default 2>&1); then
-    routes="$routes$found
-"
-  elif [ "$family" = 6 ] && [ ! -e /proc/net/if_inet6 ]; then
-    : # a kernel without IPv6
-  else
-    unread="the default routes of IPv$family cannot be read: $found"
-  fi
-done
-# A route over several links has one "dev" per nexthop. An unreachable default leads nowhere.
-candidates=$(printf '%s\n' "$routes" | awk '
-  $1 == "default" {
-    n = 0
-    for (i = 2; i < NF; i++) if ($i == "dev") { print $(i + 1); n++ }
-    if (!n) print "(none)"
-  }' | LC_ALL=C sort -u)
-public=""
-left_out=""
-for dev in $candidates; do
-  case "$dev" in
-    lo|tailscale*|wg*|awg*|cni*|flannel*|veth*) left_out="$left_out $dev"; continue ;;
-    *[!A-Za-z0-9._-]*) refuse "unexpected interface name in the default routes: $dev" ;;
-  esac
-  addresses=$(ip -o addr show dev "$dev" scope global 2>&1) || refuse "the addresses of $dev cannot be read: $addresses"
-  if printf '%s\n' "$addresses" | awk '
-    $3 == "inet" && $4 !~ /^(0|10|127)\./ && $4 !~ /^192\.168\./ && $4 !~ /^169\.254\./ \
-      && $4 !~ /^172\.(1[6-9]|2[0-9]|3[01])\./ && $4 !~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./ { n++ }
-    $3 == "inet6" && $4 !~ /^(f[cd]|fe[89ab]|::)/ { n++ }
-    END { exit !n }'; then
-    public="$public $dev"
-  else
-    left_out="$left_out $dev"
-  fi
-done
-if [ -n "$public_interfaces" ]; then
-  [ -z "$unread" ] || say "WARNING: $unread"
-  for dev in $public; do
-    case " $public_interfaces " in
-      *" $dev "*) ;;
-      *) refuse "PUBLIC_INTERFACES leaves out $dev, which has a default route and a public address" ;;
-    esac
-  done
-  for dev in $public_interfaces; do
-    # nft matches the interface's own name, not an alternative one.
-    name=$(ip -o link show dev "$dev" 2>/dev/null | sed -n 's/^[0-9]*: \([^:@]*\)[:@].*/\1/p')
-    [ "$name" = "$dev" ] || refuse "PUBLIC_INTERFACES names $dev, and this host has no such interface${name:+ (its name is $name)}"
-  done
-  wanted=$public_interfaces
-else
-  [ -z "$unread" ] || refuse "$unread"
-  [ -n "$candidates" ] || refuse "no default route, so the public interface is unknown (name it: PUBLIC_INTERFACES)"
-  [ -n "$public" ] || refuse "no interface with a default route has a public address:$left_out (name the public one: PUBLIC_INTERFACES)"
-  [ -z "$left_out" ] || say "Left out, a default route but no public address:$left_out"
-  wanted=$public
+# Here and not in a package list: an installation that an older version began has its package step behind it.
+if ! command -v nft >/dev/null; then
+  say "Installing nftables"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -o DPkg::Lock::Timeout=600 update </dev/null || refuse "apt-get update failed, and nft is not installed"
+  apt-get -o DPkg::Lock::Timeout=600 install -y nftables </dev/null || refuse "nftables cannot be installed"
 fi
-wanted=$(printf '%s\n' $wanted | LC_ALL=C sort -u)
+nft_bin=$(command -v nft) || refuse "nft is not installed (package nftables)"
+
+# 1. The check, and from it the public interfaces.
+write "$check" 0755 <<'NODEPORT_GUARD_CHECK' || refuse "cannot write the check"
+NODEPORT_GUARD_SCRIPT
+  provision::nodeport_guard_check "$named"
+  cat <<'NODEPORT_GUARD_SCRIPT'
+NODEPORT_GUARD_CHECK
+new_check=$new
+wanted=$("$new_check" interfaces) || refuse "the public interfaces are not known (see above)"
+[ -n "$wanted" ] || refuse "the check names no public interface"
 names=""
 for dev in $wanted; do names="$names${names:+, }\"$dev\""; done
 
-# 2. The files, written beside their targets. The first two lines of the rules make loading them again replace
-#    the table in one transaction.
-new_rules=$(mktemp "$rules.XXXXXX") || refuse "cannot write beside $rules"
-new_unit=$(mktemp "$unit.XXXXXX") || refuse "cannot write beside $unit"
-cat >"$new_rules" <<NODEPORT_RULES || refuse "cannot write $new_rules"
+# 2. The other files, written beside their targets. The first two lines of the rules make loading them again
+#    replace the table in one transaction.
+mkdir -p "${server_drop_in%/*}" "${agent_drop_in%/*}" || refuse "cannot make the drop-in folders of k3s"
+write "$rules" 0644 <<NODEPORT_RULES || refuse "cannot write the rules"
 # Managed by infra-skills (provision::nodeport_guard_script): no NodePorts from the Internet.
 table inet infra_nodeports
 delete table inet infra_nodeports
@@ -2168,66 +2143,212 @@ table inet infra_nodeports {
   }
 }
 NODEPORT_RULES
-cat >"$new_unit" <<NODEPORT_UNIT || refuse "cannot write $new_unit"
+new_rules=$new
+write "$unit" 0644 <<NODEPORT_UNIT || refuse "cannot write the unit"
 # Managed by infra-skills (provision::nodeport_guard_script).
-# To load changed rules use reload: it replaces them in one step. A restart removes them first.
+# It fails when the loaded rules are not right for the public interfaces. Stopping it leaves the rules in place.
 [Unit]
 Description=Close the Kubernetes NodePort range on the public interfaces
-DefaultDependencies=no
-RequiresMountsFor=/etc /usr
-Wants=network-pre.target
-Before=network-pre.target shutdown.target
-Conflicts=shutdown.target
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=60
 ExecStart=$nft_bin -f $rules
+ExecStart=$check
 ExecReload=$nft_bin -f $rules
-ExecStop=$nft_bin delete table inet infra_nodeports
+ExecReload=$check
 
 [Install]
-WantedBy=sysinit.target
+WantedBy=multi-user.target
 NODEPORT_UNIT
-chmod 0644 "$new_rules" "$new_unit" || refuse "cannot set the mode of the new files"
+new_unit=$new
+for target in "$server_drop_in" "$agent_drop_in"; do
+  write "$target" 0644 <<NODEPORT_DROP_IN || refuse "cannot write $target"
+# Managed by infra-skills (provision::nodeport_guard_script): no k3s while NodePorts are open to the Internet.
+# When this keeps k3s down, run $check: it says why.
+[Unit]
+Wants=infra-nodeport-guard.service
+After=infra-nodeport-guard.service
+
+[Service]
+ExecStartPre=$check
+NODEPORT_DROP_IN
+  if [ "$target" = "$server_drop_in" ]; then new_server_drop_in=$new; else new_agent_drop_in=$new; fi
+done
 problem=$("$nft_bin" -c -f "$new_rules" 2>&1) || refuse "nft rejects the rules: $problem"
 
-# 3. Load them, then put the files in place for every boot, before the network comes up. When the load fails,
-#    the rules and files of before are still there.
+# 3. Load the rules, then put the files in place. When the load fails, the rules and files of before are still there.
 problem=$("$nft_bin" -f "$new_rules" 2>&1) || refuse "the rules do not load: $problem"
 state="The new rules are loaded now, but may not come back after a reboot."
+mv -f "$new_check" "$check" || refuse "cannot write $check"
 mv -f "$new_rules" "$rules" || refuse "cannot write $rules"
 mv -f "$new_unit" "$unit" || refuse "cannot write $unit"
+mv -f "$new_server_drop_in" "$server_drop_in" || refuse "cannot write $server_drop_in"
+mv -f "$new_agent_drop_in" "$agent_drop_in" || refuse "cannot write $agent_drop_in"
 systemctl daemon-reload || refuse "systemctl daemon-reload failed"
 systemctl enable --quiet infra-nodeport-guard.service || refuse "the unit cannot be enabled"
-if systemctl is-active --quiet infra-nodeport-guard.service; then action=reload; else action=start; fi
-systemctl "$action" infra-nodeport-guard.service \
-  || refuse "the unit did not $action (see: systemctl status infra-nodeport-guard)"
+# Reloads an active unit and starts any other. A plain start does nothing when the unit is active.
+systemctl reload-or-restart infra-nodeport-guard.service \
+  || refuse "the unit did not load the rules (see: systemctl status infra-nodeport-guard)"
 systemctl is-enabled --quiet infra-nodeport-guard.service || refuse "the unit is not enabled"
 
 # 4. Report what is loaded, not what was asked for.
 state="See: nft list table inet infra_nodeports"
-loaded=$("$nft_bin" list table inet infra_nodeports 2>&1) || refuse "the table is not loaded: $loaded"
-case "$loaded" in *"hook prerouting"*) ;; *) refuse "the loaded table has no prerouting hook" ;; esac
-rule=$(printf '%s\n' "$loaded" | grep -E '^[[:space:]]*iifname .* dport 30000-32767 .*drop' || true)
-closed=$(printf '%s\n' "$rule" | sed -n 's/^[[:space:]]*iifname \(.*\) ct state new .*/\1/p' | tr -d '{}"' | tr ', ' '\n\n' \
-  | sed '/^$/d' | LC_ALL=C sort -u)
-[ "$closed" = "$wanted" ] \
-  || refuse "the loaded rule closes the range on: $(echo ${closed:-no interface}); wanted: $(echo $wanted)"
-protocols=$(printf '%s\n' "$rule" | sed -n 's/.* l4proto {\([^}]*\)}.*/\1/p' | tr -d ' ' | tr ',' '\n' \
-  | sed -e 's/^6$/tcp/' -e 's/^17$/udp/' -e 's/^132$/sctp/' | LC_ALL=C sort | tr '\n' ' ')
-[ "$protocols" = "sctp tcp udp " ] || refuse "the loaded rule covers these protocols only: ${protocols:-none}"
-say "Ports 30000-32767 (TCP, UDP, SCTP) are closed on $(echo $closed) (unit infra-nodeport-guard)."
+"$check" || refuse "the check does not pass (see above)"
 NODEPORT_GUARD_SCRIPT
+}
+
+# Prints the check that provision::nodeport_guard_script installs: a program that succeeds only when the loaded
+# rules are right for the public interfaces the host has now. The installer, the guard's unit, every start of k3s,
+# the last step of the postinstall, a rerun of it and the question over SSH all use this one.
+# Public interfaces: those with a default route (IPv4 or IPv6, every nexthop) and a public address, or the ones
+# named in PUBLIC_INTERFACES, which must include the former. Whatever cannot be read is a failure, never an answer.
+# Usage: provision::nodeport_guard_check "<interface> ..."   (names that provision::nodeport_guard_script accepted)
+provision::nodeport_guard_check() {
+  cat <<'NODEPORT_GUARD_CHECK_HEAD'
+#!/bin/bash
+# Managed by infra-skills (provision::nodeport_guard_check). Usage: infra-nodeport-guard-check [interfaces]
+# Succeeds only when new connections to the Kubernetes NodePorts are dropped on every public interface this host
+# has now. k3s does not start while it fails. With "interfaces" it prints those interfaces and checks no rules.
+# The way back: NodePorts in .claude/skills/provision/SKILL.md of infra-skills.
+NODEPORT_GUARD_CHECK_HEAD
+  printf "public_interfaces='%s'\n" "$1"
+  cat <<'NODEPORT_GUARD_CHECK_BODY'
+set -uf -o pipefail
+export LC_ALL=C
+say() { echo "[nodeport-guard] $*" >&2; }
+fail() { say "ERROR: $*"; exit 1; }
+[ "$(id -u)" = 0 ] || fail "must run as root"
+
+# 1. The public interfaces: a default route leaves there, and they have a public address.
+routes=""
+for family in 4 6; do
+  if found=$(ip "-$family" -o route show default 2>&1); then
+    routes="$routes$found
+"
+  elif [ "$family" = 6 ] && [ -e /proc/net/dev ] && [ ! -e /proc/net/if_inet6 ]; then
+    : # a kernel without IPv6
+  else
+    fail "the default routes of IPv$family cannot be read: $found"
+  fi
+done
+# A route over several links has one "dev" per nexthop. An unreachable default leads nowhere.
+candidates=$(printf '%s\n' "$routes" | awk '
+  $1 == "default" {
+    n = 0
+    for (i = 2; i < NF; i++) if ($i == "dev") { print $(i + 1); n++ }
+    if (!n) print "(none)"
+  }' | sort -u) || fail "the default routes cannot be sorted out"
+public=""
+left_out=""
+for dev in $candidates; do
+  case "$dev" in
+    lo|tailscale*|wg*|awg*|cni*|flannel*|veth*) left_out="$left_out $dev"; continue ;;
+    *[!A-Za-z0-9._-]*) fail "unexpected interface name in the default routes: $dev" ;;
+  esac
+  addresses=$(ip -o addr show dev "$dev" scope global 2>&1) || fail "the addresses of $dev cannot be read: $addresses"
+  kind=$(printf '%s\n' "$addresses" | awk '
+    $3 == "inet" && $4 !~ /^(0|10|127)\./ && $4 !~ /^192\.168\./ && $4 !~ /^169\.254\./ \
+      && $4 !~ /^172\.(1[6-9]|2[0-9]|3[01])\./ && $4 !~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./ { n++ }
+    $3 == "inet6" && $4 !~ /^(f[cd]|fe[89ab]|::)/ { n++ }
+    END { print (n ? "public" : "private") }') || fail "the addresses of $dev cannot be sorted out"
+  case "$kind" in
+    public) public="$public $dev" ;;
+    private) left_out="$left_out $dev" ;;
+    *) fail "the addresses of $dev cannot be sorted out" ;;
+  esac
+done
+if [ -n "$public_interfaces" ]; then
+  for dev in $public; do
+    case " $public_interfaces " in
+      *" $dev "*) ;;
+      *) fail "PUBLIC_INTERFACES leaves out $dev, which has a default route and a public address" ;;
+    esac
+  done
+  for dev in $public_interfaces; do
+    link=$(ip -o link show dev "$dev" 2>&1) || fail "PUBLIC_INTERFACES names $dev, and this host has no such interface: $link"
+    # nft matches the interface's own name, not an alternative one.
+    name=${link#*: }; name=${name%%[:@]*}
+    [ "$name" = "$dev" ] || fail "PUBLIC_INTERFACES names $dev, and this host has no such interface (its name is $name)"
+  done
+  wanted=$public_interfaces
+else
+  [ -n "$candidates" ] || fail "no default route, so the public interface is unknown (name it: PUBLIC_INTERFACES)"
+  [ -n "$public" ] || fail "no interface with a default route has a public address:$left_out (name the public one: PUBLIC_INTERFACES)"
+  wanted=$public
+fi
+if [ "${1:-}" = interfaces ]; then
+  [ -n "$public_interfaces" ] || [ -z "$left_out" ] || say "Left out, a default route but no public address:$left_out"
+  printf '%s\n' $wanted || fail "cannot write the answer"
+  exit 0
+fi
+
+# 2. The loaded table, line by line: the guard's chain and its one rule, and nothing else.
+loaded=$(nft list table inet infra_nodeports 2>&1) || fail "the rules are not loaded: $loaded"
+part=0
+rule=""
+while IFS= read -r line; do
+  line=${line#"${line%%[![:space:]]*}"}
+  case "$part:$line" in
+    *:) continue ;;
+    "0:table inet infra_nodeports {") ;;
+    "1:chain prerouting {") ;;
+    "2:type filter hook prerouting priority mangle; policy accept;") ;;
+    "2:type filter hook prerouting priority -150; policy accept;") ;;
+    "3:iifname "*) rule=$line ;;
+    "4:}" | "5:}") ;;
+    *) fail "the loaded table is not the guard's; unexpected: $line" ;;
+  esac
+  part=$((part + 1))
+done <<<"$loaded"
+[ "$part" = 6 ] || fail "the loaded table is not complete: $loaded"
+form='^iifname (\{ )?("[^{}]*")( \})? ct state new meta l4proto \{ ([^{}]*) \} th dport 30000-32767 counter packets [0-9]+ bytes [0-9]+ drop$'
+[[ "$rule" =~ $form ]] || fail "the loaded rule is not the guard's: $rule"
+names=${BASH_REMATCH[2]}
+protocols=${BASH_REMATCH[4]}
+closed=""
+for name in ${names//,/ }; do
+  name=${name#\"}
+  closed="$closed ${name%\"}"
+done
+covered=""
+for protocol in ${protocols//,/ }; do
+  case "$protocol" in 6) protocol=tcp ;; 17) protocol=udp ;; 132) protocol=sctp ;; esac
+  covered="$covered $protocol"
+done
+for dev in $wanted; do
+  case "$closed " in
+    *" $dev "*) ;;
+    *) fail "the loaded rule closes the range on:$closed; wanted: $(echo $wanted)" ;;
+  esac
+done
+for protocol in tcp udp sctp; do
+  case "$covered " in
+    *" $protocol "*) ;;
+    *) fail "the loaded rule covers these protocols only:$covered" ;;
+  esac
+done
+for dev in $closed; do
+  case " $wanted " in
+    *" $dev "*) ;;
+    *) say "WARNING: the range is closed on $dev too, which is not a public interface now" ;;
+  esac
+done
+say "Ports 30000-32767 (TCP, UDP, SCTP) are closed on$closed."
+NODEPORT_GUARD_CHECK_BODY
 }
 
 # How far a server's postinstall is, asked on the server: its last line is a reboot, which cuts the connection, so
 # the exit code of the ssh that ran it says little. Prints one of
-#   complete     the final marker is there and the NodePort guard is up
+#   complete     the final marker is there, the guard's check passes and its unit is enabled
 #   incomplete   no final marker
-#   unguarded    the marker is there and the guard was installed, but it is not up
-#   older        the marker is there, and it is from before there was a guard
+#   unguarded    the marker is there and the guard was installed, but it does not hold now
+#   older        the marker is there and nothing of a guard: a server from before there was one
 #   unknown      no answer
+# A guard that was added by hand counts: taking away its rules alone gives unguarded, not older.
 # Usage: provision::postinstall_state <host> <ssh command and options...>
 provision::postinstall_state() {
   local host="$1" user rc; shift
@@ -2235,8 +2356,8 @@ provision::postinstall_state() {
   for user in admin root; do
     rc=0
     "$@" "${user}@${host}" 'sudo sh -c "test -f /etc/infra-postinstall.done || exit 3
-      systemctl is-active --quiet infra-nodeport-guard.service && nft list table inet infra_nodeports && exit 0
       test -e /etc/infra-postinstall.d/02c-nodeport-guard || test -e /etc/systemd/system/infra-nodeport-guard.service || exit 5
+      /usr/local/sbin/infra-nodeport-guard-check && systemctl is-enabled --quiet infra-nodeport-guard.service && exit 0
       exit 4"' \
       >/dev/null 2>&1 </dev/null || rc=$?
     case "$rc" in
@@ -2250,15 +2371,25 @@ provision::postinstall_state() {
 }
 
 # Returns 1, with the reason and the next step, unless the server's postinstall is complete and its NodePort guard
-# is up. Every path of the provisioners passes here before it counts a server as provisioned, also when the
-# postinstall ran in an earlier run. A server from before the guard gets a warning only: nothing on it changed.
+# holds. Every path of the provisioners passes here before it counts a server as provisioned, also when the
+# postinstall ran in an earlier run; so a finished server that does not answer over SSH now fails the run too.
+# A server from before the guard gets a warning only: nothing on it changed.
 # Usage: provision::require_postinstall <host> <ssh command and options...>
 provision::require_postinstall() {
-  local host="$1" state _; shift
-  for _ in 1 2 3; do
+  local host="$1" state tries=0 pause; shift
+  while :; do
     state="$(provision::postinstall_state "$host" "$@")"
-    [[ "$state" == unknown ]] || break
-    sleep 5
+    tries=$((tries + 1)) pause=5
+    case "$state" in
+      unknown) [[ $tries -lt 3 ]] || break ;;
+      # After the reboot SSH answers before the guard's unit has run: that one waits for the network, up to 2 minutes.
+      unguarded)
+        [[ $tries -gt 1 ]] || provision::info "The NodePort guard does not hold on $host yet; asking again for up to 3 minutes."
+        [[ $tries -lt 12 ]] || break
+        pause=15 ;;
+      *) break ;;
+    esac
+    sleep "$pause"
   done
   case "$state" in
     complete) return 0 ;;
@@ -2271,8 +2402,10 @@ provision::require_postinstall() {
       provision::error "Fix the cause and run this command again: it continues at the step that failed. When SSH is"
       provision::error "open over Tailscale only by then, run on the host: sudo bash /root/postinstall.sh (or /tmp/postinstall.sh)" ;;
     unguarded)
-      provision::error "The NodePort guard is not up on $host: ports 30000-32767 may answer on its public address."
-      provision::error "On the host: sudo systemctl status infra-nodeport-guard; sudo systemctl start infra-nodeport-guard" ;;
+      provision::error "The NodePort guard does not hold on $host: ports 30000-32767 may answer on its public address, and"
+      provision::error "k3s does not start there. The reason, on the host: sudo /usr/local/sbin/infra-nodeport-guard-check"
+      provision::error "Rules gone: sudo systemctl reload-or-restart infra-nodeport-guard. Interfaces changed: install the"
+      provision::error "guard again (NodePorts in .claude/skills/provision/SKILL.md). Then run the check again." ;;
     *)
       provision::error "$host does not answer over SSH, so nobody can tell whether its postinstall completed: NOT counted as provisioned."
       provision::error "Run this command again when the host can be reached." ;;

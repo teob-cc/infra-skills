@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 # Stand-in for ip in tests/host-hardening/run.sh: answers from $G/net (no file: no such route or interface).
-# route4, route6: the default routes; route4.fails, route6.fails: the query fails; addr.<dev>: global addresses.
+# route4, route6: the default routes; addr.<dev>: global addresses; <file>.fails: that query fails, after the answer
+# it would have given (so its output alone looks good); link.<dev>.fails: the same for ip link.
+# Its own commands go through `command -p`, past the fail-on-demand stand-ins: an injected failure is the script's.
+end() { [[ ! -e "$G/net/$1.fails" ]] || { echo "RTNETLINK answers: Operation not supported" >&2; exit 2; }; exit 0; }
 case "$*" in
   "-4 -o route show default"|"-6 -o route show default")
-    f="$G/net/route${1#-}"
-    [[ ! -e "$f.fails" ]] || { echo "RTNETLINK answers: Operation not supported" >&2; exit 2; }
-    [[ ! -e "$f" ]] || cat "$f" ;;
+    f="route${1#-}"
+    [[ ! -e "$G/net/$f" ]] || command -p cat "$G/net/$f"
+    end "$f" ;;
   "-o addr show dev "*" scope global")
     [[ -e "$G/net/addr.$5" ]] || { echo "Device \"$5\" does not exist." >&2; exit 1; }
     n=2
     while read -r family address; do
       [[ -z "$family" ]] || printf '%s: %s    %s %s scope global %s\\       valid_lft forever preferred_lft forever\n' "$n" "$5" "$family" "$address" "$5"
-    done < "$G/net/addr.$5" ;;
+    done < "$G/net/addr.$5"
+    end "addr.$5" ;;
   "-o link show dev "*)
-    if [[ -e "$G/net/altname.$5" ]]; then name="$(cat "$G/net/altname.$5")"
+    if [[ -e "$G/net/altname.$5" ]]; then name="$(command -p cat "$G/net/altname.$5")"
     elif [[ -e "$G/net/addr.$5" ]]; then name="$5"
     else echo "Device \"$5\" does not exist." >&2; exit 1; fi
     case "$name" in vlan*) name="$name@eth0" ;; esac
-    printf '2: %s: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq state UP\\    link/ether 00:00:5e:00:53:01\n' "$name" ;;
+    printf '2: %s: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq state UP\\    link/ether 00:00:5e:00:53:01\n' "$name"
+    end "link.$5" ;;
   *) echo "ip stand-in: unexpected: $*" >&2; exit 64 ;;
 esac

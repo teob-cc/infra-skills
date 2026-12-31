@@ -1680,6 +1680,13 @@ skip_if_done() {
 }
 
 if [[ -f "$MARKER_COMPLETE" ]]; then
+  # Finished once is not guarded now: ask again. A server from before the guard (step 2c) stays as it is.
+  if ! is_step_done "02c-nodeport-guard" && [[ ! -e /etc/systemd/system/infra-nodeport-guard.service ]]; then
+    echo "[postinstall] WARNING: this server is from before the NodePort guard: ports 30000-32767 answer on its public address."
+  elif ! /usr/local/sbin/infra-nodeport-guard-check || ! systemctl is-enabled --quiet infra-nodeport-guard.service; then
+    echo "[postinstall] ERROR: postinstall already applied, but the NodePort guard does not hold now (see NodePorts in .claude/skills/provision/SKILL.md)."
+    exit 1
+  fi
   echo "[INFO] Postinstall already applied; exiting."
   exit 0
 fi
@@ -1710,13 +1717,13 @@ else
   echo "[postinstall] Installing base packages ..."
   if [[ "$NODE_ROLE" == "tenant-worker" || "$NODE_ROLE" == "scope-worker" ]]; then
     # A tenant or scope worker carries only what the k3s agent and the host firewall need.
-    apt install -y locales ufw nftables curl iptables apt-transport-https gnupg2 sudo tailscale
+    apt install -y locales ufw curl iptables apt-transport-https gnupg2 sudo tailscale
   else
     # The HWE kernel metapackage exists per LTS release (linux-generic-hwe-24.04, ...).
     HWE_PKG="linux-generic-hwe-${VERSION_ID}"
     apt-cache show "$HWE_PKG" >/dev/null 2>&1 || HWE_PKG=""
     apt install -y --install-recommends ${HWE_PKG} \
-      locales ufw nftables git binutils make \
+      locales ufw git binutils make \
       libcurl4-openssl-dev libsqlite3-dev curl \
       apt-transport-https gnupg2 sudo kubetail tailscale
   fi
@@ -1770,7 +1777,8 @@ fi
 # UFW sees them. The text comes from provision::nodeport_guard_script.
 # It runs before Tailscale and k3s and stops the postinstall when it fails: until then there are no NodePorts, SSH
 # is open as it was, and no completion marker is written, so the next run starts here again. It is not skipped
-# when it has run before: it replaces its rules in one step.
+# when it has run before: it replaces its rules in one step. It also installs nftables when that is missing, which
+# is why step 2 does not: an installation that an older version began has step 2 behind it.
 echo "[postinstall] Closing the NodePort range on the public interfaces"
 if (
 @NODEPORT_GUARD@
@@ -2195,6 +2203,11 @@ if skip_if_done "14b-traefik-config" "Traefik externalTrafficPolicy configuratio
   :
 else
   if [[ "@WORKER_MODE@" != "true" ]]; then
+    # systemd would hold k3s back too (its drop-in from step 2c), but the wait below would blame the audit log.
+    if ! /usr/local/sbin/infra-nodeport-guard-check; then
+      echo "[postinstall] ERROR: the NodePort guard does not hold (see [nodeport-guard] above), so k3s is not started. Stopped."
+      exit 1
+    fi
     echo "[postinstall] Starting k3s temporarily to configure Traefik..."
     systemctl start k3s 2>/dev/null || true
 
@@ -2323,9 +2336,9 @@ fi
 
 # Step 17: Mark completion and reboot
 # Never complete while NodePorts may be open (step 2c): no marker, no reboot, and the next run repeats step 2c.
-if ! is_step_done "02c-nodeport-guard" || ! systemctl is-active --quiet infra-nodeport-guard.service \
-  || ! nft list table inet infra_nodeports >/dev/null 2>&1; then
-  echo "[postinstall] ERROR: the NodePort range is not closed (systemctl status infra-nodeport-guard). Not marked as complete."
+if ! is_step_done "02c-nodeport-guard" || ! /usr/local/sbin/infra-nodeport-guard-check \
+  || ! systemctl is-enabled --quiet infra-nodeport-guard.service; then
+  echo "[postinstall] ERROR: the NodePort guard does not hold (sudo /usr/local/sbin/infra-nodeport-guard-check). Not marked as complete."
   echo "[postinstall] Fix the cause, then run this script again on the host, as root: bash $0"
   exit 1
 fi
@@ -2757,10 +2770,12 @@ function tenant::provision(){
       wait_for_ssh_user "${TAILSCALE_IP}" "${SSH_PORT}" admin 60 || { err "${NODE_NAME} did not come back after the reboot"; return 1; }
       tenant::ssh "${TAILSCALE_IP}" 'sudo test -f /etc/infra-postinstall.done' \
         || { err "Postinstall did not complete on ${NODE_NAME}: sudo cat /root/postinstall.sh, rerun with --provision-only"; return 1; }
-      ok "Postinstall complete"
     fi
   fi
-  $DRY_RUN || provision::require_postinstall "${TAILSCALE_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || return 1
+  if ! $DRY_RUN; then
+    provision::require_postinstall "${TAILSCALE_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || return 1
+    ok "Postinstall complete"
+  fi
   tenant::verify "${TAILSCALE_IP}"
 }
 
@@ -3740,7 +3755,8 @@ AGENT
     fi
   else
     warn "admin SSH not available on ${SSH_HOST}:${SSH_PORT}"
-    # No admin login: the postinstall may still have stopped before step 4, or finished and be out of reach.
+    # No admin login: the postinstall may still have stopped before step 4, or finished and be out of reach. That
+    # is an error too, on a server that was finished long ago as well: nobody can tell whether its guard holds.
     provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
   fi
 
