@@ -228,20 +228,34 @@ mysql_root_tty() {
   kubectl -n "$NAMESPACE_MYSQL" exec -it "$1" -c mysql -- sh -c "$MYSQL_ROOT_SH" mysql
 }
 
-# Helper: apply Secret NAME in NAMESPACE_MYSQL from KEY VALUE pairs. The manifest is built with
-# printf (a builtin) and piped to kubectl, so no value is on a command line (--from-literal
-# would put each one on kubectl's argv).
+# secret_manifest <namespace> <name> <key> <value> [<key> <value> ...]: prints an Opaque Secret. The
+# whole manifest is built before anything is printed, and each value is decoded again and compared:
+# a failed or cut encoding must not reach the cluster as an empty or another password. Returns 1
+# then, and for an empty value. printf is a builtin, so no value is on a command line.
+# (postgres.sh has the same helper.)
+secret_manifest() {
+  local out encoded
+  printf -v out 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\ntype: Opaque\ndata:' "$2" "$1"
+  shift 2
+  while [[ $# -ge 2 ]]; do
+    encoded=$(printf '%s' "$2" | base64 | tr -d '\n') || return 1
+    [[ -n "$2" && "$(printf '%s' "$encoded" | base64 -d)" == "$2" ]] || return 1
+    out+=$'\n'"  $1: ${encoded}"
+    shift 2
+  done
+  printf '%s\n' "$out"
+}
+
+# Helper: apply Secret NAME in NAMESPACE_MYSQL from KEY VALUE pairs. The manifest goes to kubectl
+# on stdin (--from-literal would put each value on kubectl's argv).
 #   apply_mysql_secret NAME KEY VALUE [KEY VALUE ...]
 apply_mysql_secret() {
-  local name="$1"
-  shift
-  {
-    printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\ntype: Opaque\ndata:\n' "$name" "$NAMESPACE_MYSQL"
-    while [[ $# -ge 2 ]]; do
-      printf '  %s: %s\n' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
-      shift 2
-    done
-  } | kubectl apply -f -
+  local manifest
+  manifest=$(secret_manifest "$NAMESPACE_MYSQL" "$@") || {
+    err "Could not build Secret ${NAMESPACE_MYSQL}/$1 (a value is empty or could not be encoded); it was not written"
+    return 1
+  }
+  printf '%s\n' "$manifest" | kubectl apply -f -
 }
 
 # read_live <what> <kubectl get args...>: one object as kubectl prints it. Empty output means the
@@ -1070,6 +1084,13 @@ create_mysql_instance
 # ============================================================================
 # Phase 3: Deploy MySQL Exporter for Prometheus Metrics
 # ============================================================================
+# plain_password <value>: true when it means the same between quotes in SQL and bare in .my.cnf.
+# The C locale keeps accented letters out of A-Z.
+plain_password() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[A-Za-z0-9+/=_.:@~-]+$ ]]
+}
+
 deploy_mysql_exporter() {
   log "=== Phase 3: MySQL Exporter Deployment ==="
 
@@ -1112,6 +1133,14 @@ deploy_mysql_exporter() {
       err "Put the exporter's password back in it (the one in its .my.cnf), or delete the Secret to get a new password, and re-run."
       exit 1
     }
+    # The value goes into quoted SQL and into .my.cnf, and the shell drops a line break at its end.
+    # Only a value that arrives unchanged in both is used: encoded again it must be the Secret's.
+    if [[ "$(printf '%s' "$exporter_pass" | base64 | tr -d '\n')" != "${live_exporter#*/}" ]] || ! plain_password "$exporter_pass"; then
+      err "MYSQL_PASSWORD in Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials has a character that this script does not support"
+      err "(supported: letters, digits and + / = _ . : @ ~ -; a line break at the end counts too). Nothing was changed."
+      err "Delete the Secret to get a new password, and re-run."
+      exit 1
+    fi
   else
     exporter_pass=$(openssl rand -base64 16 | tr -d '\n')
   fi
