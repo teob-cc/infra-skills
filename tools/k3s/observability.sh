@@ -650,13 +650,27 @@ ensure_grafana_admin_login() {
 # and the sidecar's folder (shared) are not touched. A failed delete never blocks Grafana.
 # A provider folder that is a link, or whose name leads elsewhere, is skipped: the script enters
 # each folder, compares where it is with where it should be, and deletes by plain file name there.
+# Returns 1, after a warning, when the list of dashboards cannot be read whole, or when a name has
+# other characters than letters, digits, '.', '_' and '-' (the lists below are split on spaces).
+# What it printed must not be used then: a container with part of the list deletes the rest.
 grafana_prune_init_container() {
-  local values_file="$1" dirs keep
-  dirs=$(yq eval '.dashboards | keys | .[]' "$values_file" | tr '\n' ' ')
-  keep=$(yq eval '.dashboards | to_entries | .[] | .key as $p | .value | keys | .[] | $p + "/" + . + ".json"' \
-    "$values_file" | tr '\n' ' ')
+  local values_file="$1" json lists dirs keep
+  json=$(yq eval -o=json -I=0 '.dashboards' "$values_file") || {
+    warn "Could not read the dashboards in the Grafana values"
+    return 1
+  }
+  # One line, "<folders>|<files>". \A and \z: with ^ and $ a name could end in a line break.
+  lists=$(printf '%s\n' "$json" | jq -er '
+    def plain: test("\\A[A-Za-z0-9_-][A-Za-z0-9._-]*\\z");
+    (. // {}) | to_entries
+    | if all(.[]; (.key | plain) and all(.value | keys[]; plain)) then . else error("a name is not plain") end
+    | (map(.key) | join(" ")) + "|" + (map(.key as $p | .value | keys[] | $p + "/" + . + ".json") | join(" "))') || {
+    warn "A dashboard or provider name in the Grafana values has a character other than letters, digits, '.', '_' and '-', or the list is malformed"
+    return 1
+  }
+  dirs="${lists%%|*}" keep="${lists#*|}"
   # No list = nothing to compare with: never render a container that would delete every file.
-  if [[ -z "${dirs// /}" || -z "${keep// /}" ]]; then
+  if [[ -z "$dirs" || -z "$keep" ]]; then
     warn "No dashboards in the Grafana values; old dashboard files are not cleaned up"
     return 0
   fi
@@ -669,10 +683,10 @@ extraInitContainers:
     command: ["/bin/sh", "-c"]
     args:
       - |
-        keep=" ${keep}"
+        keep=" ${keep} "
         base=/var/lib/grafana/dashboards
         cd -P "\$base" && [ "\$(pwd -P)" = "\$base" ] || exit 0
-        for dir in ${dirs% }; do
+        for dir in ${dirs}; do
           (
             cd -P "./\$dir" 2>/dev/null || exit 0
             if [ "\$(pwd -P)" != "\$base/\$dir" ]; then
@@ -4965,7 +4979,10 @@ EOF
     warn "  so auth.jwt has no effect (sign-in stays Dex SSO)."
   fi
   
-  grafana_prune_block="$(grafana_prune_init_container "$grafana_values")"
+  grafana_prune_block="$(grafana_prune_init_container "$grafana_values")" || {
+    warn "Old dashboard files are not cleaned up in this run"
+    grafana_prune_block=""
+  }
   printf '%s\n' "$grafana_prune_block" >> "$grafana_values"
 
   # The values above are rebuilt from scratch on every run, so anything this run could
