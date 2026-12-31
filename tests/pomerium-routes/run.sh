@@ -228,7 +228,7 @@ check "Grafana's catch-all stays after its /mcp route" \
   <<<"$(yq -o=json -I=0 '.config.routes' "$(routes_file prod-to)")"
 check "comments stay" grep -q "# Grafana UI: two teams." "$(routes_file prod-to)"
 check "the 'to' change reloads Pomerium" reloaded prod-to
-check "the file keeps its mode (644)" [ "$(stat -f %Lp "$(routes_file prod-to)" 2>/dev/null || stat -c %a "$(routes_file prod-to)")" = 644 ]
+check "the file keeps its mode (644)" [ "$(stat -c %a "$(routes_file prod-to)" 2>/dev/null || stat -f %Lp "$(routes_file prod-to)")" = 644 ]
 : > "$WORK/prod-to/kubectl.log"
 cp "$(routes_file prod-to)" "$WORK/prod-to/second-before.yaml"
 grafana prod-to "" ""
@@ -398,21 +398,21 @@ for variant in "fails:1" "silent:0"; do
   rc=0; PRELUDE="cat() { printf 'config:\n'; return $code; }" grafana "r2-$name" "fake-org:admins" "" || rc=$?
   check "R2 short write ($name, cat exit $code): ensure_grafana_pomerium fails" [ "$rc" -ne 0 ]
   check "R2 short write ($name): routes file byte for byte as before, mode 640" \
-    bash -c "cmp -s '$WORK/r2-$name/before.yaml' '$(routes_file "r2-$name")' && [ \"\$(stat -f %Lp '$(routes_file "r2-$name")' 2>/dev/null || stat -c %a '$(routes_file "r2-$name")')\" = 640 ]"
+    bash -c "cmp -s '$WORK/r2-$name/before.yaml' '$(routes_file "r2-$name")' && [ \"\$(stat -c %a '$(routes_file "r2-$name")' 2>/dev/null || stat -f %Lp '$(routes_file "r2-$name")')\" = 640 ]"
   check "R2 short write ($name): says the file was not written" grep -q "was not written" "$WORK/r2-$name/output.txt"
   check "R2 short write ($name): no temp file left next to the routes file" no_stray_temp "r2-$name"
   : > "$WORK/r2-$name/kubectl.log"
   rc=0; grafana "r2-$name" "fake-org:admins" "" || rc=$?
   # the first run made the routes live and restarted Pomerium: only the file is still to be written
   check "R2 short write ($name), rerun: writes the whole file (mode 640 kept), no second restart" \
-    bash -c "[ $rc -eq 0 ] && ! grep -qE 'applied secret|rollout' '$WORK/r2-$name/kubectl.log' && [ \"\$(stat -f %Lp '$(routes_file "r2-$name")' 2>/dev/null || stat -c %a '$(routes_file "r2-$name")')\" = 640 ]"
+    bash -c "[ $rc -eq 0 ] && ! grep -qE 'applied secret|rollout' '$WORK/r2-$name/kubectl.log' && [ \"\$(stat -c %a '$(routes_file "r2-$name")' 2>/dev/null || stat -f %Lp '$(routes_file "r2-$name")')\" = 640 ]"
   check "R2 short write ($name), rerun: the file parses and has the policy" \
     jqe '.policy | length == 1' <<<"$(catch_all "r2-$name" "$G")"
 done
 setup r2-atomic open-grafana.yaml
-ino_before=$(stat -f %i "$(routes_file r2-atomic)" 2>/dev/null || stat -c %i "$(routes_file r2-atomic)")
+ino_before=$(stat -c %i "$(routes_file r2-atomic)" 2>/dev/null || stat -f %i "$(routes_file r2-atomic)")
 grafana r2-atomic "fake-org:admins" ""
-ino_after=$(stat -f %i "$(routes_file r2-atomic)" 2>/dev/null || stat -c %i "$(routes_file r2-atomic)")
+ino_after=$(stat -c %i "$(routes_file r2-atomic)" 2>/dev/null || stat -f %i "$(routes_file r2-atomic)")
 check "R2 the file is replaced by a rename (new inode), not truncated in place" [ "$ino_before" != "$ino_after" ]
 
 # --- R3. GRAFANA_ALLOWED_GROUPS: no pathname expansion; the validated entries are the rendered ones
@@ -499,7 +499,7 @@ check "R7 relative symlink: succeeds (exit $rc)" [ "$rc" -eq 0 ]
 check "R7 relative symlink: still a symlink with the same target text" \
   bash -c "[ -L '$(routes_file r7)' ] && [ \"\$(readlink '$(routes_file r7)')\" = ../../shared/routes.yaml ]"
 check "R7 relative symlink: the referent has the new policy and kept mode 640" \
-  bash -c "grep -q 'claim/groups: fake-org:admins' '$WORK/r7/shared/routes.yaml' && ! grep -q allow_any_authenticated_user: '$WORK/r7/shared/routes.yaml' && [ \"\$(stat -f %Lp '$WORK/r7/shared/routes.yaml' 2>/dev/null || stat -c %a '$WORK/r7/shared/routes.yaml')\" = 640 ]"
+  bash -c "grep -q 'claim/groups: fake-org:admins' '$WORK/r7/shared/routes.yaml' && ! grep -q allow_any_authenticated_user: '$WORK/r7/shared/routes.yaml' && [ \"\$(stat -c %a '$WORK/r7/shared/routes.yaml' 2>/dev/null || stat -f %Lp '$WORK/r7/shared/routes.yaml')\" = 640 ]"
 check "R7 relative symlink: no temp file left in either directory" \
   [ -z "$(find "$WORK/r7/shared" "$WORK/r7/envs/fake" -name '.*.yaml.*')" ]
 : > "$WORK/r7/kubectl.log"
@@ -562,7 +562,7 @@ check "S1 resolution: no reference left in the live config" bash -c "! grep -qF 
 check "S1 resolution: the routes file keeps the references and holds no value" \
   bash -c "grep -qF '$REF_A' '$(routes_file s1)' && ! grep -q DUMMY '$(routes_file s1)'"
 check "S1 resolution: the routes file changed only in the Grafana route" \
-  json_eq "$(yq -o=json -I=0 '.config.routes[0:2]' "$(routes_file s1)")" "$(yq -o=json -I=0 '.config.routes[0:2]' "$WORK/s1/before.yaml")"
+  json_eq "$(yq -o=json -I=0 '.config.routes | .[0:2]' "$(routes_file s1)")" "$(yq -o=json -I=0 '.config.routes | .[0:2]' "$WORK/s1/before.yaml")"
 check "S1 resolution: one decrypt for one secrets file" bash -c "[ \"\$(grep -c '^sops ' '$WORK/s1/kubectl.log')\" -eq 1 ]"
 check "S1 resolution: no value on stdout/stderr, no temp copy left" bash -c "! grep -q DUMMY '$WORK/s1/output.txt' && [ -z \"\$(ls -A '$WORK/s1/tmp')\" ]"
 

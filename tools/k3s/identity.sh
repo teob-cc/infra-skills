@@ -631,7 +631,7 @@ provision_pomerium() {
     --set config.cookieSecret="${cookie_secret}"
     --set config.sharedSecret="${shared_secret}"
   )
-  if (( ${#routes_values_arg[@]:-0} > 0 )); then
+  if (( ${#routes_values_arg[@]} > 0 )); then
     helm_args+=("${routes_values_arg[@]}")
   fi
   helm_args+=(
@@ -642,7 +642,7 @@ provision_pomerium() {
     --set middleware.create="${create_middleware}"
     --wait --timeout=3m
   )
-  if (( ${#middleware_override_arg[@]:-0} > 0 )); then
+  if (( ${#middleware_override_arg[@]} > 0 )); then
     helm_args+=("${middleware_override_arg[@]}")
   fi
   # Until the restart below worked, the live Secret says that one is owed (INFRA-263): the next run
