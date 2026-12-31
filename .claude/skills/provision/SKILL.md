@@ -309,7 +309,8 @@ file is gitignored; in a fresh clone run `tools/sops/kubeconfig.sh restore <env>
 #### Firewall off
 UFW lets SSH in only over Tailscale and the private network, so the postinstall leaves it off on a server that is not in
 the tailnet, on one that was in it before the run when your computer cannot log in there, and on one that had lost its
-login and logged in anew in this run (the next run checks your login and switches it on). The run then ends with
+login and logged in anew in this run. A later run does not switch it on once the postinstall has completed: do that by
+hand, with the steps below. The run then ends with
 "NOT FINISHED: the firewall (UFW) ... is OFF", also with `--skip-tailscale`. Until it is on, SSH, the Kubernetes API and
 whatever else listens on the host can be reached from the Internet:
 

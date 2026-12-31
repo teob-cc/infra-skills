@@ -1920,8 +1920,9 @@ else
   echo "[postinstall] Checking if Tailscale is ready before enabling UFW..."
   TS_CONFIGURED=false
   # A server that was in the tailnet before this run (no auth key): UFW closes the public SSH, so it goes on only when
-  # the provisioner could log in at this address. After a new login of step 11 nobody could try that yet: the next run
-  # does. UFW that is on already stays on.
+  # the provisioner could log in at this address. After a new login of step 11 nobody could try that yet: UFW
+  # stays off, and the operator switches it on by hand (provision::firewall_notice); a later run does so only when this
+  # one breaks off. UFW that is on already stays on.
   TS_LOGIN=true
   if LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
     :
