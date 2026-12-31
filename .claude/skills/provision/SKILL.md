@@ -173,6 +173,12 @@ Every postinstall sets these on a new host:
   `UFW_ALLOW_MINECRAFT` (25565/tcp) and `UFW_ALLOW_WG1` (81/udp, a second WireGuard interface).
   UFW filters what a process on the host listens to. A NodePort or hostPort is forwarded to a pod
   and passes it by, so do not read a missing UFW rule as "this port is closed".
+- **NodePorts** 30000-32767 (TCP, UDP, SCTP) are closed on the public interfaces, by an nftables table and a
+  systemd unit of their own, `infra-nodeport-guard`. This happens before Tailscale and k3s are installed, and
+  the postinstall stops there when it fails: no completion marker, no reboot, SSH open as before, and the
+  provisioner exits 1. Fix the cause it names and run the same command again. Public interfaces are
+  those with a default route and a public address. When that is ambiguous (a default route on an interface with only private
+  addresses behind NAT, for one) it refuses; name them then in env.properties: `PUBLIC_INTERFACES="eth0 eth1"`.
 - **sshd** takes keys only: `PasswordAuthentication`, `KbdInteractiveAuthentication` (the other way
   to type a password) and `X11Forwarding` are off, in `/etc/ssh/sshd_config.d/00-infra-hardening.conf`.
   sshd keeps the first value it reads, so the file must sort before what the image ships. It is
@@ -229,13 +235,15 @@ for the two firewall rules without their switch, and for a pending reboot. Each 
    does not go through sshd: use `sudo sshd -T | grep -iE 'passwordauth|kbdinteractive|x11forwarding'`.
 3. **NodePorts.** Every Service of type NodePort or LoadBalancer answers on the public address whatever
    `ufw status` says: Kubernetes redirects the port before UFW sees the packet. This closes 30000-32767
-   on the interface of the default route; Tailscale, VLAN and private networks keep them, and ingress on
-   443 is not affected. A pod's `hostPort` outside that range is still public.
+   (TCP, UDP, SCTP) on every interface with a default route and a public address; Tailscale, VLAN and private
+   networks keep them, and ingress on 443 is not affected. A pod's `hostPort` outside that range is still public.
    ```bash
    bash -c 'source tools/provision-common.sh; provision::nodeport_guard_script' | ssh admin@<host> sudo bash -s
    ssh admin@<host> sudo nft list table inet infra_nodeports   # the counter shows what was dropped
    ```
-   Undo: `sudo systemctl disable --now infra-nodeport-guard`. Do not enable Ubuntu's `nftables.service`:
+   It changes nothing when it cannot tell which interfaces are public; name them then:
+   `provision::nodeport_guard_script "eth0 eth1"`. Its last line says what is really loaded, and running it again
+   replaces the rules in one step. Undo: `sudo systemctl disable --now infra-nodeport-guard`. Do not enable Ubuntu's `nftables.service`:
    its default configuration flushes the rules of k3s and UFW.
 4. **Reboot**, if doctor says one is pending: in a window, one host at a time.
 

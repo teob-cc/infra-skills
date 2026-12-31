@@ -71,6 +71,9 @@ ACME_EMAIL=<acme-email>
 # UFW_ALLOW_MINECRAFT=true   # 25565/tcp
 # UFW_ALLOW_WG1=true         # 81/udp
 # K3S_AUDIT_LOG=true
+# Optional — the public network interfaces, on which the NodePort range is closed. Only for a host where the
+# postinstall says it cannot tell (default: every interface with a default route and a public address):
+# PUBLIC_INTERFACES="eth0 eth1"
 # Optional — Hetzner image name prefix for bare-metal (default Ubuntu-2404-noble):
 # BASE_OS_IMAGE=Ubuntu-2604-resolute
 # Optional — CI runner pod sizing (defaults fit JVM builds on a 64 GiB node; two runners):
