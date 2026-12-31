@@ -2036,12 +2036,14 @@ fi
 
 # Step 11: Bring up Tailscale with auth key
 # A server that lost its login since that step (its device was deleted, or the login failed) logs in anew, when there
-# is a key for it. Nobody has checked the new login, so step 15 does not switch UFW on. The marker stays: a run that
+# is a key for it. Nobody has checked the new login, so step 15 does not switch UFW on; the server remembers that in a
+# file (its dot: step 17 lists the finished steps), also for this script run by hand later. The marker stays: a run that
 # breaks off before the new login finds the same state.
 TS_LOGIN_LOST=false
 if is_step_done "11-tailscale-up" && [[ -n "@TAILSCALE_AUTHKEY@" ]] && ! tailscale status --peers=false >/dev/null 2>&1; then
   echo "[postinstall] Tailscale is not logged in, although an earlier run did that step: doing it again."
   TS_LOGIN_LOST=true
+  touch "$MARKER_DIR/.tailscale-login-unchecked"
 fi
 if [[ "$TS_LOGIN_LOST" != true ]] && skip_if_done "11-tailscale-up" "Tailscale authentication"; then
   :
@@ -2315,15 +2317,14 @@ else
   echo "[postinstall] Checking Tailscale before enabling UFW..."
   TS_CONFIGURED=false
   # A server that was in the tailnet before this run (no auth key): UFW closes the public SSH, so it goes on only when
-  # the provisioner could log in at this address. After a new login of step 11 nobody could try that yet: UFW
-  # stays off, and the operator switches it on by hand (provision::firewall_notice); a later run does so only when this
-  # one breaks off. UFW that is on already stays on.
+  # the provisioner could log in at this address. The same after a new login of step 11, in this run or an
+  # earlier one: UFW stays off until a run of the provisioner that comes here has checked it. None does once this
+  # script has completed: then the operator switches UFW on by hand (provision::firewall_notice). UFW that is on
+  # already stays on.
   TS_LOGIN=true
   if LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
     :
-  elif [[ "$TS_LOGIN_LOST" == true ]]; then
-    TS_LOGIN=false
-  elif [[ -z "@TAILSCALE_AUTHKEY@" ]]; then
+  elif [[ -e "$MARKER_DIR/.tailscale-login-unchecked" || -z "@TAILSCALE_AUTHKEY@" ]]; then
     [[ -n "@TAILSCALE_LOGIN_IP@" && "@TAILSCALE_LOGIN_IP@" == "$(tailscale ip -4 2>/dev/null | head -1)" ]] || TS_LOGIN=false
   fi
   if tailscale status --peers=false >/dev/null 2>&1; then
@@ -2331,8 +2332,8 @@ else
   fi
 
   if [[ "$TS_CONFIGURED" == "true" && "$TS_LOGIN" != "true" ]]; then
-    if [[ "$TS_LOGIN_LOST" == true ]]; then
-      echo "[postinstall] WARNING: this server had lost its Tailscale login, and this run logged it in anew: nobody has checked yet that you can log in over Tailscale."
+    if [[ -n "@TAILSCALE_AUTHKEY@" ]]; then
+      echo "[postinstall] WARNING: this server had lost its Tailscale login and was logged in anew: nobody has checked yet that you can log in over Tailscale."
     else
       echo "[postinstall] WARNING: the computer that runs the provisioner could not log in to this server over Tailscale."
     fi
@@ -2361,6 +2362,9 @@ else
     echo "[postinstall] WARNING: Tailscale not configured. NOT enabling UFW to avoid lockout."
   fi
   mark_step "15-ufw-enable"
+fi
+if LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+  rm -f "$MARKER_DIR/.tailscale-login-unchecked"
 fi
 
 # Step 16: SSH hardening - disable root login, password login and X11 forwarding
@@ -3751,6 +3755,7 @@ if $PROVISION_SERVER; then
 
     # Nothing below may count the server as provisioned before its own marker and the NodePort guard say so.
     provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
 
     if $WORKER_MODE; then
       # Worker node provisioning
@@ -3848,6 +3853,7 @@ AGENT
     # No admin login: the postinstall may have stopped before step 4, or finished and be out of reach. Ask, to say
     # which; whatever the answer is, the steps that need admin have not run, so this is an error.
     provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || true
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
     if $WORKER_MODE; then
       err "Not done, because admin cannot log in: ${HOSTNAME} has NOT joined the cluster of ${MASTER_HOSTNAME}."
     else
@@ -3874,6 +3880,3 @@ info "Next steps:"
 info "  kubectl get nodes                        # Verify K3s is running"
 info "  tools/k3s/identity.sh ${ENV_NAME}        # Set up Dex + Pomerium"
 info "  tools/k3s/argocd.sh ${ENV_NAME}          # Set up ArgoCD"
-if $PROVISION_SERVER; then
-  provision::firewall_notice "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
-fi

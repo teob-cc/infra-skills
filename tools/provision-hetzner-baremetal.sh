@@ -1539,12 +1539,14 @@ fi
 
 # Step 11: Bring up Tailscale with auth key
 # A server that lost its login since that step (its device was deleted, or the login failed) logs in anew, when there
-# is a key for it. Nobody has checked the new login, so step 15 does not switch UFW on. The marker stays: a run that
+# is a key for it. Nobody has checked the new login, so step 15 does not switch UFW on; the server remembers that in a
+# file (its dot: step 17 lists the finished steps), also for this script run by hand later. The marker stays: a run that
 # breaks off before the new login finds the same state.
 TS_LOGIN_LOST=false
 if is_step_done "11-tailscale-up" && [[ -n "@TAILSCALE_AUTHKEY@" ]] && ! tailscale status --peers=false >/dev/null 2>&1; then
   echo "[postinstall] Tailscale is not logged in, although an earlier run did that step: doing it again."
   TS_LOGIN_LOST=true
+  touch "$MARKER_DIR/.tailscale-login-unchecked"
 fi
 if [[ "$TS_LOGIN_LOST" != true ]] && skip_if_done "11-tailscale-up" "Tailscale authentication"; then
   :
@@ -1920,15 +1922,14 @@ else
   echo "[postinstall] Checking if Tailscale is ready before enabling UFW..."
   TS_CONFIGURED=false
   # A server that was in the tailnet before this run (no auth key): UFW closes the public SSH, so it goes on only when
-  # the provisioner could log in at this address. After a new login of step 11 nobody could try that yet: UFW
-  # stays off, and the operator switches it on by hand (provision::firewall_notice); a later run does so only when this
-  # one breaks off. UFW that is on already stays on.
+  # the provisioner could log in at this address. The same after a new login of step 11, in this run or an
+  # earlier one: UFW stays off until a run of the provisioner that comes here has checked it. None does once this
+  # script has completed: then the operator switches UFW on by hand (provision::firewall_notice). UFW that is on
+  # already stays on.
   TS_LOGIN=true
   if LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
     :
-  elif [[ "$TS_LOGIN_LOST" == true ]]; then
-    TS_LOGIN=false
-  elif [[ -z "@TAILSCALE_AUTHKEY@" ]]; then
+  elif [[ -e "$MARKER_DIR/.tailscale-login-unchecked" || -z "@TAILSCALE_AUTHKEY@" ]]; then
     [[ -n "@TAILSCALE_LOGIN_IP@" && "@TAILSCALE_LOGIN_IP@" == "$(tailscale ip -4 2>/dev/null | head -1)" ]] || TS_LOGIN=false
   fi
   # Check if Tailscale is configured
@@ -1937,8 +1938,8 @@ else
   fi
   
   if [[ "$TS_CONFIGURED" == "true" && "$TS_LOGIN" != "true" ]]; then
-    if [[ "$TS_LOGIN_LOST" == true ]]; then
-      echo "[postinstall] WARNING: this server had lost its Tailscale login, and this run logged it in anew: nobody has checked yet that you can log in over Tailscale."
+    if [[ -n "@TAILSCALE_AUTHKEY@" ]]; then
+      echo "[postinstall] WARNING: this server had lost its Tailscale login and was logged in anew: nobody has checked yet that you can log in over Tailscale."
     else
       echo "[postinstall] WARNING: the computer that runs the provisioner could not log in to this server over Tailscale."
     fi
@@ -1984,6 +1985,9 @@ else
     echo "[postinstall] To enable UFW after Tailscale is working: sudo ufw --force enable"
   fi
   mark_step "15-ufw-enable"
+fi
+if LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+  rm -f "$MARKER_DIR/.tailscale-login-unchecked"
 fi
 
 # Step 16: SSH hardening - disable root login, password login and X11 forwarding
@@ -2855,8 +2859,8 @@ REMOTE_BOOTSTRAP
   # Then wait for SSH on port ${SSH_PORT_FINAL} to come up (fresh installed OS)
   # Clean known_hosts again because the host key changed after OS install
   cleanup_known_hosts
-  # The fresh system is not in the tailnet yet
-  SSH_IP="${EXTERNAL_IP}"
+  # The fresh system is not in the tailnet yet: a device with its name is not this server.
+  SSH_IP="${EXTERNAL_IP}" TAILSCALE_IP=""
   if ! wait_for_ssh "${SSH_IP}" ${SSH_PORT_FINAL} 180; then
     err "SSH did not come up on port ${SSH_PORT_FINAL} after installimage"
     exit 1
@@ -2876,39 +2880,41 @@ fi
 if $RUN_FOLLOWUP; then
   info "Starting follow-up provisioning on ${SSH_IP} (installed OS)"
   
-  # Check if postinstall is already done (try root first, then admin with sudo)
+  # Check if postinstall is already done (try root first, then admin with sudo), on the server that this run has reached.
+  # TAILSCALE_IP was found by name, and another server can have that name: it is asked only when neither root nor admin
+  # can log in at SSH_IP, as on a finished server, whose firewall has closed the public SSH.
   POSTINSTALL_DONE=false
-  
-  # Determine which host to use for SSH (prefer Tailscale IP if available)
-  CHECK_HOST="${SSH_IP}"
-  if [[ -n "${TAILSCALE_IP:-}" ]]; then
-    CHECK_HOST="${TAILSCALE_IP}"
-  fi
-  
-  # First try root if we have access
-  if ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${CHECK_HOST}" 'test -f /etc/infra-postinstall.done' 2>/dev/null; then
-    POSTINSTALL_DONE=true
-  fi
-  
-  # If not done via root, try admin access with sudo
-  if [[ "$POSTINSTALL_DONE" == "false" ]]; then
-    if ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" admin@"${CHECK_HOST}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null; then
-      POSTINSTALL_DONE=true
+  for CHECK_HOST in "${SSH_IP}" "${TAILSCALE_IP:-}"; do
+    [[ -n "${CHECK_HOST}" ]] || break
+    CHECK_RC_ROOT=0 CHECK_RC_ADMIN=0 CHECK_USER=root
+    ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${CHECK_HOST}" 'test -f /etc/infra-postinstall.done' 2>/dev/null || CHECK_RC_ROOT=$?
+    if [[ ${CHECK_RC_ROOT} -ne 0 ]]; then
+      CHECK_USER=admin
+      ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" admin@"${CHECK_HOST}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null || CHECK_RC_ADMIN=$?
     fi
-  fi
+    if [[ ${CHECK_RC_ROOT} -eq 0 || ${CHECK_RC_ADMIN} -eq 0 ]]; then
+      POSTINSTALL_DONE=true
+      SSH_IP="${CHECK_HOST}"
+      break
+    fi
+    # 255: no login. Any other answer comes from the server itself: it is not finished.
+    [[ ${CHECK_RC_ROOT} -eq 255 && ${CHECK_RC_ADMIN} -eq 255 ]] || break
+  done
   
   if $POSTINSTALL_DONE; then
     info "Postinstall already applied; skipping postinstall execution."
     # Don't exit - continue to post-provisioning phase to fetch kubeconfig, etc.
     
-    # Set up SSH connection variables for post-provisioning
-    # Detect Tailscale IP and prefer it over public IP
-    info "Detecting Tailscale IP for post-provisioning..."
-    TAILSCALE_IP_AFTER_REBOOT=""
-    if detect_tailscale_ip "${HOSTNAME}"; then
-      TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
-      ok "Detected Tailscale IP: ${TAILSCALE_IP_AFTER_REBOOT}"
+    # Set up SSH connection variables for post-provisioning. The Tailscale address is preferred over the public one:
+    # the server's own, when this computer can log in there.
+    if [[ "${SSH_IP}" == "${EXTERNAL_IP}" ]]; then
+      info "Checking the login over Tailscale for post-provisioning..."
+      provision::tailscale_login ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" "${CHECK_USER}@${SSH_IP}"
+      TAILSCALE_IP="${PROVISION_TAILSCALE_LOGIN}"
+    else
+      TAILSCALE_IP="${SSH_IP}"
     fi
+    TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
     
     # Set SSH_HOST_AFTER_REBOOT for post-provisioning phase
     SSH_HOST_AFTER_REBOOT="${TAILSCALE_IP_AFTER_REBOOT:-${SSH_IP}}"
@@ -2976,6 +2982,9 @@ if $RUN_FOLLOWUP; then
       TAILSCALE_AUTHKEY=$(tailscale::server_authkey "${HOSTNAME}") || exit 1
       if [[ -n "$TAILSCALE_AUTHKEY" ]]; then ok "Created Tailscale single-use auth key via API"; fi
     fi
+    # Devices with this name that are still there while the server is not logged in: other servers, not this one.
+    OTHER_TAILSCALE_IPS=""
+    if $PROVISION_NEEDS_AUTHKEY; then OTHER_TAILSCALE_IPS=$(tailscale::get_device_ips "${HOSTNAME}" 2>/dev/null || true); fi
     provision::tailscale_login ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" "${PROVISION_USER}@${PROVISION_HOST}"
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@VLAN_IP@/${VLAN_IP}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@PUBLIC_HOSTNAME@/${HOSTNAME}}
@@ -3040,13 +3049,17 @@ if $RUN_FOLLOWUP; then
     done
     
     # After reboot, detect Tailscale IP from API (machine should now be in Tailscale). A server that was in the tailnet
-    # before this run: only the address that this run logged in to, other devices can have the same name.
+    # before this run: only the address that this run logged in to, other devices can have the same name. One that logged
+    # in during this run: not an address that was there before.
     info "Detecting Tailscale IP after reboot..."
     TAILSCALE_IP_AFTER_REBOOT=""
     if ! $PROVISION_NEEDS_AUTHKEY; then
       TAILSCALE_IP="${PROVISION_TAILSCALE_LOGIN}"
       TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
-    elif detect_tailscale_ip "${HOSTNAME}"; then
+    elif detect_tailscale_ip "${HOSTNAME}" && [[ $'\n'"${OTHER_TAILSCALE_IPS}"$'\n' == *$'\n'"${TAILSCALE_IP}"$'\n'* ]]; then
+      warn "The tailnet device ${TAILSCALE_IP} has the name ${HOSTNAME}, but it was there before this server logged in: not used."
+      TAILSCALE_IP=""
+    elif [[ -n "${TAILSCALE_IP}" ]]; then
       TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
       ok "Detected Tailscale IP after reboot: ${TAILSCALE_IP_AFTER_REBOOT}"
     else
@@ -3084,6 +3097,7 @@ if $RUN_FOLLOWUP; then
 
   # Nothing below may count the server as provisioned before its own marker and the NodePort guard say so.
   provision::require_postinstall "${SSH_HOST_AFTER_REBOOT}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" || exit 1
+  provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
 fi
 
 # Post-provisioning: Configure Tailscale device via API if available (runs for both new and existing installs)
@@ -3348,6 +3362,3 @@ AGENT
 fi
 
 ok "Provisioning steps completed for ${ENV_NAME} (${EXTERNAL_IP})"
-if $RUN_FOLLOWUP; then
-  provision::firewall_notice "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
-fi

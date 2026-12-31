@@ -3149,16 +3149,19 @@ provision::tailscale_login() {
       [[ $try == 3 ]] || sleep 5
     done
   fi
-  provision::warn "This computer cannot log in to the server over Tailscale (${user:-admin}@$own), so its firewall is not switched on."
+  provision::warn "This computer cannot log in to the server over Tailscale (${user:-admin}@$own), so this run does not switch its firewall on."
 }
 
 # The last lines of a provisioning run: silent when the server's firewall is on. UFW lets SSH in over Tailscale only, so
 # the postinstall leaves it off when the server is not in the tailnet, when this computer cannot log in there, or when a
-# rerun logged the server in anew.
+# rerun logged the server in anew. An answer that takes longer than 30 seconds does not count.
 # Usage: provision::firewall_notice <hostname> <tailscale tag or ""> <worker mode: true|false> <ssh command, options and admin@host...>
 provision::firewall_notice() {
-  local hostname="$1" tag="$2" worker="$3" out; shift 3
-  out="$("$@" 'sudo env LC_ALL=C ufw status' 2>/dev/null </dev/null)" || out=""
+  local hostname="$1" tag="$2" worker="$3" out asked late; shift 3
+  # A login that waits for a browser must not hold up the end of the run; macOS has no timeout(1).
+  out="$({ "$@" 'sudo env LC_ALL=C ufw status' </dev/null & asked=$!
+    { trap 'kill $!; exit' TERM; command sleep 30 & wait; kill "$asked"; } >/dev/null & late=$!
+    wait "$asked"; kill "$late"; } 2>/dev/null)" || out=""
   case "$out" in
     *"Status: active"*) return 0 ;;
     *"Status: inactive"*)
@@ -3178,6 +3181,25 @@ provision::firewall_notice() {
       provision::warn "NOT CHECKED: nobody can tell whether the firewall (UFW) of $hostname is on."
       provision::warn "Look on the server: sudo ufw status. When it is inactive, see \"Firewall off\" in .claude/skills/provision/SKILL.md." ;;
   esac
+}
+
+# From here on the firewall notice is the end of this script, once, however it ends: also when a later step fails, or for
+# Ctrl-C. The exit status stays what it was. An EXIT trap that is there already runs first.
+# Usage: provision::notice_at_exit <arguments of provision::firewall_notice>
+provision::notice_at_exit() {
+  PROVISION_NOTICE=("$@")
+  PROVISION_NOTICE_EXIT=$(trap -p EXIT)
+  trap provision::_notice_on_exit EXIT
+}
+provision::_notice_on_exit() {
+  local _rc=$?
+  set +e
+  if [[ -n "$PROVISION_NOTICE_EXIT" ]]; then
+    eval "set -- $PROVISION_NOTICE_EXIT"   # trap -- '<command>' EXIT
+    if provision::_return "$_rc"; then eval "$3"; else eval "$3"; fi
+  fi
+  provision::firewall_notice "${PROVISION_NOTICE[@]}"
+  exit "$_rc"
 }
 
 # The Kubernetes API audit log (env.properties K3S_AUDIT_LOG=true, off by default).
