@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Stand-in for ip in tests/host-hardening/run.sh: answers from $G/net (no file: no such route or interface).
 # route4, route6: the default routes; addr.<dev>: global addresses; <file>.fails: that query fails, after the answer
-# it would have given (so its output alone looks good); link.<dev>.fails: the same for ip link.
+# it would have given (so its output alone looks good), and a number in it means only that call; link.<dev>.fails: the same for ip link.
 # Its own commands go through `command -p`, past the fail-on-demand stand-ins: an injected failure is the script's.
-end() { [[ ! -e "$G/net/$1.fails" ]] || { echo "RTNETLINK answers: Operation not supported" >&2; exit 2; }; exit 0; }
+end() {
+  [[ -e "$G/net/$1.fails" ]] || exit 0
+  n=$(($(command -p cat "$G/net/$1.count" 2>/dev/null || echo 0) + 1)); echo "$n" > "$G/net/$1.count"
+  only="$(command -p cat "$G/net/$1.fails")"
+  [[ -z "$only" || "$only" == "$n" ]] || exit 0
+  echo "RTNETLINK answers: Operation not supported" >&2; exit 2
+}
 case "$*" in
   "-4 -o route show default"|"-6 -o route show default")
     f="route${1#-}"

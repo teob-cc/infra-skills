@@ -646,6 +646,15 @@ keeps() { # the unit: loaded rules that pass are never replaced
   check "no default route for a moment: a reload fails and says why, the loaded rules stay" [ "$(says "ERROR: no default route" && closed_on)" = eth0 ]
   routes "default via 192.0.2.1 dev eth0"; breaks nft-list; unit reload; breaks
   check "the loaded rules cannot be read: a reload fails, they stay" [ "$(says "cannot be read" && closed_on)" = eth0 ]
+  # One bad moment only: the reads after it work, and still nobody has judged the loaded rules.
+  breaks nft-list 1; unit reload; breaks
+  check "only the first look at the loaded rules fails: a reload fails, they stay, the file is not loaded" \
+    [ "$(says "cannot be read" && closed_on)" = eth0 -a "$(grep -c '^nft -f' "$g/calls")" = 0 ]
+  for read in addr.eth0 route4; do
+    rm -f "$g/net/$read.count"; echo 1 > "$g/net/$read.fails"; unit reload; rm "${g:?}/net/$read.fails"
+    check "only the first look at the interfaces ($read) fails: a reload fails, they stay, the file is not loaded" \
+      [ "$(says "cannot be read" && closed_on)" = eth0 -a "$(grep -c '^nft -f' "$g/calls")" = 0 ]
+  done
   rm "${g:?}/kernel/table"; unit reload
   check "no rules loaded: the unit loads the outdated file and fails" [ "$(says "closes the range on: vlan4000; wanted: eth0" && closed_on)" = vlan4000 ]
   cp "$g/good.nft" "$g/$RULES"; unit reload
@@ -760,7 +769,7 @@ flow() { # <bm|bm-end|cloud|tenant>: the script's own text, from the run of the 
   case "$1" in
     bm) echo 'if true; then if [[ $MARKED == 1 ]]; then SSH_HOST_AFTER_REBOOT=100.100.0.9; else'
       awk '/^    # Upload and execute postinstall script/ { on = 1 } /^# Post-provisioning: Configure Tailscale/ { exit } on' "$BM" ;;
-    cloud) echo 'if true; then if [[ $MARKED == 0 ]]; then'
+    cloud) echo 'SSH_HOST=$EXTERNAL_IP; if true; then if [[ $MARKED == 0 ]]; then'
       awk '/^    # Upload and execute$/ { on = 1 } /^  # Configure Tailscale device via API/ { exit } on' "$CLOUD"; echo 'fi' ;;
     # The last block of the script, which needs admin, to the script's end.
     bm-end) echo 'SSH_HOST_AFTER_REBOOT=100.100.0.9 TAILSCALE_IP_AFTER_REBOOT=100.100.0.9 DEFAULT_RUN_ALL=true'
@@ -804,10 +813,16 @@ ssh() {
       fi
       PATH="$G/bin:$GUARD_BIN:$PATH" sh -c "$(printf '%s' "$command" | sed -e "s#/etc/#$G/etc/#g" -e "s#/usr/local/sbin/#$G/usr/local/sbin/#g")" ;;
     *bash*postinstall.sh*) echo "postinstall runs" >> "$G/calls"; [[ ! -e "$G/pending" ]] || : > "$G/etc/infra-postinstall.done"; return "$RUN" ;;
+    *k3s.yaml*) [[ "$user" == admin ]] || return 255; echo "server: https://127.0.0.1:6443" ;;
     true) return 255 ;;
   esac
 }
 FAR
+functions() { # <file> <regular expression>: the text of the script's functions with such names
+  awk -v name="^function ($2)[(][)][{]" '$0 ~ name { on = 1 } on { print } on && /}$/ && (/^}/ || /^function/) { on = 0 }' "$1"
+}
+functions "$BM" "fetch_kubeconfig|kubeconfig_not_fetched" > "$WORK/kubeconfig-bm.sh"
+functions "$CLOUD" "fetch_kubeconfig|kubeconfig_not_fetched" > "$WORK/kubeconfig-cloud.sh"
 provisioner() { # <flow> <exit code of the ssh that runs the postinstall> <state> [1: the marker was there before]
   flow "$1" > "$WORK/flow-$PART.sh"; far "$3"; [[ "${4:-0}" == 0 ]] || touch "$g/etc/infra-postinstall.done"; rc=0
   # shellcheck disable=SC2034  # read by the text that is sourced
@@ -816,14 +831,15 @@ provisioner() { # <flow> <exit code of the ssh that runs the postinstall> <state
     sleep() { :; }; ssh-keygen() { :; }
     info() { :; }; ok() { echo "OK $*"; }; warn() { :; }; dbg() { :; }; err() { echo "ERR $*"; }
     detect_tailscale_ip() { return 1; }; wait_for_ssh() { return 0; }; show_system_info() { :; }
-    wait_for_ssh_user() { return "${ADMIN:-0}"; }; tailscale::read_api_token() { return 1; }; fetch_kubeconfig() { :; }
+    wait_for_ssh_user() { return "${ADMIN:-0}"; }; tailscale::read_api_token() { return 1; }; kubectl() { :; }
     tailscale::get_device_ip() { echo 100.100.0.9; }; env_set() { :; }; gen_postinstall() { echo "echo postinstall"; return "${GEN:-0}"; }
     tenant::lookup_server() { :; }; tenant::verify() { :; }; tenant::ssh() { shift; ssh admin@tenant "$@"; }
     HOSTNAME=fake.example.com EXTERNAL_IP=192.0.2.10 PROVISION_HOST=192.0.2.10 PROVISION_USER=root POSTINSTALL_CONTENT=x
     ACTIVE_SSH_PORT=22 SSH_PORT_FINAL=22 SSH_PORT=22 SSH_OPTS=(-o BatchMode=yes) TAILSCALE_IP="" SKIP_TAILSCALE=true WORKER_MODE="${WORKER:-false}"
-    MASTER_HOSTNAME=master.example.com MASTER_VLAN_IP=192.168.100.1 ENV_NAME=fake ENV_DIR=/envs/fake
+    MASTER_HOSTNAME=master.example.com MASTER_VLAN_IP=192.168.100.1 ENV_NAME=fake ENV_DIR="$G/envs/fake" REPO_ROOT="$G/repo" HOME="$G/home"
     DRY_RUN=false NODE_NAME=acme-1 NODE_ROLE=tenant-worker TAILSCALE_TAG=tag:tenant-acme SCOPE_UFW_RANGE=""
-    source "$2"; echo REPORTED-AS-FINISHED' _ "$REPO/tools/provision-common.sh" "$WORK/flow-$PART.sh" "$WORK/far-ssh.sh" 2>&1)" || rc=$?
+    source "$4"; source "$2"; echo REPORTED-AS-FINISHED' _ "$REPO/tools/provision-common.sh" "$WORK/flow-$PART.sh" "$WORK/far-ssh.sh" \
+    "$WORK/kubeconfig-$([[ "$1" == bm* ]] && echo bm || echo cloud).sh" 2>&1)" || rc=$?
 }
 goes_on() { [[ "$rc" == 0 && "$out" == *REPORTED-AS-FINISHED* && "$out" == *"$1"* ]]; }
 stops() { [[ "$rc" != 0 && "$out" != *REPORTED-AS-FINISHED* && "$out" != *"OK Postinstall complete"* && "$out" == *"$1"* ]]; }
@@ -881,8 +897,13 @@ rest() { # what only one of them does
   check "tenant, the upload of the postinstall fails: says so" stops "could not be uploaded"
   GEN=1 provisioner tenant 255 complete; check "tenant, the postinstall cannot be put together: stops, and runs none" [ "$(stops "" && ! grep -q "postinstall runs" "$g/calls" && echo yes)" = yes ]
   hint="$(bash -c 'source "$1"; ssh() { return 4; }; sleep() { :; }; provision::require_postinstall h ssh' _ "$REPO/tools/provision-common.sh" 2>&1 || true)"
-  check "the advice names what works on an active unit (reload, then this command again), and how to see a disabled one" \
-    bash -c '[[ "$1" == *"is-enabled infra-nodeport-guard"*"reload-or-restart infra-nodeport-guard"*"run this command again"* && "$1" != *"systemctl start"* ]]' _ "$hint"
+  check "the advice names what works on an active unit (reload, then the provisioner again), and how to see a disabled one" \
+    bash -c '[[ "$1" == *"is-enabled infra-nodeport-guard"*"reload-or-restart infra-nodeport-guard"*"run the provisioner again"* && "$1" != *"systemctl start"* ]]' _ "$hint"
+  for code in 3 4 255; do # incomplete, unguarded, unknown
+    said="$(CODE=$code bash -c 'source "$1"; ssh() { return "$CODE"; }; sleep() { :; }; provision::require_postinstall h ssh' _ "$REPO/tools/provision-common.sh" 2>&1 || true)"
+    check "the advice after exit code $code on the host: run it again without --wipe and --confirm-server-name" \
+      [ "$(contains "$said" "run the provisioner again, without --wipe and --confirm-server-name" && lacks "$said" "this command" && echo yes)" = yes ]
+  done
   # The advice, as it stands there, on the hosts it is for.
   repair="$(sed -n 's/.*\(sudo systemctl enable .*reload-or-restart infra-nodeport-guard\).*/\1/p' <<<"$hint")"
   for state in disabled gone; do
@@ -891,7 +912,153 @@ rest() { # what only one of them does
     check "the advice repairs a host that is '$state' ($said)" [ -n "$repair" -a "$said" = complete ]
   done
 }
-parts states "reports bm" "reports cloud" "reports tenant" rest
+kubeconfig() { # <bm|cloud> <which readings of k3s.yaml give it: a number and all after it, or never> [what is wrong here]
+  host "kubeconfig-$1"; rm -rf "${g:?}"; mkdir -p "$g/envs/fake" "$g/home" "$g/repo/tools/sops"
+  printf '#!/bin/sh\necho "saved $*" >> "%s/calls"\nexit %s\n' "$g" "$([[ "${3:-}" == no-copy ]] && echo 1 || echo 0)" > "$g/repo/tools/sops/kubeconfig.sh"
+  chmod +x "$g/repo/tools/sops/kubeconfig.sh"
+  case "${3:-}" in
+    unwritable) mkdir "$g/envs/fake/kubeconfig.yaml" ;;
+    old) echo old > "$g/envs/fake/kubeconfig.yaml" ;;
+  esac
+  rc=0
+  # shellcheck disable=SC2034  # read by the text that is sourced
+  out="$(G="$g" FROM="$2" WRONG="${3:-}" bash -euo pipefail -c '
+    ssh() {
+      [[ "$*" == *" admin@192.0.2.10 sudo cat /etc/rancher/k3s/k3s.yaml" ]] || return 64
+      echo reading >> "$G/readings"
+      [[ "$FROM" != never && "$(grep -c . "$G/readings")" -ge "$FROM" ]] || { [[ "$WRONG" == empty ]]; return; }
+      printf "%s\n" "apiVersion: v1" "- cluster:" "    server: https://127.0.0.1:6443" "  name: default" "current-context: default"
+    }
+    sleep() { echo "$1" >> "$G/sleeps"; }; kubectl() { :; }
+    info() { :; }; ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
+    HOSTNAME=fake.example.com TAILSCALE_IP="" SSH_PORT=22 SSH_PORT_FINAL=22 SSH_OPTS=(-o BatchMode=yes)
+    ENV_NAME=fake ENV_DIR="$G/envs/fake" REPO_ROOT="$G/repo" HOME="$G/home"
+    source "$1"; fetch_kubeconfig 192.0.2.10 100.64.0.1; echo REPORTED-AS-FINISHED' _ "$WORK/kubeconfig-$1.sh" 2>&1)" || rc=$?
+}
+fetched() { goes_on "OK Wrote kubeconfig" && grep -qx "    server: https://100.64.0.1:6443" "$g/envs/fake/kubeconfig.yaml" && grep -qx "current-context: fake" "$g/envs/fake/kubeconfig.yaml"; }
+not_fetched() { [[ "$rc" == 1 && "$out" == *"ERR The kubeconfig was NOT fetched"*"$1"*"ERR Then run: $2"* && "$out" != *"OK "* && "$out" != *REPORTED* && ! -e "$g/calls" ]]; }
+kubeconfigs() { # the real fetch_kubeconfig of both provisioners
+  for f in bm cloud; do
+    again="tools/provision-hetzner-baremetal.sh fake"; [[ $f == bm ]] || again="tools/provision-hetzner-cloud.sh fake --provision-only"
+    kubeconfig $f 1; check "$f, the kubeconfig is there: written, for the Tailscale address, and saved encrypted" [ "$(fetched && grep -c . "$g/readings")" = 1 -a "$(cat "$g/calls")" = "saved save fake" ]
+    kubeconfig $f 6; check "$f, k3s needs a moment: asks until it is there" [ "$(fetched && grep -c . "$g/readings")" = 6 ]
+    kubeconfig $f 6 empty; check "$f, the kubeconfig is empty at first: asks until it is there" [ "$(fetched && grep -c . "$g/readings")" = 6 ]
+    kubeconfig $f never; check "$f, the kubeconfig cannot be read: stops, says so and what to do next" not_fetched "cannot be read or is empty" "$again"
+    check "$f, the kubeconfig cannot be read: asked for two minutes, no longer" [ "$(awk '{ s += $1 } END { print s }' "$g/sleeps")" = 115 ]
+    kubeconfig $f never empty; check "$f, the kubeconfig stays empty: stops, says so and what to do next" not_fetched "cannot be read or is empty" "$again"
+    kubeconfig $f never old; check "$f, an old kubeconfig stays when there is no new one, and it says so" [ "$(not_fetched "missing, old or incomplete" "$again" && cat "$g/envs/fake/kubeconfig.yaml")" = old ]
+    kubeconfig $f 1 unwritable; check "$f, the kubeconfig cannot be written here: stops, says so and what to do next" not_fetched "cannot be written" "$again"
+    kubeconfig $f 1 no-copy; check "$f, no encrypted copy: a warning, as before" [ "$(fetched && contains "$out" "WARN Could not save an encrypted copy" && echo yes)" = yes ]
+  done
+}
+# The cloud script from its first wait for SSH to the end of its work, with its own Tailscale functions. $g/at/<address>
+# is the server that answers there: id, marker (finished), kubeconfig. $g/at/<address>.shut: that many calls get no
+# answer first. $g/devices: the tailnet's devices, "<id> <address>" per line; $g/keeps-devices: none can be deleted.
+# The postinstall adds the line $g/joins to them, seen only after $g/late questions; $g/closes: it shuts the public address.
+functions "$CLOUD" "tailscale::[a-z_]+|wait_for_ssh|wait_for_ssh_user|cleanup_known_hosts" > "$WORK/cloud-functions.sh"
+awk '/^  cleanup_known_hosts$/ { on = 1 } /^  # Configure Tailscale device via API/ { exit } on' "$CLOUD" > "$WORK/cloud-rerun.sh"
+cat > "$WORK/tailnet-ssh.sh" <<'FAR'
+ssh() {
+  local command="${*: -1}" user="" ip="" word at shut
+  for word in "$@"; do case "$word" in root@*|admin@*) user="${word%%@*}" ip="${word#*@}"; break ;; esac; done
+  [[ "$command" != *" -s" && "$command" != -s ]] || command=agent
+  echo "$user@$ip $(head -1 <<<"$command")" >> "$G/calls"
+  at="$G/at/$ip"; [[ -d "$at" ]] || { echo "ssh: connect to host $ip port 22: Operation timed out" >&2; return 255; }
+  if [[ -e "$at.shut" ]]; then
+    shut="$(cat "$at.shut")"; [[ "$shut" == 1 ]] && rm "$at.shut" || echo $((shut - 1)) > "$at.shut"
+    return 255
+  fi
+  # admin comes with the postinstall, and root's login goes with it. A setup that broke off late has admin already.
+  if [[ -e "$at/marker" ]]; then [[ $user == admin ]]; else [[ $user == root || -e "$at/half" ]]; fi \
+    || { echo "$user@$ip: Permission denied (publickey)." >&2; return 255; }
+  case "$command" in
+    true|"cloud-init status --wait"|ping*|timeout*|*"kubectl get nodes"*) ;;
+    *instance-id*) cat "$at/id" ;;
+    *nodeport-guard-check*) [[ -e "$at/marker" ]] || return 3 ;;
+    *infra-postinstall.done*) [[ -e "$at/marker" ]] ;;
+    *"cat >/root/postinstall.sh"*) cat > /dev/null ;;
+    *"/bin/bash /root/postinstall.sh"*)
+      touch "$at/marker"; [[ ! -e "$G/joins" ]] || { cp "$G/joins" "$G/joining"; ln -s "$(cd -P "$at" && pwd)" "$G/at/$(cut -d' ' -f2 "$G/joins")"; }
+      [[ ! -e "$G/closes" ]] || rm "$at"
+      return 255 ;;
+    *k3s.yaml*) printf '%s\n' "server: https://127.0.0.1:6443" "# from $(cat "$at/id")" ;;
+    *node-token*) echo token ;;
+    agent) cat > "$G/agent" ;;
+    *) echo "ssh stand-in: unexpected: $command" >&2; return 64 ;;
+  esac
+}
+FAR
+server() { mkdir -p "$g/server/$1"; echo "$1" > "$g/server/$1/id"; [[ $# -lt 2 ]] || : > "$g/server/$1/$2"; } # <id> [marker|half]
+answers() { ln -s "$g/server/$1" "$g/at/$2"; }                                                   # <id> <address>
+tailnet() { host "rerun-$PART"; rm -rf "${g:?}"; mkdir -p "$g/at" "$g/home/.ssh" "$g/envs/fake"; : > "$g/calls"; printf '%s\n' "$@" | sed '/^$/d' > "$g/devices"; }
+rerun() { # <worker mode> [true: with --skip-tailscale]
+  rc=0
+  # shellcheck disable=SC2034  # read by the text that is sourced
+  out="$(G="$g" WORKER="$1" SKIP="${2:-false}" bash -euo pipefail -c '
+    source "$1"; source "$2"; source "$3"; source "$4"
+    tailscale::read_api_token() { TS_API_TOKEN=x; }; tailscale::get_tailnet() { echo -; }; tailscale::server_authkey() { echo key; }
+    tailscale::api() {
+      case "$1" in
+        GET)
+          if [[ -e "$G/joining" ]]; then
+            echo $(($(cat "$G/late" 2>/dev/null || echo 1) - 1)) > "$G/late"
+            [[ "$(cat "$G/late")" != 0 ]] || { cat "$G/joining" >> "$G/devices"; rm "$G/joining" "$G/late"; }
+          fi
+          jq -Rn "{devices: [inputs | split(\" \") | {id: .[0], hostname: \"fake.example.com\", addresses: [\"fd7a::1\", .[1]]}]}" < "$G/devices" ;;
+        DELETE) echo "deleted ${2##*/}" >> "$G/calls"; [[ ! -e "$G/keeps-devices" ]] || return 1; sed -i.old "/^${2##*/} /d" "$G/devices" ;;
+      esac
+    }
+    sleep() { :; }; ssh-keygen() { :; }; kubectl() { :; }; dbg() { :; }; gen_postinstall() { echo "echo postinstall"; }
+    info() { :; }; ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
+    HOSTNAME=fake.example.com EXTERNAL_IP=192.0.2.10 HCLOUD_PUBLIC_IP=192.0.2.10 HCLOUD_SERVER_ID="${SERVER_ID-4711}" PRIVATE_IP_ADDR=10.0.0.2
+    SSH_PORT=22 SSH_OPTS=(-o BatchMode=yes) SKIP_TAILSCALE="$SKIP" TAILSCALE_TAG="" WORKER_MODE="$WORKER" NODE_ROLE=server
+    MASTER_HOSTNAME=192.0.2.20 MASTER_PRIVATE_IP=10.0.0.1 K3S_TOKEN=token K3S_AUDIT_LOG=false DRY_RUN=false
+    ENV_NAME=fake ENV_DIR="$G/envs/fake" REPO_ROOT="$G/repo" HOME="$G/home"
+    source "$5"; echo REPORTED-AS-FINISHED' _ "$REPO/tools/provision-common.sh" "$WORK/tailnet-ssh.sh" "$WORK/cloud-functions.sh" \
+    "$WORK/kubeconfig-cloud.sh" "$WORK/cloud-rerun.sh" 2>&1)" || rc=$?
+}
+ran() { grep -qxF "$1 export TERM=xterm; /bin/bash /root/postinstall.sh" "$g/calls"; }
+# What the later steps did, and where: the kubeconfig of server 4711 for that address, or the agent on it.
+done_at() { # <worker mode> <address used for SSH> <server in the kubeconfig>
+  [[ "$rc" == 0 && "$out" == *REPORTED-AS-FINISHED* ]] || return 1
+  if $1; then grep -q "^admin@$2 agent" "$g/calls" && grep -q -- "--node-external-ip 192.0.2.10 " "$g/agent" && [[ ! -e "$g/envs/fake/kubeconfig.yaml" ]]
+  else [[ "$(cat "$g/envs/fake/kubeconfig.yaml")" == "server: https://$3:6443"$'\n'"# from 4711" ]] && grep -q "^admin@$2 sudo cat /etc/rancher" "$g/calls"; fi
+}
+nothing_else_at() { [[ -z "$(grep "@$1 " "$g/calls" | grep -vF "admin@$1 sudo cat /var/lib/cloud/data/instance-id")" ]]; }
+reruns() { # <worker mode>
+  local w="$1" TS=100.64.0.1 OLD=100.64.0.9 PUBLIC=192.0.2.10
+  local what="cloud, worker $w"
+  tailnet "d1 $TS"; server 4711 marker; answers 4711 $TS; rerun "$w"
+  check "$what, finished, public SSH closed: the rerun gets through over Tailscale" done_at "$w" $TS $TS
+  check "$what, finished, public SSH closed: no call to the public address, no postinstall, no device deleted" bash -c '! grep -qE "@192.0.2.10|postinstall.sh|deleted" "$1"' _ "$g/calls"
+  tailnet "d1 $TS"; server 4711 marker; answers 4711 $TS; echo 9 > "$g/at/$TS.shut"; rerun "$w"
+  check "$what, finished, Tailscale answers only after a while: gets through" done_at "$w" $TS $TS
+  tailnet "d0 $OLD" "d1 $TS"; server 4711 marker; answers 4711 $TS; rerun "$w"
+  check "$what, finished, an earlier server's device first, silent: finds the right one" done_at "$w" $TS $TS
+  tailnet "d0 $OLD" "d1 $TS"; server 4711 marker; server 1000 marker; answers 4711 $TS; answers 1000 $OLD; rerun "$w"
+  check "$what, finished, an earlier server's device first, and it answers: finds the right one" done_at "$w" $TS $TS
+  check "$what, finished, an earlier server's device first, and it answers: asked for its id, nothing else" nothing_else_at $OLD
+  answers 4711 $PUBLIC; rerun "$w"; check "$what, the same with public SSH open: uses the right device too" done_at "$w" $TS $TS
+  tailnet "d0 $OLD"; server 1000 marker; answers 1000 $OLD; rerun "$w"
+  check "$what, only an earlier server answers: stops, no kubeconfig, no agent" [ "$(stops "SSH did not become available on 192.0.2.10:22" && [[ ! -e "$g/agent" && ! -e "$g/envs/fake/kubeconfig.yaml" ]] && nothing_else_at $OLD && echo yes)" = yes ]
+  : > "$g/server/1000/id"; SERVER_ID="" rerun "$w"; check "$what, neither id is known: not taken for this server" [ "$(stops "SSH did not become available" && nothing_else_at $OLD && echo yes)" = yes ]
+  tailnet "d1 $TS"; server 4711 marker; answers 4711 $TS; rerun "$w" true
+  check "$what, --skip-tailscale: Tailscale is not asked" [ "$(stops "SSH did not become available" && ! grep -q "@$TS" "$g/calls" && echo yes)" = yes ]
+  # A new server, still booting. The device of the one before it cannot be deleted, and still answers.
+  tailnet "d0 $OLD"; : > "$g/keeps-devices"; : > "$g/closes"; echo "d1 $TS" > "$g/joins"
+  server 4711; server 1000 marker; answers 4711 $PUBLIC; answers 1000 $OLD; echo 20 > "$g/at/$PUBLIC.shut"
+  echo 30 > "$g/at/$TS.shut"; rerun "$w"
+  check "$what, a new server: set up over its public address" ran root@$PUBLIC
+  check "$what, a new server: the later steps go over its own Tailscale address" [ "$(done_at "$w" $TS $TS && nothing_else_at $OLD && echo yes)" = yes ]
+  rm "${g:?}/closes" "${g:?}/joins" "${g:?}/server/4711/marker" "${g:?}/at/$TS"; ln -sfn "$g/server/4711" "$g/at/$PUBLIC"; echo "d0 $OLD" > "$g/devices"; rm -f "$g/envs/fake/kubeconfig.yaml" "$g/agent"; : > "$g/calls"; rerun "$w"
+  check "$what, a new server that did not join the tailnet: goes on over its public address, not on the earlier server" [ "$(ran root@$PUBLIC && done_at "$w" $PUBLIC fake.example.com && nothing_else_at $OLD && echo yes)" = yes ]
+  tailnet; echo "d1 $TS" > "$g/joins"; echo 12 > "$g/late"; : > "$g/closes"; server 4711; answers 4711 $PUBLIC; rerun "$w"
+  check "$what, a new server whose device appears late: waits for it" done_at "$w" $TS $TS
+  # Unfinished, but in the tailnet already: the setup begins by deleting that device, so not over it.
+  tailnet "d1 $TS"; echo "d2 100.64.0.2" > "$g/joins"; server 4711 half; answers 4711 $TS; answers 4711 $PUBLIC; rerun "$w"
+  check "$what, unfinished and in the tailnet: set up over its public address" [ "$(ran root@$PUBLIC && ! grep -q "@$TS .*bash /root" "$g/calls" && done_at "$w" 100.64.0.2 100.64.0.2 && echo yes)" = yes ]
+}
+parts states "reports bm" "reports cloud" "reports tenant" rest kubeconfigs "reruns false" "reruns true"
 
 # Bare metal: SSH answers, but nobody can log in. That says nothing about the server.
 awk '/^    if \[\[ -z "\$\{ACTIVE_SSH_PORT\}" \]\]; then$/ { held = $0; next }
@@ -904,7 +1071,12 @@ for ip in 100.100.0.9 ""; do
     auth_failed=true ACTIVE_SSH_PORT="" EXTERNAL_IP=192.0.2.10 HOSTNAME=fake.example.com SSH_OPTS=(-o BatchMode=yes)
     source "$1"; echo WENT-ON' _ "$WORK/detect.sh" 2>&1)" || rc=$?
   check "bare metal, neither root nor admin can log in (${ip:-no Tailscale address}): an error, the state is unknown" says "state is unknown"
+  check "bare metal, neither root nor admin can log in (${ip:-no Tailscale address}): run it again without --wipe" says "run this again, without --wipe"
 done
+check "no text tells the operator to run the same command again, whatever its options were" bash -c \
+  '! grep -niE "run (this|the same) (command )?again" "$@" | grep -v "without --wipe"' _ "$REPO/tools/provision-common.sh" "$BM" "$CLOUD" "$REPO/.claude/skills/provision/SKILL.md"
+check "the skill: the provisioner is run again without --wipe and --confirm-server-name" \
+  bash -c 'tr -s "\n " " " < "$1" | grep -qF "run the provisioner again, without \`--wipe\` and \`--confirm-server-name\`"' _ "$REPO/.claude/skills/provision/SKILL.md"
 for f in "$BM" "$CLOUD"; do
   check "$(basename "$f"): PUBLIC_INTERFACES is unset, then sourced, then checked" awk '
     /^ *unset / && /PUBLIC_INTERFACES/ { u = NR }
