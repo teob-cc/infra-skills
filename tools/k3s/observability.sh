@@ -544,9 +544,16 @@ SQL
     return 0
   fi
 
+  # Here and wherever this script writes a Secret: kubectl's error can hold the value (a refused
+  # update prints the patch), so it is hidden and the script says what failed.
   kubectl -n "$ns" create secret generic "$UCE_GRAFANA_PG_SECRET" \
     --from-literal=password="$pw" \
-    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null 2>&1 || {
+    warn "Could not write Secret ${ns}/${UCE_GRAFANA_PG_SECRET} (kubectl's error is not shown, it can hold the password)."
+    warn "Skipping the Postgres-UCE datasource; the shops dashboard will stay empty."
+    UCE_PG_DATASOURCE_READY="false"
+    return 0
+  }
 
   UCE_GRAFANA_PG_PASSWORD="$pw"
   UCE_PG_DATASOURCE_READY="true"
@@ -661,16 +668,21 @@ grafana_prune_init_container() {
     warn "Could not read the dashboards in the Grafana values"
     return 1
   }
-  # One line, "<folders>|<files>". \A and \z: with ^ and $ a name could end in a line break.
+  # One line, "<folders>|<files>|end"; without the end it was cut, maybe inside its last word.
+  # \A and \z: with ^ and $ a name could end in a line break.
   lists=$(printf '%s\n' "$json" | jq -er '
     def plain: test("\\A[A-Za-z_][A-Za-z0-9._-]*\\z") and (test("\\A(y|yes|n|no|on|off|true|false|null)\\z"; "i") | not);
     (. // {}) | to_entries
     | if all(.[]; (.key | plain) and all(.value | keys[]; plain)) then . else error("a name is not plain") end
-    | (map(.key) | join(" ")) + "|" + (map(.key as $p | .value | keys[] | $p + "/" + . + ".json") | join(" "))') || {
+    | (map(.key) | join(" ")) + "|" + (map(.key as $p | .value | keys[] | $p + "/" + . + ".json") | join(" ")) + "|end"') || {
     warn "A dashboard or provider name in the Grafana values does not start with a letter or '_', has a character other than letters, digits, '.', '_' and '-', or is a YAML word such as on or no; or the list is malformed"
     return 1
   }
-  dirs="${lists%%|*}" keep="${lists#*|}"
+  if [[ "$lists" != *'|end' ]]; then
+    warn "The list of dashboards is cut short"
+    return 1
+  fi
+  lists="${lists%|end}" dirs="${lists%%|*}" keep="${lists#*|}"
   # Counted in the file itself, not in what was read from it above.
   count=$(yq eval '[.dashboards[] | keys | .[]] | length' "$values_file") || count=unknown
   if [[ "$(wc -w <<< "$keep" | tr -d ' ')" != "$count" ]]; then
@@ -991,7 +1003,7 @@ prometheus_export_store_secret() { # <apply: true|false>
     yq -p json -o yaml '.' - > "$plain" || exit 1
     [[ "$(yq '.kind' "$plain")" == "Secret" ]] || { err "No Secret object to store"; exit 1; }
     if [[ "$apply" == "true" ]]; then
-      kubectl apply -f "$plain" >/dev/null || { err "Could not apply the Secret ${NAMESPACE_OBSERVABILITY}/${PROMETHEUS_EXPORT_SECRET}"; exit 1; }
+      kubectl apply -f "$plain" >/dev/null 2>&1 || { err "Could not apply the Secret ${NAMESPACE_OBSERVABILITY}/${PROMETHEUS_EXPORT_SECRET} (kubectl's error is not shown, it can hold the password)"; exit 1; }
       info "✓ Secret ${NAMESPACE_OBSERVABILITY}/${PROMETHEUS_EXPORT_SECRET} applied"
     fi
     "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$file" >/dev/null || { err "tools/sops/encrypt.sh failed on ${file}"; exit 1; }
@@ -1014,8 +1026,9 @@ prometheus_export_ensure_secret() {
   json=$(kubectl -n "$ns" get secret "$PROMETHEUS_EXPORT_SECRET" -o json 2>/dev/null || true)
   if [[ -z "$json" && -f "$sops_file" ]]; then
     log "Secret ${ns}/${PROMETHEUS_EXPORT_SECRET} missing; restoring it from ${sops_file#"${ENVS_ROOT}/"}"
-    if ! sops -d "$sops_file" | kubectl apply -f - >/dev/null; then
-      err "Could not restore ${ns}/${PROMETHEUS_EXPORT_SECRET} from ${sops_file#"${ENVS_ROOT}/"} (age key?); not generating a new one,"
+    if ! sops -d "$sops_file" 2>/dev/null | kubectl apply -f - >/dev/null 2>&1; then
+      err "Could not restore ${ns}/${PROMETHEUS_EXPORT_SECRET} from ${sops_file#"${ENVS_ROOT}/"} (age key? The errors of sops and"
+      err "kubectl are not shown, they can hold the password); not generating a new one,"
       err "which would cut off every reading cluster. Apply it (tools/sops/apply.sh ${ENV_NAME}) and re-run."
       return 1
     fi
@@ -1755,7 +1768,10 @@ if [[ "$SKIP_PROMETHEUS" != "true" ]]; then
       info "Writing ALERTMANAGER_DEADMAN_URL into Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman"
       kubectl -n "$NAMESPACE_OBSERVABILITY" create secret generic alertmanager-deadman \
         --from-literal=url="$ALERTMANAGER_DEADMAN_URL" --dry-run=client -o yaml \
-        | kubectl apply -f - >/dev/null
+        | kubectl apply -f - >/dev/null 2>&1 || {
+        err "Could not write Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman (kubectl's error is not shown, it can hold the URL)"
+        exit 1
+      }
     fi
     DEADMAN_ENABLED=true
   elif kubectl -n "$NAMESPACE_OBSERVABILITY" get secret alertmanager-deadman >/dev/null 2>&1; then
@@ -4103,7 +4119,10 @@ EOF
       info "Mirroring resend-api-key from default → ${NAMESPACE_OBSERVABILITY} for Alertmanager SMTP"
       kubectl -n default get secret resend-api-key -o yaml \
         | sed -E 's/^(  namespace:).*/\1 '"$NAMESPACE_OBSERVABILITY"'/; /(resourceVersion|uid|creationTimestamp):/d' \
-        | kubectl -n "$NAMESPACE_OBSERVABILITY" apply -f - >/dev/null
+        | kubectl -n "$NAMESPACE_OBSERVABILITY" apply -f - >/dev/null 2>&1 || {
+        err "Could not copy Secret default/resend-api-key to ${NAMESPACE_OBSERVABILITY} (kubectl's error is not shown, it can hold the key)"
+        exit 1
+      }
     fi
   elif ! kubectl -n "$NAMESPACE_OBSERVABILITY" get secret resend-api-key >/dev/null 2>&1; then
     # Alertmanager mounts this Secret unconditionally; without it the pod never starts and
@@ -4881,7 +4900,10 @@ EOF
       # Create a secret for the Dex client secret
       kubectl -n "$NAMESPACE_OBSERVABILITY" create secret generic grafana-dex-secret \
         --from-literal=client-secret="${DEX_CLIENT_SECRET_GRAFANA}" \
-        --dry-run=client -o yaml | kubectl apply -f -
+        --dry-run=client -o yaml | kubectl apply -f - 2>/dev/null || {
+        err "Could not write Secret ${NAMESPACE_OBSERVABILITY}/grafana-dex-secret (kubectl's error is not shown, it can hold the client secret)"
+        exit 1
+      }
       
       cat >> "$grafana_values" <<EOF
 
