@@ -648,6 +648,8 @@ ensure_grafana_admin_login() {
 # that is empty is kept, with a warning in the container log: its download failed this time, and
 # without the file Grafana would also drop the copy in its database. Dashboards saved in the UI
 # and the sidecar's folder (shared) are not touched. A failed delete never blocks Grafana.
+# A provider folder that is a link, or whose name leads elsewhere, is skipped: the script enters
+# each folder, compares where it is with where it should be, and deletes by plain file name there.
 grafana_prune_init_container() {
   local values_file="$1" dirs keep
   dirs=$(yq eval '.dashboards | keys | .[]' "$values_file" | tr '\n' ' ')
@@ -668,15 +670,23 @@ extraInitContainers:
     args:
       - |
         keep=" ${keep}"
-        cd /var/lib/grafana/dashboards || exit 0
+        base=/var/lib/grafana/dashboards
+        cd -P "\$base" && [ "\$(pwd -P)" = "\$base" ] || exit 0
         for dir in ${dirs% }; do
-          for f in "\$dir"/*.json; do
-            [ -e "\$f" ] || continue
-            case "\$keep" in
-              *" \$f "*) [ -s "\$f" ] || echo "WARNING: \$f is empty, its download failed" ;;
-              *) echo "removing \$f: not in the Helm values"; rm -f -- "\$f" ;;
-            esac
-          done
+          (
+            cd -P "./\$dir" 2>/dev/null || exit 0
+            if [ "\$(pwd -P)" != "\$base/\$dir" ]; then
+              echo "skipping \$dir: a link or a path that leads to \$(pwd -P)"
+              exit 0
+            fi
+            for f in *.json; do
+              [ -e "\$f" ] || continue
+              case "\$keep" in
+                *" \$dir/\$f "*) [ -s "\$f" ] || echo "WARNING: \$dir/\$f is empty, its download failed" ;;
+                *) echo "removing \$dir/\$f: not in the Helm values"; rm -f -- "./\$f" ;;
+              esac
+            done
+          )
         done
         exit 0
     securityContext:
