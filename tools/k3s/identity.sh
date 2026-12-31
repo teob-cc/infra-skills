@@ -592,17 +592,19 @@ provision_pomerium() {
   #
   # Note: To update routes after initial provisioning, use:
   #   tools/k3s/apply-pomerium-routes.sh <env-name>
-  local routes_values_arg=() live_routes_values="" rendered_routes=""
+  # routes_source: where provision::pomerium_helm takes the routes from (it withholds Helm's output,
+  # which can quote header values, and leaves no file with one behind).
+  local routes_values_arg=() routes_source=""
   local env_routes_file="${ENVS_ROOT}/${ENV_NAME}/pomerium-routes.yaml"
   if [[ -f "$env_routes_file" ]]; then
     info "Loading Pomerium routes from: ${env_routes_file}"
-    # ${secret:<file>:<key>} in header values: resolved into a private temp copy (INFRA-263);
-    # an unresolvable reference stops here, before Helm.
-    if ! rendered_routes=$(provision::pomerium_routes_render "$env_routes_file"); then
-      err "A secret reference in ${env_routes_file} could not be resolved - Pomerium not deployed"
+    # ${secret:<file>:<key>} in header values (INFRA-263): checked here, before anything is written;
+    # provision::pomerium_helm resolves them for Helm.
+    if ! provision::pomerium_routes_resolve "$env_routes_file" >/dev/null; then
+      err "${env_routes_file} could not be read, or a secret reference in it not resolved - Pomerium not deployed"
       return 1
     fi
-    routes_values_arg+=(--values "$rendered_routes")
+    routes_source="$env_routes_file"
   elif ! kubectl -n "$NAMESPACE_SSO" get secret pomerium-config >/dev/null 2>&1; then
     info "pomerium-config not found and no env routes file - bootstrapping default identity routes"
     routes_values_arg+=(--set-json 'config.routes=[{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","prefix":"/protected","preserve_host_header":true,"pass_identity_headers":true,"allow_any_authenticated_user":true},{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","prefix":"/public","preserve_host_header":true,"allow_public_unauthenticated_access":true,"pass_identity_headers":true},{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","preserve_host_header":true,"allow_public_unauthenticated_access":true,"pass_identity_headers":true}]')
@@ -613,17 +615,9 @@ provision_pomerium() {
     # is dropped. Without a routes file that used to include the routes themselves
     # (rendered as `routes: []`) and the MCP settings, despite the message. Carry
     # the live release's route-level values over. Their header values can be resolved secrets
-    # (INFRA-263): the temp file is private (mktemp) and removed right after Helm.
+    # (INFRA-263), so they go from Helm to Helm without a file that has a name.
     info "Existing pomerium-config secret detected - preserving the live routes"
-    live_routes_values=$(mktemp -t pomerium-live-routes-XXXX.json)
-    if helm get values pomerium -n "$NAMESPACE_SSO" -o json 2>/dev/null | \
-         jq '{config: (.config // {} | {routes, runtimeFlags, mcpAllowedClientIdDomains} | with_entries(select(.value != null)))}' \
-         > "$live_routes_values" && [[ "$(jq '.config | length' "$live_routes_values")" -gt 0 ]]; then
-      routes_values_arg+=(--values "$live_routes_values")
-    else
-      warn "Could not read the live Pomerium routes from the Helm release; the rendered config keeps none."
-      warn "Restore them with: tools/k3s/apply-pomerium-routes.sh ${ENV_NAME} (after adding ${env_routes_file})"
-    fi
+    routes_source="release:${NAMESPACE_SSO}"
   fi
 
   # Build Helm args to avoid unbound array expansion on older bash
@@ -651,22 +645,34 @@ provision_pomerium() {
   if (( ${#middleware_override_arg[@]:-0} > 0 )); then
     helm_args+=("${middleware_override_arg[@]}")
   fi
-  local helm_rc=0
-  if [[ -n "$rendered_routes" && "$rendered_routes" != "$env_routes_file" ]]; then
-    # Helm got resolved header values: its output (and any error quoting them) is redacted.
-    helm "${helm_args[@]}" 2>&1 | provision::pomerium_routes_redact "$rendered_routes" || helm_rc=$?
-  else
-    helm "${helm_args[@]}" || helm_rc=$?
+  # Until the restart below worked, the live Secret says that one is owed (INFRA-263): the next run
+  # of a route helper or of apply-pomerium-routes.sh then restarts, even with equal routes.
+  if ! provision::pomerium_restart_owed "$NAMESPACE_SSO"; then
+    err "Cannot annotate ${NAMESPACE_SSO}/pomerium-config - Pomerium not deployed"
+    return 1
   fi
-  provision::pomerium_routes_render_cleanup "$env_routes_file" "$rendered_routes"
-  [[ -n "${live_routes_values:-}" ]] && rm -f "$live_routes_values"
-  (( helm_rc == 0 )) || return "$helm_rc"
+  local helm_rc=0
+  provision::pomerium_helm "$routes_source" "${helm_args[@]}" || helm_rc=$?
+  if [[ "$helm_rc" == 3 && "$routes_source" == release:* ]]; then
+    warn "Could not read the live Pomerium routes from the Helm release; the rendered config keeps none."
+    warn "Restore them with: tools/k3s/apply-pomerium-routes.sh ${ENV_NAME} (after adding ${env_routes_file})"
+    helm_rc=0
+    provision::pomerium_helm "" "${helm_args[@]}" || helm_rc=$?
+  fi
+  if (( helm_rc != 0 )); then
+    err "Deploying Pomerium with Helm failed"
+    return "$helm_rc"
+  fi
+  provision::pomerium_restart_owed "$NAMESPACE_SSO" || true
 
   # Force restart to pick up config changes (Pomerium doesn't auto-reload)
   info "Restarting Pomerium to apply configuration changes..."
-  kubectl -n "$NAMESPACE_SSO" rollout restart deployment pomerium-proxy >/dev/null 2>&1 || true
-  kubectl -n "$NAMESPACE_SSO" rollout status deployment pomerium-proxy --timeout=60s >/dev/null 2>&1 || \
-    warn "Pomerium restart timed out - routes may not be active yet"
+  if kubectl -n "$NAMESPACE_SSO" rollout restart deployment pomerium-proxy >/dev/null 2>&1 &&
+     kubectl -n "$NAMESPACE_SSO" rollout status deployment pomerium-proxy --timeout=60s >/dev/null 2>&1; then
+    provision::pomerium_restart_done "$NAMESPACE_SSO"
+  else
+    warn "Pomerium restart failed or timed out - routes may not be active yet"
+  fi
 
   info "✓ Pomerium proxy deployed"
   info "  Authenticate host: https://${AUTH_HOST}"

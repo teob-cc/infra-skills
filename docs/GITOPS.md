@@ -479,18 +479,33 @@ A header value in `envs/<env>/pomerium-routes.yaml` (`set_request_headers` or
 `${secret:<file>:<key>}` is the key `<key>` of the Secret manifest
 `envs/<env>/secrets.sops/<file>`: `stringData`, or `data` base64-decoded. The key must hold one
 non-empty line. The same manifest, applied with `tools/sops/apply.sh <env> <file>`, gives the backend
-its copy, so both sides read one source. `tools/k3s/apply-pomerium-routes.sh` and
-`identity.sh` resolve the references with `sops -d` into a private temp copy, hand Helm that copy,
-redact Helm's output and remove the copy afterwards. The route helpers (`provision::pomerium_routes_add`
-and the Grafana route step of `observability.sh`) do the same when they reload. The file in git
-keeps the reference.
+its copy, so both sides read one source. `tools/k3s/apply-pomerium-routes.sh`, `identity.sh` and the
+route helpers (`provision::pomerium_routes_add` and the Grafana route step of `observability.sh`)
+resolve the references with `sops -d` when they push the routes, so a run needs the age key as soon as
+the routes file holds a reference. The file in git keeps the reference.
 
-These cases fail closed: a missing file or key, an empty or multi-line value, a decrypt failure, a
-malformed reference, or one outside a header value. The apply stops before any cluster change, and
-the error names the file and key, never the value. No value reaches stdout, stderr, `set -x` output
-or a command line. A route helper whose change leaves the routes file as it was decrypts nothing
-and reloads nothing. Rotating a secret only changes `secrets.sops`, so apply it with
-`tools/k3s/apply-pomerium-routes.sh <env>`.
+A resolved value moves through pipes and temp files that are unlinked before anything is written
+to them, so nothing stays on disk when a run is killed. It reaches no command line and no `set -x`
+output. Helm quotes values in its errors, so for the Pomerium release Helm's output is withheld: a
+failure shows the exit status and what kind of failure it was, in fixed text.
+
+These cases fail closed: a routes file that does not parse, a missing file or key, a link out of
+`secrets.sops`, an empty or multi-line value, a decrypt failure, a malformed reference, or one
+outside a header value. The run stops before any write to the Pomerium Secret and before any Helm
+upgrade or restart of Pomerium; other steps of the same script (a namespace, an Ingress, Dex) may
+have run before. The error names the file and key, never the value.
+
+The resolved routes are compared with the live ones, so what counts is the content, not the text:
+
+- Equal routes are not applied and Pomerium is not restarted, also when a reference was replaced by
+  another one with the same value.
+- A rotated secret is a difference, although the routes file did not change. The next
+  `tools/k3s/apply-pomerium-routes.sh <env>` applies it, and so does the next run of a route helper.
+- After a change, the Secret `pomerium-config` has the annotation `infra-skills/restart-pending` until
+  the restart worked. An identical rerun after a failed restart applies and restarts again.
+
+`tools/k3s/apply-pomerium-routes.sh <env> --force` upgrades and restarts in any case, for example
+after a change to the Deployment by hand.
 
 ## Authentication Flow
 

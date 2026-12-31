@@ -9,15 +9,22 @@ set -euo pipefail
 # reinstalling the entire Pomerium deployment.
 #
 # Usage:
-#   tools/k3s/apply-pomerium-routes.sh <env-name> [--allow-route-removal]
+#   tools/k3s/apply-pomerium-routes.sh <env-name> [--allow-route-removal] [--force]
+#
+#   --allow-route-removal   drop live hosts that the routes file does not have
+#   --force                 upgrade and restart even when nothing would change
 #
 # Every apply also brings the release up to the bundled chart: its defaults and
 # its image (see "Values mode" below); the live secrets and ingress values stay.
 #
 # Header values may reference a secret: ${secret:<file>:<key>} is key <key> of the Secret manifest
 # envs/<env-name>/secrets.sops/<file>, decrypted with sops for this apply only (see
-# provision::pomerium_routes_render). An unresolvable reference stops the script before Helm runs;
-# the values are never printed (Helm's output is redacted).
+# provision::pomerium_routes_resolve). An unresolvable reference stops the script before Helm runs
+# and before any write or restart. The values are never printed: Helm's output is withheld, and a
+# failure is reported in fixed text (provision::pomerium_helm).
+#
+# A run that would change nothing (same rendered release, same live routes after the references
+# are resolved, no restart owed from a failed run) does not upgrade or restart.
 #
 # Prerequisites:
 #   - Pomerium must be installed (via tools/k3s/identity.sh)
@@ -31,7 +38,7 @@ source "$REPO_ROOT/tools/provision-common.sh"
 # --- Argument parsing ---
 if [[ -z "${1:-}" ]]; then
   cat >&2 <<EOF
-Usage: $0 <env-name>
+Usage: $0 <env-name> [--allow-route-removal] [--force]
 
 Applies Pomerium routes from envs/<env-name>/pomerium-routes.yaml
 
@@ -50,9 +57,11 @@ else
 fi
 
 ALLOW_ROUTE_REMOVAL=false
+FORCE=false
 for arg in "$@"; do
   case "$arg" in
     --allow-route-removal) ALLOW_ROUTE_REMOVAL=true ;;
+    --force) FORCE=true ;;
     *) echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
 done
@@ -110,18 +119,14 @@ fi
 
 info "Loading Pomerium routes from: ${env_routes_file}"
 
-# Resolve the secret references of header values into a private temp copy (the routes file itself
-# when it has none). Before any change to the cluster: an unresolvable reference stops here.
-rendered_routes=""
-cleanup_rendered() { provision::pomerium_routes_render_cleanup "$env_routes_file" "$rendered_routes"; }
-trap cleanup_rendered EXIT
-if ! rendered_routes=$(provision::pomerium_routes_render "$env_routes_file"); then
-  rendered_routes=""
-  err "A secret reference in ${env_routes_file} could not be resolved - nothing applied"
+# Resolve the secret references of header values once for the check alone: a routes file that cannot
+# be read or resolved stops here, before any Secret, Helm or restart call that changes something.
+if ! provision::pomerium_routes_resolve "$env_routes_file" >/dev/null; then
+  err "${env_routes_file} could not be read, or a secret reference in it not resolved - nothing applied"
   exit 1
 fi
-if [[ "$rendered_routes" != "$env_routes_file" ]]; then
-  info "Secret references in header values resolved from ${envs_root}/${ENV_NAME}/secrets.sops (values not shown)"
+if provision::pomerium_routes_has_refs "$env_routes_file"; then
+  info "Secret references in header values resolve from ${envs_root}/${ENV_NAME}/secrets.sops (values not shown)"
 fi
 
 # Get current Helm release values to preserve configuration
@@ -190,22 +195,35 @@ fi
 image_before=$(kubectl -n "$NAMESPACE_SSO" get deploy pomerium-proxy \
   -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
 
-# Apply routes using Helm upgrade with existing values
-log "Updating Pomerium routes via Helm (${values_mode[*]})..."
 helm_upgrade_args=(upgrade "$helm_release" "$chart_dir"
   --namespace "$NAMESPACE_SSO"
   "${values_mode[@]}"
-  --values "$rendered_routes"
   ${image_args[@]+"${image_args[@]}"}
   --wait --timeout=3m)
-if [[ "$rendered_routes" == "$env_routes_file" ]]; then
-  helm "${helm_upgrade_args[@]}"
-else
-  # Helm got the resolved values: its output (and any error quoting them) is redacted.
-  helm "${helm_upgrade_args[@]}" 2>&1 | provision::pomerium_routes_redact "$rendered_routes"
+
+# Nothing to change: no upgrade and, above all, no restart.
+if [[ "$FORCE" != true ]] && provision::pomerium_release_is_current "$env_routes_file" "$NAMESPACE_SSO" \
+     "$image_before" "${helm_upgrade_args[@]}"; then
+  info "Pomerium already has these routes, settings and image (unchanged) - not upgraded, not restarted"
+  info "Use --force to upgrade and restart anyway"
+  exit 0
 fi
-cleanup_rendered
-rendered_routes=""
+
+# The new Secret takes effect only with the restart below. Until that worked, the live Secret says
+# that a restart is owed, so an identical rerun after a failure does not count as unchanged.
+if ! provision::pomerium_restart_owed "$NAMESPACE_SSO"; then
+  err "Cannot annotate ${NAMESPACE_SSO}/pomerium-config - nothing applied"
+  exit 1
+fi
+
+# Apply routes using Helm upgrade with existing values
+log "Updating Pomerium routes via Helm (${values_mode[*]})..."
+if ! provision::pomerium_helm "$env_routes_file" "${helm_upgrade_args[@]}"; then
+  err "The Helm upgrade failed - Pomerium not restarted"
+  exit 1
+fi
+provision::pomerium_restart_owed "$NAMESPACE_SSO" ||
+  warn "Cannot annotate ${NAMESPACE_SSO}/pomerium-config - if the restart fails, rerun with --force"
 
 image_after=$(kubectl -n "$NAMESPACE_SSO" get deploy pomerium-proxy \
   -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
@@ -218,8 +236,11 @@ fi
 # Force restart to pick up config changes (Pomerium doesn't auto-reload)
 info "Restarting Pomerium to apply route changes..."
 kubectl -n "$NAMESPACE_SSO" rollout restart deployment pomerium-proxy
-kubectl -n "$NAMESPACE_SSO" rollout status deployment pomerium-proxy --timeout=60s || \
-  warn "Pomerium restart timed out - routes may not be active yet"
+if kubectl -n "$NAMESPACE_SSO" rollout status deployment pomerium-proxy --timeout=60s; then
+  provision::pomerium_restart_done "$NAMESPACE_SSO"
+else
+  warn "Pomerium restart timed out - routes may not be active yet; the next run restarts it again"
+fi
 
 # Display configured routes count from secret (parsed, not grepped: the routes' indentation varies
 # with the chart's rendering, and a grep for one indentation counted 16 of 70 routes)

@@ -1,25 +1,55 @@
 #!/usr/bin/env bash
 # Stand-in for helm in tests/pomerium-routes/run.sh: logs the call and touches no cluster.
-#   helm list                    the release "pomerium" exists
+#   helm list [-o json]          the release "pomerium" exists, with status STUB_HELM_STATUS (deployed)
 #   helm upgrade --help          mentions --reset-then-reuse-values
 #   helm get values ... -o json  the live routes in ${STUB_LOG}.helm-values (none yet: none)
-#   helm upgrade ... --values F  copies F to ${STUB_LOG}.helm-values (what the release now holds)
-# STUB_HELM_FAIL_QUOTING=1: the upgrade fails with an error that quotes the values file, as a
-# template error can.
+#   helm get manifest            what the last upgrade rendered (none yet: an error)
+#   helm upgrade ... --values F  F (a file, or - for stdin) becomes the release's values, manifest and
+#                                live pomerium-config; --set image.tag=T the Deployment's image
+#   ... --dry-run=client -o json prints {"manifest": ...} and changes nothing
+# STUB_HELM_FAIL_QUOTING=1: the upgrade fails with an error that quotes the values, as they are and
+# JSON-escaped, as a template error can. STUB_FAIL_GET_VALUES=1: `get values` fails.
+# STUB_WAIT_AT=helm: the upgrade says it waits (${STUB_LOG}.waiting) until ${STUB_LOG}.go exists.
+set -uo pipefail
 printf "helm %s\n" "$*" >> "${STUB_LOG:?}"
+args=" $* "
 case "${1:-}" in
-  list) printf 'NAME\tNAMESPACE\npomerium\tsso\n'; exit 0 ;;
-  get)  if [[ -f "${STUB_LOG}.helm-values" ]]; then yq -o=json '.' "${STUB_LOG}.helm-values"; else echo '{}'; fi; exit 0 ;;
+  list)
+    if [[ "$args" == *" -o json "* ]]; then printf '[{"name":"pomerium","status":"%s"}]\n' "${STUB_HELM_STATUS:-deployed}"
+    else printf 'NAME\tNAMESPACE\npomerium\tsso\n'; fi
+    exit 0 ;;
+  get)
+    if [[ "${2:-}" == manifest ]]; then cat "${STUB_LOG}.manifest" 2>/dev/null; exit; fi
+    [[ "${STUB_FAIL_GET_VALUES:-0}" == 1 ]] && { echo "Error: release: not found" >&2; exit 1; }
+    if [[ -f "${STUB_LOG}.helm-values" ]]; then yq -o=json '.' "${STUB_LOG}.helm-values"; else echo '{}'; fi
+    exit 0 ;;
   upgrade)
-    if [[ " $* " == *" --help "* ]]; then echo "      --reset-then-reuse-values   reset to chart defaults"; exit 0; fi
-    values=""; prev=""
-    for a in "$@"; do [[ "$prev" == --values ]] && values="$a"; prev="$a"; done
+    if [[ "$args" == *" --help "* ]]; then echo "      --reset-then-reuse-values   reset to chart defaults"; exit 0; fi
+    values=""; prev=""; tag=chart-default; have=0
+    for a in "$@"; do
+      if [[ "$prev" == --values ]]; then have=1; values=$(cat "${a/#-//dev/stdin}"); fi
+      [[ "$prev" == --set && "$a" == image.tag=* ]] && tag="${a#image.tag=}"
+      prev="$a"
+    done
     if [[ "${STUB_HELM_FAIL_QUOTING:-0}" == 1 ]]; then
       echo "Error: UPGRADE FAILED: template: pomerium/templates/configsecret.yaml: values were:" >&2
-      cat "$values" >&2
+      printf '%s\n' "$values" >&2
+      printf '%s' "$values" | yq -o=json -I=0 '.' >&2
       exit 1
     fi
-    [[ -n "$values" ]] && cp "$values" "${STUB_LOG}.helm-values"
+    [[ $have == 1 ]] || values='{}'
+    config=$(printf '%s\n' "$values" | yq -o=yaml '{"authenticate_service_url": "https://auth.example.test", "routes": .config.routes // []}')
+    manifest=$(printf '%s' "$config" | jq -Rs '{kind: "Secret", metadata: {name: "pomerium-config"}, stringData: {"config.yaml": .}}'
+      printf -- '---\nkind: Deployment\nimage: pomerium/pomerium:%s\n' "$tag")
+    if [[ "$args" == *" --dry-run"* ]]; then printf '%s' "$manifest" | jq -Rs '{manifest: .}'; exit 0; fi
+    if [[ "${STUB_WAIT_AT:-}" == helm ]]; then
+      : > "${STUB_LOG}.waiting"
+      for ((i = 0; i < 200; i++)); do [[ -e "${STUB_LOG}.go" ]] && break; sleep 0.1; done
+    fi
+    [[ $have == 1 ]] && printf '%s\n' "$values" > "${STUB_LOG}.helm-values"
+    printf '%s\n' "$manifest" > "${STUB_LOG}.manifest"
+    printf '%s\n' "$config" > "${STUB_LOG}.secret"
+    printf 'pomerium/pomerium:%s' "$tag" > "${STUB_LOG}.image"
     echo "Release \"pomerium\" has been upgraded."
     exit 0 ;;
 esac

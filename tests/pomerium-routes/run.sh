@@ -44,11 +44,19 @@
 #       kept, no temp files, rerun a no-op); a symlink loop is refused before any reload.
 #   S1-S8. header secrets (INFRA-263), DUMMY values and stubs/sops: ${secret:<file>:<key>} is
 #       resolved into the live config (stringData, data, embedded) while the routes file keeps the
-#       reference; unchanged content decrypts nothing and reloads nothing; a missing key, empty or
+#       reference; unchanged content writes nothing and reloads nothing; a missing key, empty or
 #       multi-line value, missing file, failed decrypt, malformed reference or one outside a header
-#       value aborts before any cluster call; no value on stdout/stderr (also under set -x and in a
+#       value aborts before any Pomerium Secret or restart call; no value on stdout/stderr (also under set -x and in a
 #       Helm error that quotes the values), on a command line, or in a leftover temp copy;
-#       apply-pomerium-routes.sh hands Helm the resolved copy.
+#       apply-pomerium-routes.sh hands Helm the resolved values.
+#   T1-T8. the review of 8e4d80e (INFRA-263 comment 17584): the previous live config, plain, base64
+#       or escaped, is not traced (T1); Helm's output is withheld in apply-pomerium-routes.sh and in
+#       provision_pomerium of identity.sh, with and without a routes file (T2); references are found
+#       in the decoded scalars and an unreadable file is an error (T3); TERM and KILL while Helm,
+#       sops or kubectl waits leave no value on disk and the caller's traps still run (T4); equal
+#       resolved content is a no-op, a rotated secret and a failed restart are not (T5); a link out
+#       of secrets.sops is refused (T6); a literal header next to references is not traced and not
+#       in an argument or the environment of jq/yq (T7); provision_pomerium itself (T8).
 #
 # Usage: tests/pomerium-routes/run.sh        (needs bash, jq, yq v4, git for check 1; sops is a stub)
 # The helpers run in subshells on purpose (each case its own PATH, STUB_LOG and envs root), and the
@@ -340,7 +348,7 @@ check "R1 apply refused: no temp file left next to the routes file" no_stray_tem
 rc=0; grafana r1-apply "fake-org:admins" "" || rc=$?
 check "R1 identical rerun: succeeds (exit $rc)" [ "$rc" -eq 0 ]
 check "R1 identical rerun: applies the Secret and restarts Pomerium (retried)" \
-  bash -c "grep -q 'create secret generic pomerium-config' '$WORK/r1-apply/kubectl.log' && grep -q 'rollout restart' '$WORK/r1-apply/kubectl.log'"
+  bash -c "grep -q 'applied secret pomerium-config' '$WORK/r1-apply/kubectl.log' && grep -q 'rollout restart' '$WORK/r1-apply/kubectl.log'"
 check "R1 identical rerun: the file now has the groups policy, no allow_any" \
   jqe '(has("allow_any_authenticated_user") | not) and .policy == [{"allow":{"or":[{"claim/groups":"fake-org:admins"}]}}]' <<<"$(catch_all r1-apply "$G")"
 check "R1 identical rerun: the live routes are the file's routes" json_eq "$(live_routes r1-apply)" "$(file_routes r1-apply)"
@@ -365,7 +373,7 @@ setup r1-read open-grafana.yaml
 cp "$(routes_file r1-read)" "$WORK/r1-read/before.yaml"
 rc=0; STUB_FAIL_SECRET_READ=1 grafana r1-read "fake-org:admins" "" || rc=$?
 check "R1 Secret read fails: fails, no Secret written, no rollout, file as before" \
-  bash -c "[ $rc -ne 0 ] && ! grep -qE 'create secret|rollout' '$WORK/r1-read/kubectl.log' && cmp -s '$WORK/r1-read/before.yaml' '$(routes_file r1-read)'"
+  bash -c "[ $rc -ne 0 ] && ! grep -qE 'applied secret|rollout' '$WORK/r1-read/kubectl.log' && cmp -s '$WORK/r1-read/before.yaml' '$(routes_file r1-read)'"
 
 # the other callers get the failure too (argocd.sh-style, and remove)
 setup r1-argocd none
@@ -395,8 +403,9 @@ for variant in "fails:1" "silent:0"; do
   check "R2 short write ($name): no temp file left next to the routes file" no_stray_temp "r2-$name"
   : > "$WORK/r2-$name/kubectl.log"
   rc=0; grafana "r2-$name" "fake-org:admins" "" || rc=$?
-  check "R2 short write ($name), rerun: writes the whole file (mode 640 kept) and reloads" \
-    bash -c "[ $rc -eq 0 ] && grep -q 'rollout restart' '$WORK/r2-$name/kubectl.log' && [ \"\$(stat -f %Lp '$(routes_file "r2-$name")' 2>/dev/null || stat -c %a '$(routes_file "r2-$name")')\" = 640 ]"
+  # the first run made the routes live and restarted Pomerium: only the file is still to be written
+  check "R2 short write ($name), rerun: writes the whole file (mode 640 kept), no second restart" \
+    bash -c "[ $rc -eq 0 ] && ! grep -qE 'applied secret|rollout' '$WORK/r2-$name/kubectl.log' && [ \"\$(stat -f %Lp '$(routes_file "r2-$name")' 2>/dev/null || stat -c %a '$(routes_file "r2-$name")')\" = 640 ]"
   check "R2 short write ($name), rerun: the file parses and has the policy" \
     jqe '.policy | length == 1' <<<"$(catch_all "r2-$name" "$G")"
 done
@@ -447,7 +456,7 @@ check "R5 get deploy Forbidden: routes file byte for byte as before, no rollout"
 : > "$WORK/r5-forbidden/kubectl.log"
 rc=0; grafana r5-forbidden "fake-org:admins" "" || rc=$?
 check "R5 lookup recovered, identical rerun: applies, restarts pomerium-proxy, writes the file" \
-  bash -c "[ $rc -eq 0 ] && grep -q 'create secret generic pomerium-config' '$WORK/r5-forbidden/kubectl.log' && grep -q 'rollout restart deployment/pomerium-proxy' '$WORK/r5-forbidden/kubectl.log' && ! cmp -s '$WORK/r5-forbidden/before.yaml' '$(routes_file r5-forbidden)'"
+  bash -c "[ $rc -eq 0 ] && grep -q 'applied secret pomerium-config' '$WORK/r5-forbidden/kubectl.log' && grep -q 'rollout restart deployment/pomerium-proxy' '$WORK/r5-forbidden/kubectl.log' && ! cmp -s '$WORK/r5-forbidden/before.yaml' '$(routes_file r5-forbidden)'"
 check "R5 rerun: the file has the policy" jqe '.policy | length == 1' <<<"$(catch_all r5-forbidden "$G")"
 # a real NotFound (no Pomerium deployment at all) is still a success with a warning
 setup r5-notfound open-grafana.yaml
@@ -557,18 +566,18 @@ check "S1 resolution: the routes file changed only in the Grafana route" \
 check "S1 resolution: one decrypt for one secrets file" bash -c "[ \"\$(grep -c '^sops ' '$WORK/s1/kubectl.log')\" -eq 1 ]"
 check "S1 resolution: no value on stdout/stderr, no temp copy left" bash -c "! grep -q DUMMY '$WORK/s1/output.txt' && [ -z \"\$(ls -A '$WORK/s1/tmp')\" ]"
 
-# S2. unchanged content: no write, no reload, nothing decrypted
+# S2. unchanged content: the references are resolved and compared, nothing is written or restarted
 cp "$(routes_file s1)" "$WORK/s1/after1.yaml"
 cp "$WORK/s1/kubectl.log.secret" "$WORK/s1/live1.yaml"
 : > "$WORK/s1/kubectl.log"; : > "$WORK/s1/output.txt"
 rc=0; PRELUDE="$(s_prelude s1)" grafana s1 "fake-org:admins" "" || rc=$?
-check "S2 unchanged: succeeds, no Secret read/write, no rollout" bash -c "[ $rc -eq 0 ] && ! grep -qE 'pomerium-config|rollout|create secret' '$WORK/s1/kubectl.log'"
-check "S2 unchanged: no decrypt" bash -c "! grep -q '^sops ' '$WORK/s1/kubectl.log'"
+check "S2 unchanged: succeeds, no Secret write, no rollout" bash -c "[ $rc -eq 0 ] && ! grep -qE 'applied secret|annotate|rollout|create secret' '$WORK/s1/kubectl.log'"
 check "S2 unchanged: routes file and live config as they were" \
   bash -c "cmp -s '$(routes_file s1)' '$WORK/s1/after1.yaml' && cmp -s '$WORK/s1/kubectl.log.secret' '$WORK/s1/live1.yaml'"
 check "S2 unchanged: says so, shows no value" bash -c "grep -q 'unchanged' '$WORK/s1/output.txt' && ! grep -q DUMMY '$WORK/s1/output.txt'"
 
-# S3. a missing key (and other unresolvable references) aborts before any cluster call
+# S3. a missing key (and other unresolvable references) aborts before any Pomerium Secret or restart
+# call (the Ingress of ensure_grafana_pomerium is applied before it)
 s_refused() { # <case> <description> <expected message part>
   local c="$1" what="$2" msg="$3" rc=0
   PRELUDE="$(s_prelude "$c")" grafana "$c" "fake-org:admins" "" || rc=$?
@@ -602,13 +611,6 @@ check "S4 set -x: resolves and reloads" bash -c "[ $rc -eq 0 ] && grep -q 'rollo
 check "S4 set -x: traced, but no value in the trace" bash -c "grep -q '^+' '$WORK/s4/output.txt' && ! grep -q DUMMY '$WORK/s4/output.txt'"
 check "S4 set -x: the live headers are the values" json_eq "$(live_headers s4)" "$EXPECT_HEADERS"
 
-# S5. a file without references is handed on as it is, with no decrypt
-setup_s s5 prod-like.yaml
-check "S5 no references: render returns the routes file itself, no sops call" \
-  bash -c "export PATH='$HERE/stubs:$PATH' STUB_LOG='$WORK/s5/kubectl.log' INFRA_ENVS_ROOT='$WORK/s5/envs' ENV_NAME=fake;
-    source '$REPO/tools/provision-common.sh'; [ \"\$(provision::pomerium_routes_render '$(routes_file s5)')\" = '$(routes_file s5)' ] &&
-    ! grep -q '^sops ' '$WORK/s5/kubectl.log'"
-
 # S6. apply-pomerium-routes.sh: Helm gets the values, its output never shows one
 apply_routes() { # <case> [bash flags]: the script against the stand-ins; stdout+stderr to output.txt
   local dir="$WORK/$1"
@@ -617,6 +619,12 @@ apply_routes() { # <case> [bash flags]: the script against the stand-ins; stdout
     bash ${2:+"$2"} "$REPO/tools/k3s/apply-pomerium-routes.sh" fake ) >>"$dir/output.txt" 2>&1
 }
 helm_values_headers() { yq -o=json -I=0 '.config.routes' "$WORK/$1/kubectl.log.helm-values" | jq -c '[.[] | .set_request_headers // empty]'; }
+# S5. a file without references goes to Helm as it is, with no decrypt
+setup_s s5 prod-like.yaml
+rc=0; apply_routes s5 || rc=$?
+check "S5 no references: Helm gets the routes file itself, no sops call" \
+  bash -c "[ $rc -eq 0 ] && grep -qF -- '--values $(routes_file s5)' '$WORK/s5/kubectl.log' && ! grep -q '^sops ' '$WORK/s5/kubectl.log'"
+
 setup_s s6 secret-refs.yaml
 rc=0; apply_routes s6 || rc=$?
 check "S6 apply: succeeds, upgrades and restarts" bash -c "[ $rc -eq 0 ] && grep -q '^helm upgrade pomerium' '$WORK/s6/kubectl.log' && grep -q 'rollout restart' '$WORK/s6/kubectl.log'"
@@ -631,12 +639,12 @@ check "S6 apply under bash -x: succeeds, traced, no value in the trace" \
   bash -c "[ $rc -eq 0 ] && grep -q '^+' '$WORK/s6x/output.txt' && ! grep -q DUMMY '$WORK/s6x/output.txt' && ! grep -q DUMMY '$WORK/s6x/kubectl.log'"
 check "S6 apply under bash -x: no temp copy left" no_render_left s6x
 
-# S7. a Helm error that quotes the values is redacted; the temp copy is still removed
+# S7. a Helm error that quotes the values is not shown; what failed is
 setup_s s7 secret-refs.yaml
 rc=0; STUB_HELM_FAIL_QUOTING=1 apply_routes s7 || rc=$?
 check "S7 Helm error: the script fails, no restart" bash -c "[ $rc -ne 0 ] && ! grep -q 'rollout restart' '$WORK/s7/kubectl.log'"
-check "S7 Helm error: the quoted values are redacted" \
-  bash -c "grep -q '<redacted:uce-backend-auth.yaml:route-a>' '$WORK/s7/output.txt' && grep -q '<redacted:uce-backend-auth.yaml:route-b>' '$WORK/s7/output.txt' && ! grep -q DUMMY '$WORK/s7/output.txt'"
+check "S7 Helm error: a message without the values" \
+  bash -c "grep -q 'Helm failed (exit 1). Its output is withheld' '$WORK/s7/output.txt' && grep -q 'could not be rendered' '$WORK/s7/output.txt' && ! grep -q DUMMY '$WORK/s7/output.txt'"
 check "S7 Helm error: no temp copy left" no_render_left s7
 
 # S8. apply with a missing key: stops before Helm, nothing written
@@ -646,6 +654,357 @@ check "S8 apply, missing key: fails before any helm upgrade or restart" \
   bash -c "[ $rc -ne 0 ] && ! grep -q '^helm upgrade pomerium' '$WORK/s8/kubectl.log' && ! grep -q 'rollout' '$WORK/s8/kubectl.log' && [ ! -e '$WORK/s8/kubectl.log.helm-values' ]"
 check "S8 apply, missing key: names the key, shows no value, leaves no temp copy" \
   bash -c "grep -qF \"no key 'route-missing'\" '$WORK/s8/output.txt' && ! grep -q DUMMY '$WORK/s8/output.txt' && [ -z \"\$(ls -A '$WORK/s8/tmp')\" ]"
+
+# ===== T. the review findings on 8e4d80e (INFRA-263 comment 17584) =================================
+# leaks <file...>: whether one of the files holds a dummy value: as text (every value starts with
+# DUMMY-UCE-ROUTE, which no escaping changes) or inside base64, at each of the three alignments.
+B64_DUMMY="$(printf 'DUMMY-UCE-ROUTE' | base64 | cut -c 1-20)"
+B64_DUMMY+="|$(printf 'xDUMMY-UCE-ROUTE' | base64 | cut -c 3-20)"
+B64_DUMMY+="|$(printf 'xxDUMMY-UCE-ROUTE' | base64 | cut -c 4-20)"
+leaks() { grep -qE "DUMMY|$B64_DUMMY" "$@" 2>/dev/null; }
+no_leak() { [[ -e "$1" ]] && ! leaks "$@"; }
+for pad in '' x xx xxx; do
+  check "T0 the leak check finds base64 at offset ${#pad}" \
+    bash -c "printf '%s' '${pad}DUMMY-UCE-ROUTE-A-0001 and more' | base64 | grep -qE '$B64_DUMMY'"
+done
+# shims <case>: a directory for PATH with jq, yq and mktemp that log their arguments and environment
+# (jq, yq) or the path they made (mktemp) and then run the real tool
+shims() {
+  local d="$WORK/$1/shims" t
+  mkdir -p "$d"
+  for t in jq yq; do
+    printf '#!/bin/bash\n{ printf "%%s\\n" "$@"; env; } >> %q\nexec %q "$@"\n' \
+      "$WORK/$1/argv.log" "$(command -v "$t")" > "$d/$t"
+  done
+  printf '#!/bin/bash\np=$(%q "$@") || exit\nprintf "%%s\\n" "$p" >> %q\nprintf "%%s\\n" "$p"\n' \
+    "$(command -v mktemp)" "$WORK/$1/mktemp.log" > "$d/mktemp"
+  chmod +x "$d"/*
+  : > "$WORK/$1/argv.log"; : > "$WORK/$1/mktemp.log"
+}
+# files_left <case>: every file a run of the case made with mktemp or put in its TMPDIR, and left
+files_left() {
+  local p
+  { cat "$WORK/$1/mktemp.log" 2>/dev/null; echo "$WORK/$1/tmp"; echo "$WORK/$1/envs/fake"; } | while IFS= read -r p; do
+    [[ -e "$p" ]] || continue
+    find "$p" -type f -not -path '*/secrets.sops/*' -not -name pomerium-routes.yaml
+  done
+}
+no_leak_on_disk() {
+  local f
+  while IFS= read -r f; do
+    if [[ -n "$f" ]] && leaks "$f"; then return 1; fi
+  done < <(files_left "$1")
+}
+
+IDENTITY_FN="$WORK/provision_pomerium.sh"
+sed -n '/^provision_pomerium() {$/,/^}$/p' "$REPO/tools/k3s/identity.sh" > "$IDENTITY_FN"
+[[ -s "$IDENTITY_FN" ]] || { echo "provision_pomerium not found in identity.sh" >&2; exit 1; }
+# case_script <case> <commands>: a script with the environment of the case, run as a process of its
+# own: for signals, and with errexit as the real scripts have it
+case_script() {
+  local dir="$WORK/$1"
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    printf 'export PATH=%q STUB_LOG=%q INFRA_ENVS_ROOT=%q ENV_NAME=fake TMPDIR=%q\n' \
+      "$dir/shims:$HERE/stubs:$PATH" "$dir/kubectl.log" "$dir/envs" "$dir/tmp"
+    printf 'source %q\n' "$REPO/tools/provision-common.sh"
+    printf '%s\n' "$2"
+  } > "$dir/script.sh"
+}
+# identity_script <case>: provision_pomerium as identity.sh calls it (a plain call under set -e)
+identity_script() {
+  case_script "$1" 'source '"$IDENTITY_FN"'
+    log() { echo "[identity] $*"; }; info() { log "$@"; }; warn() { log "WARN $*"; }; err() { log "ERR $*"; }
+    ensure_traefik_crds() { :; }
+    NAMESPACE_SSO=sso ENVS_ROOT="$INFRA_ENVS_ROOT" AUTH_HOST=auth.fake.example.test DEX_HOST=dex.fake.example.test
+    IDENTITY_HOST=identity.fake.example.test DEX_CLIENT_SECRET_POMERIUM=dummy-dex INGRESS_CLASS=traefik CLUSTER_ISSUER=letsencrypt
+    provision_pomerium
+    echo "AFTER provision_pomerium"'
+}
+run_script() { bash "$WORK/$1/script.sh" >>"$WORK/$1/output.txt" 2>&1; }
+# signalled <case> <signal> <wait at>: runs script.sh of the case and sends the signal to it alone
+# while the stand-in waits; sets rc to its exit status. After TERM the stand-in goes on (bash runs a
+# trap when the command it waits for has ended); after KILL it waits until signal_done.
+signalled() {
+  local dir="$WORK/$1" pid i
+  STUB_WAIT_AT="$3" bash "$dir/script.sh" >>"$dir/output.txt" 2>&1 &
+  pid=$!
+  for ((i = 0; i < 150; i++)); do
+    [[ -e "$dir/kubectl.log.waiting" ]] && break
+    sleep 0.1
+  done
+  check "T4 $1: the stand-in waits ($3)" test -e "$dir/kubectl.log.waiting"
+  kill -s "$2" "$pid" 2>/dev/null || true
+  [[ "$2" == KILL ]] || : > "$dir/kubectl.log.go"
+  rc=0; wait "$pid" 2>/dev/null || rc=$?
+}
+signal_done() { : > "$WORK/$1/kubectl.log.go"; sleep 0.3; }
+setup_t() { setup_s "$1" "$2"; shims "$1"; }
+fresh_log() { : > "$WORK/$1/kubectl.log"; : > "$WORK/$1/output.txt"; }
+
+# --- T1. (P1-a) xtrace while the live config holds a credential from before -----------------------
+setup_t t1 secret-refs.yaml
+cat > "$WORK/t1/kubectl.log.secret" <<'EOF'
+authenticate_service_url: https://auth.example.test
+previous_setting: DUMMY-UCE-ROUTE-LIVE-0009
+routes:
+  - from: https://old.example.test
+    set_request_headers:
+      X-Old: "DUMMY-UCE-ROUTE-\"old\\-0010"
+EOF
+rc=0; PRELUDE="$(s_prelude t1 'set -x')" grafana t1 "fake-org:admins" "" || rc=$?
+check "T1 set -x, live config with a credential: reloads, traced" \
+  bash -c "[ $rc -eq 0 ] && grep -q 'rollout restart' '$WORK/t1/kubectl.log' && grep -q '^+' '$WORK/t1/output.txt'"
+check "T1 set -x: nothing of the live config in the trace (plain, escaped or base64)" no_leak "$WORK/t1/output.txt"
+check "T1 the live config keeps its other settings" \
+  [ "$(yq '.previous_setting' "$WORK/t1/kubectl.log.secret")" = DUMMY-UCE-ROUTE-LIVE-0009 ]
+
+# --- T2. (P1-b) a Helm error that quotes a value with a quote and a backslash ----------------------
+setup_t t2 secret-refs.yaml; variant t2 's/:route-b}/:quoted}/'
+rc=0; STUB_HELM_FAIL_QUOTING=1 apply_routes t2 || rc=$?
+check "T2 apply, Helm error: fails, no restart" bash -c "[ $rc -ne 0 ] && ! grep -q 'rollout restart' '$WORK/t2/kubectl.log'"
+check "T2 apply, Helm error: the escaped value is not shown in any form" no_leak "$WORK/t2/output.txt"
+check "T2 apply, Helm error: says that Helm failed" grep -q "Helm failed (exit 1)" "$WORK/t2/output.txt"
+rc=0; apply_routes t2 || rc=$?
+check "T2 apply: succeeds with the escaped value" [ "$rc" -eq 0 ]
+check "T2 apply: the live header is exactly the value" \
+  [ "$(yq -r '.routes[1].set_request_headers.x-pomerium-backend-auth' "$WORK/t2/kubectl.log.secret")" = 'DUMMY-UCE-ROUTE-C-"quo\te"-0003' ]
+setup_t t2-id secret-refs.yaml; variant t2-id 's/:route-b}/:quoted}/'; identity_script t2-id
+rc=0; STUB_HELM_FAIL_QUOTING=1 run_script t2-id || rc=$?
+check "T2 identity with a routes file, Helm error: fails, no restart, says so" \
+  bash -c "[ $rc -ne 0 ] && ! grep -q AFTER '$WORK/t2-id/output.txt' && ! grep -q 'rollout restart' '$WORK/t2-id/kubectl.log' && grep -q 'Helm failed (exit 1)' '$WORK/t2-id/output.txt'"
+check "T2 identity with a routes file, Helm error: no value shown" no_leak "$WORK/t2-id/output.txt"
+setup_t t2-live none; identity_script t2-live
+LIVE_VALUES="$WORK/live-values.json"
+cat > "$LIVE_VALUES" <<'EOF'
+{"config": {"sharedSecret": "DUMMY-UCE-ROUTE-S", "routes": [{"from": "https://uce.fake.example.test", "to": "http://u",
+  "set_request_headers": {"X-A": "DUMMY-UCE-ROUTE-A-not-a-real-secret-0001"}}]}}
+EOF
+cp "$LIVE_VALUES" "$WORK/t2-live/kubectl.log.helm-values"
+rc=0; STUB_HELM_FAIL_QUOTING=1 run_script t2-live || rc=$?
+check "T2 identity without a routes file, Helm error: fails, no restart, says so" \
+  bash -c "[ $rc -ne 0 ] && ! grep -q 'rollout restart' '$WORK/t2-live/kubectl.log' && grep -q 'Helm failed (exit 1)' '$WORK/t2-live/output.txt'"
+check "T2 identity without a routes file, Helm error: the preserved header is not shown" no_leak "$WORK/t2-live/output.txt"
+
+# --- T3. (P1-c) references are looked for in the decoded scalars -----------------------------------
+# t3_variant <case> <YAML scalar>: one route with that scalar as header value
+t3_variant() {
+  setup_t "$1" none
+  {
+    printf 'config:\n  routes:\n    - from: https://uce.fake.example.test\n      to: http://u.uce.svc:80\n'
+    printf '      set_request_headers:\n        x-pomerium-backend-auth: %s\n' "$2"
+  } > "$(routes_file "$1")"
+}
+live_a() { yq -r '.routes[0].set_request_headers.x-pomerium-backend-auth' "$WORK/$1/kubectl.log.secret" 2>/dev/null; }
+n=0
+for esc in '"\x24{secret:uce-backend-auth.yaml:route-a}"' \
+           '"\u0024\x7bsecret:uce-backend-auth.yaml:route-a}"' \
+           $'"$\\\n          {secret:uce-backend-auth.yaml:route-a}"'; do
+  n=$((n + 1)); t3_variant "t3-$n" "$esc"
+  check "T3 escaped spelling $n: the bytes of the file have no reference" bash -c "! grep -qF '\${secret:' '$(routes_file "t3-$n")'"
+  rc=0; apply_routes "t3-$n" || rc=$?
+  check "T3 escaped spelling $n: Helm gets the value, not the reference" [ "$rc:$(live_a "t3-$n")" = "0:$A_VAL" ]
+done
+t3_variant t3-to '"plain"'; variant t3-to 's#to: .*#to: "http://\\x24{secret:uce-backend-auth.yaml:route-a}"#'
+rc=0; apply_routes t3-to || rc=$?
+check "T3 an escaped reference outside a header value is refused before any Helm upgrade" \
+  bash -c "[ $rc -ne 0 ] && grep -q 'a secret reference outside a header value' '$WORK/t3-to/output.txt' && ! grep -q '^helm upgrade pomerium' '$WORK/t3-to/kubectl.log'"
+# t3_bad <name> <content>: a routes file that is an error
+t3_bad() {
+  local rc=0
+  setup_t "t3-$1" none; printf '%s\n' "$2" > "$(routes_file "t3-$1")"
+  apply_routes "t3-$1" || rc=$?
+  check "T3 $1 routes file: an error before any Helm upgrade, Secret write or restart" \
+    bash -c "[ $rc -ne 0 ] && grep -q 'nothing applied' '$WORK/t3-$1/output.txt' && ! grep -qE '^helm upgrade pomerium|annotate|rollout' '$WORK/t3-$1/kubectl.log'"
+}
+t3_bad unparsable 'config: {routes: ['
+t3_bad two-documents $'config: {routes: []}\n---\nconfig: {routes: []}'
+t3_bad binary-scalar 'config: {routes: [{from: "https://x", set_request_headers: {X: !!binary JHtzZWNyZXQ6YS55YW1sOmJ9}}]}'
+
+# --- T4. (P1-d) signals while Helm, sops or kubectl waits -------------------------------------------
+for sig in TERM KILL; do
+  c="t4-id-$sig"
+  setup_t "$c" secret-refs.yaml; identity_script "$c"
+  signalled "$c" "$sig" helm
+  check "T4 identity, $sig while Helm waits: no value left on disk" no_leak_on_disk "$c"
+  check "T4 identity, $sig while Helm waits: ends, no value in the output" \
+    bash -c "[ $rc -ne 0 ] && ! grep -qE 'AFTER|DUMMY' '$WORK/$c/output.txt'"
+  signal_done "$c"
+  c="t4-live-$sig"
+  setup_t "$c" none; identity_script "$c"; cp "$LIVE_VALUES" "$WORK/$c/kubectl.log.helm-values"
+  signalled "$c" "$sig" helm
+  check "T4 identity without a routes file, $sig while Helm waits: no value left on disk" no_leak_on_disk "$c"
+  signal_done "$c"
+  # the second secrets file waits when the first is already decrypted
+  c="t4-sops-$sig"
+  setup_t "$c" secret-refs.yaml; variant "$c" 's/uce-backend-auth.yaml:route-b}/zz-auth.yaml:token}/'
+  mv "$WORK/$c/envs/fake/secrets.sops/other-auth.yaml" "$WORK/$c/envs/fake/secrets.sops/zz-auth.yaml"
+  case_script "$c" "provision::pomerium_reload_routes sso '$(routes_file "$c")'"
+  signalled "$c" "$sig" sops:zz-auth.yaml
+  check "T4 $sig while sops waits: no value left on disk" no_leak_on_disk "$c"
+  signal_done "$c"
+  c="t4-apply-$sig"
+  setup_t "$c" secret-refs.yaml
+  case_script "$c" "provision::pomerium_reload_routes sso '$(routes_file "$c")'"
+  signalled "$c" "$sig" apply
+  check "T4 $sig while kubectl apply waits: no value left on disk" no_leak_on_disk "$c"
+  signal_done "$c"
+done
+# A routes file that still has a literal header is staged under a name: the copy is removed on TERM,
+# and the caller's traps run and stay as they were.
+literal() { variant "$1" 's/plain-value/DUMMY-UCE-ROUTE-L-literal-0005/'; }
+ADD_CALL="provision::pomerium_routes_add https://new.fake.example.test http://new.svc:80 sso true true true"
+setup_t t4-staged secret-refs.yaml; literal t4-staged
+case_script t4-staged "$ADD_CALL"
+signalled t4-staged TERM apply
+check "T4 TERM during a route change: the script dies of TERM (exit $rc)" [ "$rc" -eq 143 ]
+check "T4 TERM during a route change: the staged copy is removed" no_leak_on_disk t4-staged
+setup_t t4-traps secret-refs.yaml; literal t4-traps
+case_script t4-traps "trap 'echo \"caller EXIT \$?\"' EXIT; trap 'echo \"caller TERM\"; exit 7' TERM
+$ADD_CALL; echo AFTER"
+signalled t4-traps TERM apply
+check "T4 TERM with the caller's own traps: they run, with the caller's exit status" \
+  bash -c "[ $rc -eq 7 ] && grep -q '^caller TERM' '$WORK/t4-traps/output.txt' && grep -q '^caller EXIT 7' '$WORK/t4-traps/output.txt' && ! grep -q AFTER '$WORK/t4-traps/output.txt'"
+check "T4 TERM with the caller's own traps: the staged copy is removed" no_leak_on_disk t4-traps
+setup_t t4-keep secret-refs.yaml
+case_script t4-keep "trap 'echo \"caller EXIT it'\\''s\"' EXIT; trap 'echo x' TERM; trap '' HUP
+trap -p > '$WORK/t4-keep/traps.before'
+$ADD_CALL
+provision::pomerium_routes_remove https://new.fake.example.test sso
+trap -p > '$WORK/t4-keep/traps.after'"
+rc=0; run_script t4-keep || rc=$?
+check "T4 a normal run leaves the caller's traps as they were" \
+  bash -c "[ $rc -eq 0 ] && [ -s '$WORK/t4-keep/traps.before' ] && cmp -s '$WORK/t4-keep/traps.before' '$WORK/t4-keep/traps.after' && [ \"\$(grep -c 'caller EXIT' '$WORK/t4-keep/output.txt')\" = 1 ]"
+
+# --- T5. (P2-a) the content decides, not the text ----------------------------------------------------
+edit_secret() { # <case> <sed expression>: edits only the file in secrets.sops
+  local f="$WORK/$1/envs/fake/secrets.sops/uce-backend-auth.yaml"
+  sed -i.bak "$2" "$f"; rm -f "$f.bak"
+}
+restarted() { bash -c "[ $1 -eq 0 ] && grep -q 'rollout restart' '$WORK/$2/kubectl.log'"; }
+left_alone() { bash -c "[ $1 -eq 0 ] && ! grep -qE 'applied secret|annotate|rollout' '$WORK/$2/kubectl.log'"; }
+t5_grafana() { PRELUDE="$(s_prelude "$1")" grafana "$1" "" ""; }
+setup_t t5 secret-refs.yaml
+rc=0; apply_routes t5 || rc=$?
+check "T5 apply: the first run upgrades and restarts" restarted "$rc" t5
+check "T5 apply: no restart is owed after it" [ ! -e "$WORK/t5/kubectl.log.pending" ]
+fresh_log t5; rc=0; apply_routes t5 || rc=$?
+check "T5 apply: an identical rerun writes and restarts nothing" left_alone "$rc" t5
+check "T5 apply: ... and says so" grep -q "(unchanged) - not upgraded, not restarted" "$WORK/t5/output.txt"
+variant t5 's/x-pomerium-backend-auth: ${secret:uce-backend-auth.yaml:route-a}/x-pomerium-backend-auth: ${secret:uce-backend-auth.yaml:route-a-copy}/'
+check "T5 (the routes file now has the other reference)" grep -q ":route-a-copy}" "$(routes_file t5)"
+fresh_log t5; rc=0; apply_routes t5 || rc=$?
+check "T5 apply: another reference with the same content is a no-op" left_alone "$rc" t5
+fresh_log t5; rc=0; t5_grafana t5 || rc=$?
+check "T5 helper: the same content as the live routes is a no-op" left_alone "$rc" t5
+fresh_log t5; rc=0
+( export PATH="$HERE/stubs:$PATH" STUB_LOG="$WORK/t5/kubectl.log" INFRA_ENVS_ROOT="$WORK/t5/envs"
+  bash "$REPO/tools/k3s/apply-pomerium-routes.sh" fake --force ) >>"$WORK/t5/output.txt" 2>&1 || rc=$?
+check "T5 apply --force: upgrades and restarts anyway" restarted "$rc" t5
+# a helper whose edit leaves the content as it was: the file is written, nothing is restarted
+setup_t t5-ref secret-refs.yaml
+PRELUDE="$(s_prelude t5-ref)" grafana t5-ref "fake-org:admins" ""
+sed 's/:route-a}/:route-a-copy}/' "$(routes_file t5-ref)" > "$WORK/t5-ref/staged.yaml"
+fresh_log t5-ref; rc=0
+PRELUDE="$(s_prelude t5-ref)" run_new t5-ref provision::_pomerium_routes_commit \
+  "$(routes_file t5-ref)" "$WORK/t5-ref/staged.yaml" sso "a reference" || rc=$?
+check "T5 helper, another reference with the same content: no Secret write or restart" left_alone "$rc" t5-ref
+check "T5 helper, another reference with the same content: the file is written" cmp -s "$(routes_file t5-ref)" "$WORK/t5-ref/staged.yaml"
+# rotation: only secrets.sops changes
+edit_secret t5 's/real-secret-0001/rotated-0011/'
+fresh_log t5; rc=0; t5_grafana t5 || rc=$?
+check "T5 helper, a rotated secret with the routes file unchanged: restarts" restarted "$rc" t5
+check "T5 helper, a rotated secret: the new value is live" grep -q rotated-0011 "$WORK/t5/kubectl.log.secret"
+check "T5 helper, a rotated secret: the routes file is as it was" cmp -s "$(routes_file t5)" "$WORK/t5/before.yaml"
+apply_routes t5-ref || true
+edit_secret t5-ref 's/real-secret-0001/rotated-0011/'
+fresh_log t5-ref; rc=0; apply_routes t5-ref || rc=$?
+check "T5 apply, a rotated secret: restarts" restarted "$rc" t5-ref
+check "T5 apply, a rotated secret: the new value is live" grep -q rotated-0011 "$WORK/t5-ref/kubectl.log.secret"
+# R1 for content: the Secret is live, the restart failed; an identical rerun restarts
+edit_secret t5 's/rotated-0011/rotated-0012/'
+fresh_log t5; rc=0; STUB_FAIL_ROLLOUT=1 t5_grafana t5 || rc=$?
+check "T5 helper, restart refused: fails, the Secret is live" bash -c "[ $rc -ne 0 ] && grep -q rotated-0012 '$WORK/t5/kubectl.log.secret'"
+fresh_log t5; rc=0; t5_grafana t5 || rc=$?
+check "T5 helper, identical rerun after the failed restart: restarts" restarted "$rc" t5
+check "T5 helper, identical rerun after the failed restart: applies" grep -q "applied secret" "$WORK/t5/kubectl.log"
+fresh_log t5; rc=0; t5_grafana t5 || rc=$?
+check "T5 helper, the run after that: a no-op" left_alone "$rc" t5
+setup_t t5-roll secret-refs.yaml
+rc=0; STUB_FAIL_ROLLOUT=1 apply_routes t5-roll || rc=$?
+check "T5 apply, restart refused: fails" [ "$rc" -ne 0 ]
+fresh_log t5-roll; rc=0; apply_routes t5-roll || rc=$?
+check "T5 apply, identical rerun after the failed restart: restarts" restarted "$rc" t5-roll
+check "T5 apply, identical rerun after the failed restart: upgrades" \
+  bash -c "grep '^helm upgrade pomerium' '$WORK/t5-roll/kubectl.log' | grep -qv -- --dry-run"
+fresh_log t5-roll; rc=0; STUB_HELM_STATUS=failed apply_routes t5-roll || rc=$?
+check "T5 apply, a release that is not deployed is not taken for unchanged" restarted "$rc" t5-roll
+
+# --- T6. (P2-b) a link under secrets.sops ------------------------------------------------------------
+LINK_REF='s/uce-backend-auth.yaml:route-b}/linked.yaml:token}/'
+setup_t t6-out secret-refs.yaml; variant t6-out "$LINK_REF"
+mkdir -p "$WORK/t6-out/outside"; cp "$HERE/fixtures/secrets.sops/other-auth.yaml" "$WORK/t6-out/outside/"
+ln -s ../../../outside/other-auth.yaml "$WORK/t6-out/envs/fake/secrets.sops/linked.yaml"
+s_refused t6-out "T6 link out of secrets.sops" "is a link to a file outside that directory"
+check "T6 link out of secrets.sops: the file outside is never decrypted" \
+  bash -c "! grep -qE '^sops .*(linked|other-auth)' '$WORK/t6-out/kubectl.log'"
+setup_t t6-dir secret-refs.yaml; variant t6-dir "$LINK_REF"
+mkdir -p "$WORK/t6-dir/envs/fake/secrets.sops-old"
+cp "$HERE/fixtures/secrets.sops/other-auth.yaml" "$WORK/t6-dir/envs/fake/secrets.sops-old/"
+ln -s ../secrets.sops-old/other-auth.yaml "$WORK/t6-dir/envs/fake/secrets.sops/linked.yaml"
+s_refused t6-dir "T6 link to a sibling directory with the same prefix" "is a link to a file outside that directory"
+setup_t t6-in secret-refs.yaml; variant t6-in "$LINK_REF"
+ln -s other-auth.yaml "$WORK/t6-in/envs/fake/secrets.sops/linked.yaml"
+mv "$WORK/t6-in/envs/fake/secrets.sops" "$WORK/t6-in/envs/real-sops"
+ln -s ../real-sops "$WORK/t6-in/envs/fake/secrets.sops"
+rc=0; PRELUDE="$(s_prelude t6-in)" grafana t6-in "fake-org:admins" "" || rc=$?
+check "T6 link inside secrets.sops (which is a link itself): resolved" \
+  bash -c "[ $rc -eq 0 ] && grep -q DUMMY-UCE-ROUTE-D '$WORK/t6-in/kubectl.log.secret'"
+
+# --- T7. (P2-c) a literal header next to references --------------------------------------------------
+# The catch-all of the uce host, which the add and groups calls change, has the literal header.
+UCE=https://uce.fake.example.test
+t7() { # <name> <call...>
+  local c="t7-$1" what="$1" rc=0
+  shift
+  setup_t "$c" secret-refs.yaml
+  variant "$c" 's/x-pomerium-backend-auth: ".*/x-pomerium-backend-auth: DUMMY-UCE-ROUTE-M-literal-0006/'
+  PRELUDE="$(s_prelude "$c" "export PATH='$WORK/$c/shims':\"\$PATH\"; set -x")" run_new "$c" "$@" || rc=$?
+  check "T7 $what: succeeds and restarts" restarted "$rc" "$c"
+  check "T7 $what: the shims saw the calls" test -s "$WORK/$c/argv.log"
+  check "T7 $what: the literal header is not in the trace" no_leak "$WORK/$c/output.txt"
+  check "T7 $what: nor in an argument or the environment of jq or yq" no_leak "$WORK/$c/argv.log"
+  check "T7 $what: it is still in the routes file" grep -q "DUMMY-UCE-ROUTE-M" "$(routes_file "$c")"
+}
+t7 add provision::pomerium_routes_add "$UCE" http://uce-new.uce.svc:80 sso true true true '{"set_request_headers":{"X-New":"1"}}'
+t7 groups provision::pomerium_routes_add_for_groups "$UCE" http://uce-new.uce.svc:80 fake-org:uce sso
+t7 remove provision::pomerium_routes_remove https://grafana.fake.example.test sso
+
+# --- T8. provision_pomerium of identity.sh -----------------------------------------------------------
+setup_t t8 secret-refs.yaml; identity_script t8
+rc=0; run_script t8 || rc=$?
+check "T8 identity with references: deploys, restarts and goes on" bash -c "[ $rc -eq 0 ] && grep -q AFTER '$WORK/t8/output.txt' && grep -q 'rollout restart' '$WORK/t8/kubectl.log'"
+check "T8 identity with references: no restart is owed after it" [ ! -e "$WORK/t8/kubectl.log.pending" ]
+check "T8 identity with references: the live headers are the values" json_eq "$(live_headers t8)" "$EXPECT_HEADERS"
+check "T8 identity with references: no value in the output" no_leak "$WORK/t8/output.txt"
+check "T8 identity with references: no value in an argument" no_leak "$WORK/t8/kubectl.log" "$WORK/t8/argv.log"
+check "T8 identity with references: no value left on disk" no_leak_on_disk t8
+setup_t t8-live none; identity_script t8-live; cp "$LIVE_VALUES" "$WORK/t8-live/kubectl.log.helm-values"
+rc=0; run_script t8-live || rc=$?
+check "T8 identity without a routes file: keeps the live routes with their headers" \
+  bash -c "[ $rc -eq 0 ] && [ \"\$(yq -r '.routes[0].set_request_headers.X-A' '$WORK/t8-live/kubectl.log.secret')\" = '$A_VAL' ]"
+setup_t t8-lost none; identity_script t8-lost
+rc=0; STUB_FAIL_GET_VALUES=1 run_script t8-lost || rc=$?
+check "T8 identity, the live routes cannot be read: warns and deploys, as before" \
+  bash -c "[ $rc -eq 0 ] && grep -q 'Could not read the live Pomerium routes' '$WORK/t8-lost/output.txt' && grep -q '^helm upgrade --install pomerium' '$WORK/t8-lost/kubectl.log'"
+setup_t t8-new none; identity_script t8-new
+rc=0; STUB_NO_SECRET=1 run_script t8-new || rc=$?
+check "T8 identity, first install: the bootstrap routes" \
+  bash -c "[ $rc -eq 0 ] && grep -q -- '--set-json config.routes=' '$WORK/t8-new/kubectl.log'"
+setup_t t8-key secret-refs.yaml; variant t8-key 's/:route-b}/:route-missing}/'; identity_script t8-key
+rc=0; run_script t8-key || rc=$?
+check "T8 identity, missing key: stops before the Helm upgrade and any Secret write or restart" \
+  bash -c "[ $rc -ne 0 ] && grep -q \"no key 'route-missing'\" '$WORK/t8-key/output.txt' && ! grep -qE '^helm upgrade|annotate|rollout' '$WORK/t8-key/kubectl.log'"
 
 echo
 if (( failures > 0 )); then
