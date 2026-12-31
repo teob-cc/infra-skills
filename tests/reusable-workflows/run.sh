@@ -27,7 +27,10 @@ REPO="$(cd "$HERE/../.." && pwd)"
 WF="${WORKFLOWS:-$REPO/.github/workflows}"
 for tool in jq yq; do command -v "$tool" >/dev/null 2>&1 || { echo "Missing: $tool" >&2; exit 1; }; done
 JQ="$(command -v jq)"; YQ="$(command -v yq)"
-WORK="$(cd "$(mktemp -d -t reusable-workflows-test-XXXX)" && pwd -P)"
+# In two steps: bash 3.2 takes `cd ""` for the current folder, and the trap would delete what is in it.
+WORK="$(mktemp -d -t reusable-workflows-test-XXXX)" && [ -n "$WORK" ] && [ -d "$WORK" ] \
+  || { echo "mktemp made no scratch folder" >&2; exit 1; }
+WORK="$(cd "$WORK" && pwd -P)"
 trap 'rm -rf "$WORK"' EXIT
 
 failures=0
@@ -40,6 +43,10 @@ check() { # <description> <command...>
 get() { "$YQ" -r "$2" "$WF/$1"; }
 
 BUILDS="docker fullstack rust static"
+
+# --- 0. this test -------------------------------------------------------------------------------
+echo "== 0. this test"
+check "a mktemp that fails stops the test and deletes nothing" "$BASH" "$REPO/tests/failing-mktemp.sh" "$0" "$WORK"
 
 # --- 1. rules -----------------------------------------------------------------------------------
 echo "== 1. rules"
@@ -340,7 +347,7 @@ check "nothing in an input was executed" [ -z "$(find "$WORK" -name pwned)" ]
 
 # --- 6. shellcheck ------------------------------------------------------------------------------
 if command -v shellcheck >/dev/null 2>&1; then
-  check "shellcheck: this test" shellcheck "$0" "$HERE/mutations.sh" "$HERE/stubs/record" "$HERE/stubs/date" "$HERE/stubs/sed" "$HERE/stubs/base64"
+  check "shellcheck: this test" shellcheck "$0" "$HERE/mutations.sh" "$REPO/tests/failing-mktemp.sh" "$HERE/stubs/record" "$HERE/stubs/date" "$HERE/stubs/sed" "$HERE/stubs/base64"
 fi
 
 echo
