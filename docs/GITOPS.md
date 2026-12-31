@@ -491,8 +491,12 @@ failure shows the exit status and what kind of failure it was, in fixed text.
 
 These cases fail closed: a routes file that does not parse, a missing file or key, a link out of
 `secrets.sops`, an empty or multi-line value, a decrypt failure, a malformed reference, or one
-outside a header value. The run stops before any write to the Pomerium Secret and before any Helm
-upgrade or restart of Pomerium; other steps of the same script (a namespace, an Ingress, Dex) may
+outside a header value. So does YAML next to a reference that yq and Helm read differently: a merge
+key (`<<`), which can replace a header that is written out, and an unquoted `yes`, `no`, `on`, `off`,
+`y`, `n` or number with a leading zero (`010`). Write the headers out in each route, and quote such a
+value; plain anchors and aliases are fine, and a file without references is not checked for this. The
+run stops before any write to the Pomerium Secret and before any Helm upgrade or restart of Pomerium;
+other steps of the same script (a namespace, an Ingress, Dex) may
 have run before. The error names the file and key, never the value.
 
 `identity.sh` always upgrades and restarts Pomerium. Only `apply-pomerium-routes.sh` and the route
@@ -507,7 +511,11 @@ counts is the content, not the text:
   `tools/k3s/apply-pomerium-routes.sh <env>` applies it, and so does the next run of a route helper.
 - After a change, the Secret `pomerium-config` has the annotation `infra-skills/restart-pending` until
   the rollout of the restart has finished. An identical rerun after a failed or unfinished restart
-  applies and restarts again.
+  restarts again, also a route helper that has nothing to change. The bundled chart sets the
+  annotation itself, so that an upgrade interrupted half-way still owes the restart. A copy of the
+  chart in the envs repo needs it too; without it, use `--force` after an interrupted upgrade.
+- When `apply-pomerium-routes.sh` cannot compare, because a call to Helm or `kubectl` fails, it stops
+  before any write. `--force` leaves the comparison out.
 
 Without a routes file, `identity.sh` keeps the routes of the Helm release. When it cannot read the
 release or the Secret, or a route of the release holds an unresolved reference, it stops before any

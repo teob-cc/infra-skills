@@ -9,7 +9,8 @@
 #   STUB_FAIL_APPLY        `apply -f -` of the Secret
 #   STUB_FAIL_ROLLOUT      `rollout restart`
 #   STUB_FAIL_STATUS       `rollout status` (the timeout)
-#   STUB_FAIL_ANNOTATE     `annotate secret pomerium-config`
+#   STUB_FAIL_ANNOTATE     `annotate secret pomerium-config` (without such a Secret it always fails)
+#   STUB_FAIL_LIVE_DEPLOY  the read of the Deployment as JSON, for the comparison
 #   STUB_FAIL_IMAGE        the read of the Deployment's image (jsonpath)
 # STUB_DEPLOY_STATUS: a jq filter over the Deployment that `get deploy pomerium-proxy -o json` prints,
 # for a rollout that is not complete.
@@ -36,6 +37,7 @@ case "$args" in
     fi
     case "$args" in
       *" -o name "*) echo secret/pomerium-config ;;
+      *restart-pending*) [[ -e "${STUB_LOG}.pending" ]] && printf true ;;
       *" -o json "*)
         pending=false; [[ -e "${STUB_LOG}.pending" ]] && pending=true
         live | jq -Rs --argjson p "$pending" '{kind: "Secret", metadata: {name: "pomerium-config",
@@ -45,6 +47,8 @@ case "$args" in
     exit 0 ;;
   *" annotate secret pomerium-config "*)
     [[ "${STUB_FAIL_ANNOTATE:-0}" == 1 ]] && { echo "stub: annotate refused" >&2; exit 1; }
+    [[ "${STUB_NO_SECRET:-0}" == 1 && ! -f "$secret" ]] &&
+      { echo 'Error from server (NotFound): secrets "pomerium-config" not found' >&2; exit 1; }
     case "$args" in
       *" infra-skills/restart-pending=true "*) : > "${STUB_LOG}.pending" ;;
       *" infra-skills/restart-pending- "*) rm -f "${STUB_LOG}.pending" ;;
@@ -96,6 +100,7 @@ case "$args" in
         [[ "${STUB_FAIL_IMAGE:-0}" == 1 ]] && { echo "stub: connection refused" >&2; exit 1; }
         printf '%s' "$image"
       elif [[ "$args" == *" -o json "* ]]; then
+        [[ "${STUB_FAIL_LIVE_DEPLOY:-0}" == 1 ]] && { echo "stub: connection refused" >&2; exit 1; }
         jq -n --arg i "$image" '{kind: "Deployment", metadata: {name: "pomerium-proxy", generation: 2},
           spec: {replicas: 1, template: {spec: {containers: [{name: "pomerium", image: $i}]}}},
           status: {observedGeneration: 2, replicas: 1, updatedReplicas: 1, availableReplicas: 1}}

@@ -648,14 +648,14 @@ provision_pomerium() {
     helm_args+=("${middleware_override_arg[@]}")
   fi
   if ! provision::pomerium_upgrade always "$routes_source" "$NAMESPACE_SSO" "${helm_args[@]}"; then
-    err "Pomerium not deployed (see above) - not restarted"
+    err "The Pomerium upgrade failed or was not started (see above) - Pomerium not restarted"
     return 1
   fi
 
   # Force restart to pick up config changes (Pomerium doesn't auto-reload)
   info "Restarting Pomerium to apply configuration changes..."
   if ! provision::pomerium_restart "$NAMESPACE_SSO"; then
-    warn "Pomerium restart failed or timed out - routes may not be active yet; rerun this script or apply-pomerium-routes.sh"
+    warn "Pomerium restart refused, or not known to have finished - routes may not be active yet; rerun this script or apply-pomerium-routes.sh"
   fi
 
   info "✓ Pomerium proxy deployed"

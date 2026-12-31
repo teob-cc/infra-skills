@@ -19,8 +19,9 @@
 #   4. path routes on the same host (Grafana's /mcp prefix route) and other hosts' routes are
 #      untouched in every case; a stale duplicate catch-all is dropped;
 #   5. a run that leaves the file as it was writes nothing (bytes and mode) and makes no reload
-#      call (no pomerium-config read or write, no rollout restart); the same for
-#      pomerium_routes_remove of a host without a route; a second identical run is a no-op;
+#      call (no read or write of the live routes, no rollout restart; only the annotation for an
+#      owed restart is read, see V3); the same for pomerium_routes_remove of a host without a route;
+#      a second identical run is a no-op;
 #   6. GRAFANA_FRAME_ANCESTORS set then unset: the CSP header comes and goes, other response
 #      headers stay;
 #   7. pomerium_routes_add_for_groups (pgweb, amneziawg) still replaces the access of an existing
@@ -63,6 +64,12 @@
 #       with no error text that quotes a value, and is never an empty answer (U4); routes of the
 #       release with an unresolved reference are refused, and Helm runs once (U5); after INT, TERM or
 #       HUP nothing more is applied and the caller's trap runs (U6); an inherited allexport (U7).
+#   V1-V7. the review of a7107fd: YAML that yq and Helm read differently is refused next to references
+#       (a merge key, an unquoted yes or 010) and works as before without them (V1); a comparison that
+#       fails stops the run, and "nothing there yet" is a difference (V2); a helper that changes
+#       nothing does a restart that is still owed (V3); a Secret that Helm creates is owed a restart
+#       from the start (V4); a caller's trap that returns, and a signal in the first step (V5);
+#       messages say what is known (V6); the note after the upgrade, for a chart without it (V7).
 #
 # Usage: tests/pomerium-routes/run.sh        (needs bash, jq, yq v4, git for check 1; sops is a stub)
 # The helpers run in subshells on purpose (each case its own PATH, STUB_LOG and envs root), and the
@@ -148,7 +155,9 @@ others_of() {
     jq -c --arg f "$G" '[.[] | select(.from != $f or has("prefix") or has("path") or has("regex"))]'
 }
 reloaded() { grep -q "rollout restart" "$WORK/$1/kubectl.log"; }
-no_reload_calls() { ! grep -qE "pomerium-config|rollout|create secret" "$WORK/$1/kubectl.log"; }
+# Without a change the one call allowed is the read of the annotation that says a restart is owed.
+OWED_READ='-n [a-z]+ get secret pomerium-config --ignore-not-found -o jsonpath=\{\.metadata\.annotations\.infra-skills/restart-pending\}'
+no_reload_calls() { ! grep -qE "pomerium-config|rollout|create secret" <<<"$(grep -vxE -- "$OWED_READ" "$WORK/$1/kubectl.log")"; }
 jqe() { jq -e "$@" >/dev/null; }   # jq -e, quiet: for check
 json_eq() { [[ "$(jq -cS . <<<"$1")" == "$(jq -cS . <<<"$2")" ]]; }
 
@@ -207,7 +216,9 @@ cp "$(routes_file prod-keep)" "$before"
 chmod 644 "$(routes_file prod-keep)"
 grafana prod-keep "" ""
 check "Grafana run on a route with a policy: the file is byte for byte unchanged" cmp -s "$before" "$(routes_file prod-keep)"
-check "Grafana run on a route with a policy: no reload call (no pomerium-config, no rollout)" no_reload_calls prod-keep
+check "Grafana run on a route with a policy: no reload call (no read or write of the live routes, no rollout)" no_reload_calls prod-keep
+check "Grafana run on a route with a policy: looks once whether a restart is owed" \
+  [ "$(grep -cxE -- "$OWED_READ" "$WORK/prod-keep/kubectl.log")" = 1 ]
 check "Grafana run on a route with a policy: says the route is unchanged" grep -q "unchanged" "$WORK/prod-keep/output.txt"
 
 # the same with a 'to' that differs (no :80): only 'to' changes, the rest stays, Pomerium reloads
@@ -238,8 +249,9 @@ check "the file keeps its mode (644)" [ "$(stat -c %a "$(routes_file prod-to)" 2
 : > "$WORK/prod-to/kubectl.log"
 cp "$(routes_file prod-to)" "$WORK/prod-to/second-before.yaml"
 grafana prod-to "" ""
-check "a second identical run changes nothing and reloads nothing" \
-  bash -c "cmp -s '$WORK/prod-to/second-before.yaml' '$(routes_file prod-to)' && ! grep -qE 'pomerium-config|rollout|create secret' '$WORK/prod-to/kubectl.log'"
+check "a second identical run changes nothing" \
+  cmp -s "$WORK/prod-to/second-before.yaml" "$(routes_file prod-to)"
+check "a second identical run: no reload call" no_reload_calls prod-to
 
 # argocd's route (hand-written admins policy) through pomerium_routes_add: kept
 setup argocd-keep prod-like.yaml
@@ -323,8 +335,8 @@ check "for_groups over an allow_any route drops allow_any_authenticated_user" \
 setup remove-none prod-like.yaml
 cp "$(routes_file remove-none)" "$WORK/remove-none/before.yaml"
 run_new remove-none provision::pomerium_routes_remove https://nothing.fake.example.test sso
-check "remove of a host without a route: unchanged, no reload call" \
-  bash -c "cmp -s '$WORK/remove-none/before.yaml' '$(routes_file remove-none)' && ! grep -qE 'pomerium-config|rollout' '$WORK/remove-none/kubectl.log'"
+check "remove of a host without a route: unchanged" cmp -s "$WORK/remove-none/before.yaml" "$(routes_file remove-none)"
+check "remove of a host without a route: no reload call" no_reload_calls remove-none
 setup remove-one prod-like.yaml
 run_new remove-one provision::pomerium_routes_remove https://nexus.fake.example.test sso
 check "remove of an existing route: gone, Pomerium reloaded" \
@@ -621,11 +633,12 @@ env_properties() {
   printf 'HOSTNAME=fake.example.test\nEXTERNAL_IP=192.0.2.10\nACME_EMAIL=ops@example.test\n' > "$WORK/$1/envs/fake/env.properties"
 }
 # S6. apply-pomerium-routes.sh: Helm gets the values, its output never shows one
-apply_routes() { # <case> [bash flags]: the script against the stand-ins; stdout+stderr to output.txt
-  local dir="$WORK/$1"
+apply_routes() { # <case> [bash flag | --force]: the script against the stand-ins; stdout+stderr to output.txt
+  local dir="$WORK/$1" flag="${2:-}" force=""
+  if [[ "$flag" == --force ]]; then force=--force; flag=""; fi
   env_properties "$1"
   ( export PATH="$HERE/stubs:$PATH" STUB_LOG="$dir/kubectl.log" INFRA_ENVS_ROOT="$dir/envs" TMPDIR="$dir/tmp"
-    bash ${2:+"$2"} "$REPO/tools/k3s/apply-pomerium-routes.sh" fake ) >>"$dir/output.txt" 2>&1
+    bash ${flag:+"$flag"} "$REPO/tools/k3s/apply-pomerium-routes.sh" fake ${force:+"$force"} ) >>"$dir/output.txt" 2>&1
 }
 helm_values_headers() { yq -o=json -I=0 '.config.routes' "$WORK/$1/kubectl.log.helm-values" | jq -c '[.[] | .set_request_headers // empty]'; }
 # S5. a file without references goes to Helm as it is, with no decrypt
@@ -650,7 +663,7 @@ check "S6 apply under bash -x: no temp copy left" no_render_left s6x
 
 # S7. a Helm error that quotes the values is not shown; what failed is
 setup_s s7 secret-refs.yaml
-rc=0; STUB_HELM_FAIL_QUOTING=1 apply_routes s7 || rc=$?
+rc=0; STUB_HELM_FAIL_QUOTING=1 apply_routes s7 --force || rc=$?
 check "S7 Helm error: the script fails, no restart" bash -c "[ $rc -ne 0 ] && ! grep -q 'rollout restart' '$WORK/s7/kubectl.log'"
 check "S7 Helm error: a message without the values" \
   bash -c "grep -q 'Helm failed (exit 1). Its output is withheld' '$WORK/s7/output.txt' && grep -q 'could not be rendered' '$WORK/s7/output.txt' && ! grep -q DUMMY '$WORK/s7/output.txt'"
@@ -773,7 +786,7 @@ check "T1 the live config keeps its other settings" \
 
 # --- T2. (P1-b) a Helm error that quotes a value with a quote and a backslash ----------------------
 setup_t t2 secret-refs.yaml; variant t2 's/:route-b}/:quoted}/'
-rc=0; STUB_HELM_FAIL_QUOTING=1 apply_routes t2 || rc=$?
+rc=0; STUB_HELM_FAIL_QUOTING=1 apply_routes t2 --force || rc=$?
 check "T2 apply, Helm error: fails, no restart" bash -c "[ $rc -ne 0 ] && ! grep -q 'rollout restart' '$WORK/t2/kubectl.log'"
 check "T2 apply, Helm error: the escaped value is not shown in any form" no_leak "$WORK/t2/output.txt"
 check "T2 apply, Helm error: says that Helm failed" grep -q "Helm failed (exit 1)" "$WORK/t2/output.txt"
@@ -1051,14 +1064,14 @@ refused u1-noid "$rc" "U1 identity, sops fails" "sops could not decrypt"
 # --- U2. the restart is owed until the rollout has finished ------------------------------------------
 setup_t u2 secret-refs.yaml
 rc=0; STUB_FAIL_STATUS=1 apply_routes u2 || rc=$?
-check "U2 apply, the rollout does not finish: a warning, as before" bash -c "[ $rc -eq 0 ] && grep -q 'restart timed out' '$WORK/u2/output.txt'"
+check "U2 apply, the rollout does not finish: a warning, as before" bash -c "[ $rc -eq 0 ] && grep -q 'is not known to have finished' '$WORK/u2/output.txt'"
 check "U2 apply, the rollout does not finish: the restart is still owed" owed u2
 fresh_log u2; rc=0; apply_routes u2 || rc=$?
 check "U2 apply, identical rerun: restarts" restarted "$rc" u2
 check "U2 apply, identical rerun: nothing owed after it" bash -c "[ ! -e '$WORK/u2/kubectl.log.pending' ]"
 setup_t u2-h secret-refs.yaml; cp "$(routes_file u2-h)" "$WORK/u2-h/before.yaml"
 rc=0; STUB_FAIL_STATUS=1 PRELUDE="$(s_prelude u2-h)" grafana u2-h "fake-org:admins" "" || rc=$?
-check "U2 helper, the rollout does not finish: fails and says so" bash -c "[ $rc -ne 0 ] && grep -q 'did not finish' '$WORK/u2-h/output.txt'"
+check "U2 helper, the rollout does not finish: fails and says so" bash -c "[ $rc -ne 0 ] && grep -q 'is not known to have finished' '$WORK/u2-h/output.txt'"
 check "U2 helper, the rollout does not finish: the restart is still owed" owed u2-h
 check "U2 helper, the rollout does not finish: the routes file is as it was" cmp -s "$(routes_file u2-h)" "$WORK/u2-h/before.yaml"
 fresh_log u2-h; rc=0; PRELUDE="$(s_prelude u2-h)" grafana u2-h "fake-org:admins" "" || rc=$?
@@ -1068,7 +1081,7 @@ check "U2 helper, identical rerun: writes the routes file, nothing owed" \
 setup_t u2-id secret-refs.yaml; identity_script u2-id
 rc=0; STUB_FAIL_STATUS=1 run_script u2-id || rc=$?
 check "U2 identity, the rollout does not finish: warns and goes on, the restart is owed" \
-  bash -c "[ $rc -eq 0 ] && grep -q 'restart failed or timed out' '$WORK/u2-id/output.txt' && [ -e '$WORK/u2-id/kubectl.log.pending' ]"
+  bash -c "[ $rc -eq 0 ] && grep -q 'restart refused, or not known to have finished' '$WORK/u2-id/output.txt' && [ -e '$WORK/u2-id/kubectl.log.pending' ]"
 
 # --- U3. what "unchanged" compares -------------------------------------------------------------------
 setup_t u3 secret-refs.yaml
@@ -1098,7 +1111,9 @@ for state in '.status.observedGeneration = 1' '.status.updatedReplicas = 0' 'del
   check "U3 a rollout that is not complete ($state): upgrades and restarts" restarted "$rc" u3
 done
 fresh_log u3; rc=0; STUB_FAIL_SECRET_READ=1 apply_routes u3 || rc=$?
-refused u3 "$rc" "U3 the live Secret cannot be read" "Cannot read or annotate"
+refused u3 "$rc" "U3 the live Secret cannot be read" "Could not compare"
+fresh_log u3; rc=0; STUB_FAIL_SECRET_READ=1 apply_routes u3 --force || rc=$?
+refused u3 "$rc" "U3 the live Secret cannot be read, --force" "Cannot read or annotate"
 yq -i '.by_hand = true' "$WORK/u3/kubectl.log.secret"
 fresh_log u3; rc=0; STUB_FAIL_ANNOTATE=1 apply_routes u3 || rc=$?
 check "U3 the note cannot be written: fails before the upgrade" bash -c "[ $rc -ne 0 ] && ! grep -q rollout '$WORK/u3/kubectl.log'"
@@ -1195,6 +1210,234 @@ case_script u7 "provision::pomerium_routes_add '$UCE' http://uce-new.uce.svc:80 
 rc=0; env SHELLOPTS=allexport bash "$WORK/u7/script.sh" >>"$WORK/u7/output.txt" 2>&1 || rc=$?
 check "U7 allexport: succeeds and restarts" restarted "$rc" u7
 check "U7 allexport: a literal header is not in the environment of jq or yq" no_leak "$WORK/u7/argv.log"
+
+# ===== V. the review of a7107fd ========================================================================
+# --- V1. YAML that yq and Helm read differently ----------------------------------------------------------
+# v1_routes <case> <first header lines> <second header lines>: two routes, each with its header lines
+v1_routes() {
+  setup_t "$1" none
+  {
+    printf 'config:\n  routes:\n'
+    printf '    - from: https://a.fake.example.test\n      to: http://a.svc:80\n      set_request_headers%s\n' "$2"
+    printf '    - from: https://b.fake.example.test\n      to: http://b.svc:80\n      set_request_headers%s\n' "$3"
+  } > "$(routes_file "$1")"
+  cp "$(routes_file "$1")" "$WORK/$1/before.yaml"
+}
+# v1_refused <case> <what> <message>: by the script and by a helper; the file stays as it is
+v1_refused() {
+  local rc=0
+  apply_routes "$1" || rc=$?
+  refused "$1" "$rc" "V1 apply, $2" "$3"
+  fresh_log "$1"; rc=0; PRELUDE="$(s_prelude "$1")" run_new "$1" provision::pomerium_routes_add "$NEW" http://new.svc:80 || rc=$?
+  refused "$1" "$rc" "V1 helper, $2" "$3"
+  check "V1 helper, $2: the routes file is as it was" cmp -s "$(routes_file "$1")" "$WORK/$1/before.yaml"
+}
+NEW=https://new.fake.example.test
+# shellcheck disable=SC2016
+REF_B='${secret:uce-backend-auth.yaml:route-b}'
+KEY=x-pomerium-backend-auth
+MERGE_MSG="write the headers out in each route"
+v1_routes v1-merge ": &h
+        $KEY: $REF_A" ":
+        $KEY: $REF_B
+        <<: *h"
+v1_refused v1-merge "a merge key after the header it replaces" "$MERGE_MSG"
+v1_routes v1-lost ": &h
+        $KEY: $REF_A" ":
+        $KEY: \${secret:uce-backend-auth.yaml:route-missing}
+        <<: *h"
+v1_refused v1-lost "a merge key that hides a missing secret key" "$MERGE_MSG"
+v1_routes v1-first ": &h
+        $KEY: $REF_A" ":
+        <<: *h
+        X-Other: plain-value"
+v1_refused v1-first "a merge key before the headers" "$MERGE_MSG"
+for plain in yes Off 010; do
+  v1_routes "v1-$plain" ":
+        $KEY: $REF_A" ":
+        X-Plain: $plain"
+  v1_refused "v1-$plain" "an unquoted $plain" "or quote the value"
+done
+v1_routes v1-quoted ":
+        $KEY: $REF_A" ":
+        X-Plain: \"yes\"
+        X-Number: '010'"
+rc=0; apply_routes v1-quoted || rc=$?
+check "V1 apply, a quoted yes and 010: applied as they are" \
+  json_eq "$rc $(live_headers v1-quoted)" "0 [{\"$KEY\":\"$A_VAL\"},{\"X-Plain\":\"yes\",\"X-Number\":\"010\"}]"
+v1_routes v1-alias ": &h
+        $KEY: &v $REF_A" ": *h
+    - from: https://c.fake.example.test
+      to: http://c.svc:80
+      set_request_headers: {$KEY: \"$REF_B\", X-Copy: *v}"
+ALIAS_WANT="[{\"$KEY\":\"$A_VAL\"},{\"$KEY\":\"$A_VAL\"},{\"$KEY\":\"$B_VAL\",\"X-Copy\":\"$A_VAL\"}]"
+rc=0; apply_routes v1-alias || rc=$?
+check "V1 apply, anchors and aliases: each route has its own value" json_eq "$rc $(live_headers v1-alias)" "0 $ALIAS_WANT"
+# Without references such a file works as before: Helm gets it as it is, the helper gives what YAML says
+v1_routes v1-plain ": &h
+        X-A: first" ":
+        X-A: second
+        X-Plain: yes
+        <<: *h"
+rc=0; apply_routes v1-plain || rc=$?
+check "V1 apply, a merge key without references: succeeds, Helm reads the file itself" \
+  bash -c "[ $rc -eq 0 ] && grep -qF -- '--values $(routes_file v1-plain)' '$WORK/v1-plain/kubectl.log'"
+v1_routes v1-help ": &h
+        X-A: first" ":
+        X-A: second
+        <<: *h"
+rc=0; PRELUDE="$(s_prelude v1-help)" run_new v1-help provision::pomerium_reload_routes sso "$(routes_file v1-help)" || rc=$?
+check "V1 helper, a merge key without references: the header that is written out stays" \
+  json_eq "$rc $(live_headers v1-help)" '0 [{"X-A":"first"},{"X-A":"second"}]'
+
+# --- V2. equal, different, could not compare ---------------------------------------------------------------
+setup_t v2 secret-refs.yaml
+apply_routes v2 || true
+# v2 <what> <VAR=value>: with the live state equal, one failing call stops the run; --force goes on
+v2() {
+  local rc=0
+  fresh_log v2; export "${2?}"; apply_routes v2 || rc=$?
+  refused v2 "$rc" "V2 $1" "Could not compare the routes with what is live"
+  check "V2 $1: names the way out" says v2 "--force upgrades and restarts without comparing"
+  if [[ "${3:-}" != no-force ]]; then
+    rc=0; fresh_log v2; apply_routes v2 --force || rc=$?
+    check "V2 $1, --force: upgrades and restarts" restarted "$rc" v2
+  fi
+  unset "${2%%=*}"
+}
+v2 "the Helm dry run fails" STUB_FAIL_HELM=dry-run
+v2 "the Helm dry run gives no JSON" STUB_FAIL_HELM=dry-run-garbage
+v2 "helm get manifest fails" STUB_FAIL_HELM=manifest
+v2 "helm get manifest gives no YAML" STUB_FAIL_HELM=manifest-garbage
+v2 "helm list fails" STUB_FAIL_HELM=list-json
+v2 "helm list gives no JSON" STUB_FAIL_HELM=list-json-garbage
+v2 "the live Deployment cannot be read" STUB_FAIL_LIVE_DEPLOY=1
+v2 "the live Secret cannot be read" STUB_FAIL_SECRET_READ=1 no-force   # --force needs its note: U3
+fresh_log v2; rc=0; apply_routes v2 || rc=$?
+check "V2 every call works again: a no-op" left_alone "$rc" v2
+# jq or yq that fails in the comparison: a shim that fails when its program is the one compared with
+for tool in jq yq; do
+  c="v2-$tool"; setup_t "$c" secret-refs.yaml
+  case "$tool" in jq) mark='def images' ;; yq) mark='from_yaml' ;; esac
+  printf '#!/bin/bash\ncase "$*" in *%q*) cat >/dev/null; exit 5 ;; esac\nexec %q "$@"\n' "$mark" "$(command -v "$tool")" > "$WORK/$c/shims/$tool"
+  case_script "$c" "exec bash '$REPO/tools/k3s/apply-pomerium-routes.sh' fake"; env_properties "$c"
+  rc=0; run_script "$c" || rc=$?
+  refused "$c" "$rc" "V2 $tool fails" "Could not compare the routes with what is live"
+done
+# Nothing there yet is a difference, not a failure
+V2_CALL="provision::pomerium_upgrade if-changed"
+v2_new() { # <case> <what> <VAR=value>
+  local rc=0
+  setup_t "$1" secret-refs.yaml
+  case_script "$1" "rc=0; $V2_CALL '$(routes_file "$1")' sso upgrade --install pomerium '$REPO/charts/pomerium' -n sso || rc=\$?; echo \"rc=\$rc\""
+  ( export "${3?}"; run_script "$1" ) || rc=$?
+  check "V2 $2: upgrades" bash -c "[ $rc -eq 0 ] && grep -qx 'rc=0' '$WORK/$1/output.txt'"
+  check "V2 $2: one upgrade" [ "$(upgrades "$1")" = 1 ]
+}
+v2_new v2-norel "no release" STUB_HELM_STATUS=none
+v2_new v2-nosecret "no live Secret" STUB_NO_SECRET=1
+v2_new v2-nodeploy "no Deployment" STUB_NO_DEPLOY=1
+
+# --- V3. a helper that changes nothing, while a restart is owed -------------------------------------------
+v3_same() { run_new "$1" provision::pomerium_routes_add "$NEW" http://new.svc:80; }
+setup_s v3 prod-like.yaml
+rc=0; STUB_FAIL_ROLLOUT=1 v3_same v3 || rc=$?
+check "V3 (the first run: the Secret is written, the restart refused)" bash -c "[ $rc -ne 0 ] && [ -e '$WORK/v3/kubectl.log.pending' ]"
+# The operator puts the route in the file by hand, or a later apply did: the text is now unchanged
+rm -f "$WORK/v3/kubectl.log.pending"; v3_same v3 || true
+: > "$WORK/v3/kubectl.log.pending"; cp "$(routes_file v3)" "$WORK/v3/before.yaml"
+fresh_log v3; rc=0; STUB_FAIL_ROLLOUT=1 v3_same v3 || rc=$?
+check "V3 owed, the restart is refused: fails" [ "$rc" -ne 0 ]
+check "V3 owed, the restart is refused: still owed" owed v3
+fresh_log v3; rc=0; STUB_FAIL_STATUS=1 v3_same v3 || rc=$?
+check "V3 owed, the rollout does not finish: fails, still owed" bash -c "[ $rc -ne 0 ] && [ -e '$WORK/v3/kubectl.log.pending' ]"
+fresh_log v3; rc=0; v3_same v3 || rc=$?
+check "V3 owed: restarts" restarted "$rc" v3
+check "V3 owed: no longer owed, and says so" bash -c "[ ! -e '$WORK/v3/kubectl.log.pending' ] && grep -q 'as an earlier run still owed' '$WORK/v3/output.txt'"
+check "V3 owed: the live routes are neither read nor written, the file is as it was" \
+  bash -c "! grep -qE 'pomerium-config.* -o (json( |\$)|.*config)|applied secret' '$WORK/v3/kubectl.log' && cmp -s '$(routes_file v3)' '$WORK/v3/before.yaml'"
+fresh_log v3; rc=0; v3_same v3 || rc=$?
+check "V3 not owed: nothing is done" bash -c "[ $rc -eq 0 ] && ! grep -qE 'annotate|rollout' '$WORK/v3/kubectl.log'"
+: > "$WORK/v3/kubectl.log.pending"
+fresh_log v3; rc=0; STUB_FAIL_SECRET_READ=1 v3_same v3 || rc=$?
+check "V3 the annotation cannot be read: succeeds without a restart" left_alone "$rc" v3
+check "V3 the annotation cannot be read: warns that it is not known" says v3 "not known whether an earlier run still owes Pomerium a restart"
+fresh_log v3; rc=0; run_new v3 provision::pomerium_routes_remove https://nothing.fake.example.test sso || rc=$?
+check "V3 owed, remove of a host without a route: restarts" restarted "$rc" v3
+
+# --- V4. Helm creates the Secret and the run is interrupted ------------------------------------------------
+for sig in INT TERM KILL; do
+  c="v4-$sig"; setup_t "$c" secret-refs.yaml; env_properties "$c"
+  case_script "$c" "exec bash '$REPO/tools/k3s/apply-pomerium-routes.sh' fake"
+  STUB_NO_SECRET=1 signalled "$c" "$sig" helm
+  signal_done "$c"
+  check "V4 $sig while Helm creates the Secret: it is there, not restarted" \
+    bash -c "[ -e '$WORK/$c/kubectl.log.secret' ] && ! grep -q rollout '$WORK/$c/kubectl.log'"
+  fresh_log "$c"; rc=0; apply_routes "$c" || rc=$?
+  check "V4 $sig while Helm creates the Secret: the next run restarts" restarted "$rc" "$c"
+done
+
+# --- V5. a caller's trap that returns; a signal in the first step -------------------------------------------
+# v5 <case> <signal> <wait at> <trap body> <commands>: ends with the signal's status, nothing follows
+v5() {
+  setup_t "$1" secret-refs.yaml; cp "$(routes_file "$1")" "$WORK/$1/before.yaml"
+  case_script "$1" "trap 'echo \"caller $2\" >&2; $4' $2
+f() { $5; }
+if f; then echo AFTER; else echo AFTER; fi; echo AFTER"
+  u6 "$1" "$2" "$3" "$(code "$2")" "V5 a trap with '$4' ($1)"
+  check "V5 $1: the caller's trap ran once" [ "$(grep -c "^caller $2" "$WORK/$1/output.txt")" = 1 ]
+}
+for sig in INT TERM HUP; do
+  v5 "v5-return-$sig" "$sig" "$SOPS_WAIT" "return 0" "$ADD_CALL"
+  v5 "v5-break-$sig" "$sig" "$SOPS_WAIT" "break" "for i in 1 2; do $ADD_CALL; done"
+done
+v5 v5-apply TERM apply "return 0" "$ADD_CALL"
+v5 v5-upgrade TERM "$SOPS_WAIT" "return 0" \
+  "provision::pomerium_upgrade always \"\$INFRA_ENVS_ROOT/fake/pomerium-routes.yaml\" sso upgrade pomerium '$REPO/charts/pomerium' -n sso"
+v5 v5-upgrade-helm TERM helm "return 0" \
+  "provision::pomerium_upgrade always \"\$INFRA_ENVS_ROOT/fake/pomerium-routes.yaml\" sso upgrade pomerium '$REPO/charts/pomerium' -n sso && provision::pomerium_restart sso"
+# The first step of each public helper looks for the routes file; there is no staged copy yet
+n=0
+for call in "$ADD_CALL" \
+            "provision::pomerium_routes_add_for_groups https://new.fake.example.test http://new.svc:80 fake-org:admins sso" \
+            "provision::pomerium_routes_remove https://grafana.fake.example.test sso"; do
+  n=$((n + 1)); c="v5-first-$n"
+  setup_t "$c" secret-refs.yaml
+  case_script "$c" "trap 'echo \"caller TERM\" >&2; return 0' TERM
+eval \"real_\$(declare -f provision::pomerium_routes_file)\"
+provision::pomerium_routes_file() { : > \"\$STUB_LOG.waiting\"; while [[ ! -e \"\$STUB_LOG.go\" ]]; do sleep 0.1; done; real_provision::pomerium_routes_file; }
+if $call; then echo AFTER; else echo AFTER; fi; echo AFTER"
+  signalled "$c" TERM "the first step"
+  check "V5 $c, TERM in the first step: ends with 143 (got $rc), does not go on" \
+    bash -c "[ $rc -eq 143 ] && ! grep -q AFTER '$WORK/$c/output.txt'"
+  check "V5 $c, TERM in the first step: nothing is applied" untouched "$c"
+done
+
+# --- V6. what the messages say ------------------------------------------------------------------------------
+setup_t v6 secret-refs.yaml
+rc=0; STUB_HELM_FAIL_QUOTING=1 apply_routes v6 --force || rc=$?
+check "V6 apply, the upgrade fails: the Secret may have changed" says v6 "sso/pomerium-config may have changed already"
+check "V6 apply, the upgrade fails: does not say that nothing was applied" bash -c "! grep -qE 'nothing applied|were not applied' '$WORK/v6/output.txt'"
+check "V6 apply, the upgrade fails: the kind of failure is a guess, and says so" says v6 "Likely cause, from words in the output of Helm"
+fresh_log v6; rc=0; STUB_FAIL_STATUS=1 apply_routes v6 --force || rc=$?
+check "V6 apply, the rollout status fails: names both causes and the command to look" \
+  bash -c "grep -q '60 s ran out, or its status could not be read' '$WORK/v6/output.txt' && grep -q 'rollout status deployment/pomerium-proxy' '$WORK/v6/output.txt'"
+check "V6 apply, the rollout status fails: does not report success" bash -c "! grep -q 'applied successfully' '$WORK/v6/output.txt'"
+fresh_log v6; rc=0; apply_routes v6 || rc=$?
+check "V6 apply, all went well: reports success" says v6 "applied successfully"
+
+# --- V7. the note after the upgrade -------------------------------------------------------------------------
+# A chart of the envs repo without the annotation: only the note after the upgrade is left for a Secret
+# that Helm has just created.
+setup_t v7 secret-refs.yaml
+mkdir -p "$WORK/v7/envs/shared/apps"; cp -R "$REPO/charts/pomerium" "$WORK/v7/envs/shared/apps/"
+sed -i.bak '/restart-pending/d' "$WORK/v7/envs/shared/apps/pomerium/templates/configsecret.yaml"
+rc=0; STUB_NO_SECRET=1 STUB_FAIL_ROLLOUT=1 apply_routes v7 || rc=$?
+check "V7 (Helm got the chart of the envs repo)" grep -q "^helm upgrade pomerium $WORK/v7/envs/shared" "$WORK/v7/kubectl.log"
+check "V7 a chart without the annotation, a new Secret, the restart refused: fails and is owed" \
+  bash -c "[ $rc -ne 0 ] && [ -e '$WORK/v7/kubectl.log.pending' ]"
+fresh_log v7; rc=0; apply_routes v7 || rc=$?
+check "V7 the next run restarts" restarted "$rc" v7
 
 echo
 if (( failures > 0 )); then

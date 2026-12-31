@@ -1350,7 +1350,8 @@ provision::_guard_on_exit() {
 
 # A signal: clean up, put the caller's traps back, then run the caller's own trap here (sent again
 # from inside a trap, INT does not reach it in bash 3.2), or without one take the default action.
-# Whatever the caller's trap does, this shell ends: what was interrupted must not go on.
+# Whatever the caller's trap does, this shell ends: what was interrupted must not go on. So that
+# trap runs in a function and a loop of its own, where a `return` or `break` in it stops.
 # Usage: provision::_guard_on_signal SIGNAL EXIT_STATUS
 provision::_guard_on_signal() {
   local _cmd
@@ -1360,7 +1361,7 @@ provision::_guard_on_signal() {
   _cmd=$(trap -p "$1")
   if [[ -n "$_cmd" ]]; then
     eval "set -- $1 $2 ${_cmd#trap -- }"   # trap -- '<command>' SIG<signal>
-    eval "$3"
+    for _cmd in once; do provision::_run_trap "$3" || true; done
   else
     # To this shell, which may be a subshell, where $$ is the parent.
     # shellcheck disable=SC2016  # expanded by that sh
@@ -1368,6 +1369,7 @@ provision::_guard_on_signal() {
   fi
   exit "$2"
 }
+provision::_run_trap() { eval "$1"; }
 
 # --- Secret references in route headers (INFRA-263) ---------------------------
 # A header value under set_request_headers or set_response_headers of a route may hold
@@ -1395,23 +1397,42 @@ PROVISION_ROUTE_SECRET_JQ='
 
 # What ROUTES_FILE says about secret references, one per line, tab-separated: "ref <file> <key>",
 # or "bad <why>" for one that is refused. Nothing for a file without references. Returns 1, with
-# an error, when the file cannot be read or parsed.
+# an error, when the file cannot be read or parsed, or holds references next to YAML that yq and Helm
+# read differently (a merge key, for one). Without references such a file stays as good as it was.
 # Usage: provision::_pomerium_routes_facts ROUTES_FILE
 provision::_pomerium_routes_facts() (
   set +ex
   set -o pipefail
-  local src="$1" tags tag
+  local src="$1" tags tag odd
   if ! tags=$(yq eval '[... | tag] | unique | .[]' "$src" 2>/dev/null); then
     provision::error "$src: cannot be read or parsed as YAML"
     return 1
   fi
-  # Helm decodes a !!binary scalar, yq does not: only tags both read alike are taken.
+  # Only what yq and Helm read alike is taken. Helm decodes a !!binary scalar, yq does not.
   while IFS= read -r tag; do
     case "$tag" in
       ''|---|'!!map'|'!!seq'|'!!str'|'!!int'|'!!float'|'!!bool'|'!!null'|'!!timestamp'|'!!merge') ;;
       *) provision::error "$src: holds a YAML tag that is not supported here (such as !!binary)"; return 1 ;;
     esac
   done <<<"$tags"
+  # With references the file goes through yq to Helm, not to Helm as it is. Looked for in the YAML as
+  # it is written: once expanded, a merge key can have replaced a header, and its reference.
+  if ! odd=$(yq eval 'select([... | select(tag == "!!str") | select(test("\$\{secret:"))] | length > 0)
+      | "merge " + ([... | select(. == "<<")] | length > 0 | to_string)
+        + " plain " + ([... | select(style == "") | select((. | to_string)
+            | test("^([yYnN]|[yY]es|YES|[nN]o|NO|[oO]n|ON|[oO]ff|OFF|[-+]?0[0-9_]+)$"))] | length > 0 | to_string)
+      ' "$src" 2>/dev/null); then
+    provision::error "$src: cannot be read for secret references"
+    return 1
+  fi
+  case "$odd" in
+    *"merge true"*)
+      provision::error "$src: holds a YAML merge key (<<) next to secret references. It can replace a header that is written out, also with the secret of another route: write the headers out in each route"
+      return 1 ;;
+    *"plain true"*)
+      provision::error "$src: holds, next to secret references, an unquoted yes/no/on/off/y/n or a number with a leading zero. yq and Helm read these differently: write true or false, or quote the value"
+      return 1 ;;
+  esac
   if ! yq -o=json -I=0 'explode(.)' "$src" 2>/dev/null | jq -rs "$PROVISION_ROUTE_SECRET_JQ"'
       docs as $docs
       | if ($docs | length) > 1 then ["bad", "more than one YAML document"] | @tsv
@@ -1463,6 +1484,7 @@ provision::pomerium_routes_resolve() (
 )
 provision::_pomerium_routes_resolve() {
   local src="$1" facts refs line f k rc real state sops_dir
+  local -a spec=()
   facts=$(provision::_pomerium_routes_facts "$src") || return 1
   line=$(sed -n $'s/^bad\t//p' <<<"$facts")
   if [[ -n "$line" ]]; then
@@ -1519,15 +1541,18 @@ provision::_pomerium_routes_resolve() {
     return 1
   fi
 
+  # A merge key gets this far only without references. By default yq lets it replace a header that is
+  # written out before it; YAML, and so Pomerium, does not.
+  if grep -q '<<' "$src"; then spec=(--yaml-fix-merge-anchor-to-spec); fi
   # Nothing that still looks like a reference is ever handed on.
-  if ! yq -o=json 'explode(.)' "$src" 2>/dev/null |
+  if ! yq ${spec[@]+"${spec[@]}"} -o=json 'explode(.)' "$src" 2>/dev/null |
       jq -cs --slurpfile m /dev/fd/9 "$PROVISION_ROUTE_SECRET_JQ"'
         ($m | add) as $m
         | (docs[0] // {})
         | reduce (paths(type == "string") | select(header_value(.))) as $p (.;
             setpath($p; getpath($p) | gsub(ref; $m["\(.f):\(.k)"].value // error("unresolved"))))
         | if any(.. | strings, (objects | keys[]); test(mark)) then error("reference left") else . end' 2>/dev/null; then
-    provision::error "$src: a secret reference is left after resolving, or could not be substituted - refusing to use it"
+    provision::error "$src: could not be converted with yq, or a secret reference is left after resolving - refusing to use it"
     return 1
   fi
 }
@@ -1540,16 +1565,22 @@ provision::_pomerium_routes_resolve() {
 # Upgrade the Pomerium release with the routes of SOURCE as values. In this order, all of it on one
 # private copy of the values, so that what was checked is what is compared and applied:
 #   1. read SOURCE, resolve its secret references; a failure stops here, nothing is written;
-#   2. if-changed: stop when the upgrade would change nothing (_pomerium_upgrade_is_noop);
+#   2. if-changed: stop when the upgrade would change nothing, and also, with an error, when that
+#      could not be found out (_pomerium_upgrade_compare);
 #   3. note on the live Secret that a restart is owed;
 #   4. run Helm. The values reach it on stdin (--values -) when they hold resolved references or
-#      come from the release, so no file is left when the script is killed while Helm waits.
+#      come from the release, so no file is left when the script is killed while Helm waits;
+#   5. note it again, also after a failure: Helm may have created the Secret in step 4. The bundled
+#      chart puts the note on the Secret itself, so there it survives an interruption before this
+#      step; with a chart of the envs repo that does not, --force is needed after one.
 # The caller restarts Pomerium afterwards: provision::pomerium_restart.
 # Usage: provision::pomerium_upgrade always|if-changed SOURCE NAMESPACE_SSO HELM_UPGRADE_ARG...
 #   SOURCE: a routes file; "release" for the route-level values the release has now; "" for none
-# Returns 0 upgraded, 1 failed (an error says what), 2 nothing to change.
+# Returns 0 upgraded, 1 failed (an error says what, with "nothing applied" when that is certain),
+# 2 nothing to change.
 provision::pomerium_upgrade() {
-  provision::without_xtrace provision::_with_private_file c provision::_pomerium_upgrade "$@"
+  provision::without_xtrace provision::_guarded \
+    provision::_with_private_file c provision::_pomerium_upgrade "$@"
 }
 provision::_pomerium_upgrade() {
   local mode="$1" src="$2" ns="$3" rc=0
@@ -1569,19 +1600,30 @@ provision::_pomerium_upgrade() {
         *) provision::error "$src: nothing applied"; return 1 ;;
       esac ;;
   esac
-  if [[ "$mode" == if-changed ]] &&
-     provision::_pomerium_upgrade_is_noop "$ns" "$@" "${values[@]}" <&8 2>/dev/null; then
-    return 2
+  if [[ "$mode" == if-changed ]]; then
+    rc=0
+    provision::_pomerium_upgrade_compare "$ns" "$@" "${values[@]}" <&8 2>/dev/null || rc=$?
+    case "$rc" in
+      0) return 2 ;;
+      1) ;;
+      *)
+        provision::error "Could not compare the routes with what is live in ${ns}: a call to Helm or kubectl failed, or its output could not be read - nothing applied"
+        provision::error "Rerun; if this stays, --force upgrades and restarts without comparing, and says more when Helm fails"
+        return 1 ;;
+    esac
   fi
   if ! provision::pomerium_restart_owed "$ns"; then
     provision::error "Cannot read or annotate ${ns}/pomerium-config - nothing applied"
     return 1
   fi
-  provision::_helm_quiet "$@" "${values[@]}" <&9 || return 1
-  # Again: a Secret that Helm has just created does not have the note yet.
+  rc=0
+  provision::_helm_quiet "$@" "${values[@]}" <&9 || rc=1
   provision::pomerium_restart_owed "$ns" ||
-    provision::warn "Cannot annotate ${ns}/pomerium-config - if the restart fails, rerun tools/k3s/apply-pomerium-routes.sh with --force"
-  return 0
+    provision::warn "Cannot annotate ${ns}/pomerium-config - if Pomerium is not restarted now, rerun tools/k3s/apply-pomerium-routes.sh with --force"
+  if (( rc != 0 )); then
+    provision::error "${ns}/pomerium-config may have changed already, and Pomerium reads it when it next starts. Rerun once the cause is fixed"
+  fi
+  return "$rc"
 }
 
 # The route-level values of the release, for provision::_pomerium_upgrade (writes to 7, reads 8).
@@ -1608,30 +1650,38 @@ provision::_pomerium_release_values() {
 
 # Whether the upgrade would change nothing: the release is deployed, what Helm would apply is what
 # it has applied, the live config.yaml is the rendered one, no restart is owed, and the live
-# Deployment has the images of the manifest and has finished its rollout. Anything missing or
-# unreadable counts as a change. The values come on stdin; everything goes through pipes.
-# Usage: provision::_pomerium_upgrade_is_noop NAMESPACE_SSO HELM_UPGRADE_ARG... <values
-provision::_pomerium_upgrade_is_noop() (
+# Deployment has the images of the manifest and has finished its rollout. No release, Secret or
+# Deployment is a difference. The values come on stdin; what can hold a secret stays in pipes.
+# Usage: provision::_pomerium_upgrade_compare NAMESPACE_SSO HELM_UPGRADE_ARG... <values
+# Returns 0 nothing would change, 1 something would, 2 a command failed, so it is not known
+provision::_pomerium_upgrade_compare() (
   set +e; set -o pipefail
   ns="$1"
   shift
-  { helm "$@" --dry-run=client -o json | jq -r .manifest | provision::_pomerium_manifest_docs &&
+  # Without a deployed release there is no manifest to ask for.
+  state=$(helm list -n "$ns" -o json </dev/null |
+    jq -er '[.[] | select(.name == "pomerium") | .status][0] // "none"') || exit 2
+  [[ "$state" == deployed ]] || exit 1
+  { helm "$@" --dry-run=client -o json | jq -er .manifest | provision::_pomerium_manifest_docs &&
       helm get manifest pomerium -n "$ns" | provision::_pomerium_manifest_docs &&
-      helm list -n "$ns" -o json &&
       provision::_pomerium_live_config "$ns" &&
-      kubectl -n "$ns" get deploy pomerium-proxy -o json; } |
+      kubectl -n "$ns" get deploy pomerium-proxy --ignore-not-found -o json | jq -cs .; } |
     jq -se 'def images: .spec.template.spec.containers | map({name, image});
-      length == 5 and (. as [$new, $applied, $releases, $live, $deploy]
+      if length != 4 then error("incomplete") else . as [$new, $applied, $live, $deploys]
         | def doc($kind; $name): $new[] | select(.kind == $kind and .metadata.name == $name);
           $new == $applied
-          and any($releases[]; .name == "pomerium" and .status == "deployed")
           and ($live.pending | not)
           and $live.config != null
           and [doc("Secret"; "pomerium-config") | .stringData["config.yaml"]] == [$live.config]
-          and [doc("Deployment"; "pomerium-proxy") | images] == [$deploy | images]
-          and $deploy.status.observedGeneration >= $deploy.metadata.generation
-          and ($deploy.status | [.replicas, .updatedReplicas, .availableReplicas] | map(. // 0)
-               | all(. == $deploy.spec.replicas)))' >/dev/null
+          and [doc("Deployment"; "pomerium-proxy") | images] == [$deploys[] | images]
+          and ($deploys | length == 1)
+          and ($deploys[0] | . as $deploy
+            | .status.observedGeneration >= .metadata.generation
+              and (.status | [.replicas, .updatedReplicas, .availableReplicas] | map(. // 0)
+                   | all(. == $deploy.spec.replicas))) end' >/dev/null
+  st=("${PIPESTATUS[@]}")
+  (( st[0] == 0 && st[1] <= 1 )) || exit 2
+  exit "${st[1]}"
 )
 # A Helm manifest as one JSON array, the text of config.yaml parsed.
 provision::_pomerium_manifest_docs() {
@@ -1639,7 +1689,7 @@ provision::_pomerium_manifest_docs() {
       | .stringData["config.yaml"]) |= from_yaml' | jq -cs 'map(select(. != null))'
 }
 
-# Run Helm, show none of its output. After a failure say what kind it was: each line is fixed text.
+# Run Helm, show none of its output. After a failure say what kind it may be: each line is fixed text.
 # Usage: provision::_helm_quiet HELM_ARG...
 provision::_helm_quiet() {
   local rc=0
@@ -1653,7 +1703,7 @@ provision::_helm_quiet() {
     l ~ /forbidden|unauthorized/ { h["the cluster refused the request (permissions)"] }
     l ~ /conflict/ { h["a field conflict with another manager of the resource"] }
     l ~ /template|execution error|unmarshal|parse/ { h["the chart or its values could not be rendered"] }
-    END { for (x in h) print "[provision:error]   Helm: " x }' >&2 && rc=${PIPESTATUS[0]} || rc=${PIPESTATUS[0]}
+    END { for (x in h) print "[provision:error]   Likely cause, from words in the output of Helm: " x }' >&2 && rc=${PIPESTATUS[0]} || rc=${PIPESTATUS[0]}
   if (( rc != 0 )); then
     provision::error "Helm failed (exit ${rc}). Its output is withheld, since it can quote header values and credentials."
     provision::error "State of the release: helm status pomerium; rendering alone: helm template charts/pomerium with dummy values"
@@ -1686,7 +1736,8 @@ provision::pomerium_restart_done() {
 
 # Restart Pomerium, wait until the rollout has finished, and only then take that note back.
 # Usage: provision::pomerium_restart NAMESPACE_SSO [DEPLOYMENT=pomerium-proxy]
-# Returns 1 when the restart was refused, 2 when the rollout did not finish: still owed in both cases.
+# Returns 1 when the restart was refused, 2 when the rollout is not known to have finished (the 60 s
+# ran out, or its status could not be read): still owed in both cases.
 provision::pomerium_restart() {
   local ns="$1" deploy="${2:-pomerium-proxy}"
   kubectl -n "$ns" rollout restart "deployment/${deploy}" >/dev/null 2>&1 || return 1
@@ -1790,13 +1841,22 @@ provision::_pomerium_reload() {
     return 1
   fi
 
-  # Restart Pomerium deployment to pick up changes. --ignore-not-found tells absence (exit 0, no
-  # output) from a failed lookup (Forbidden, unreachable API: non-zero), which is an error: the
-  # caller then keeps its routes file as it was, so the next run reloads again.
-  local deploy="" name found
+  provision::_pomerium_restart_found "$namespace_sso" "pomerium-config updated" || return 1
+
+  provision::info "Reloaded Pomerium routes from $label"
+  return 0
+}
+
+# Restart whichever Pomerium Deployment there is, so that it reads pomerium-config. WHY starts the
+# messages. --ignore-not-found tells absence (exit 0, no output) from a failed lookup (Forbidden,
+# unreachable API: non-zero), which is an error: the restart stays owed, and a caller keeps its
+# routes file as it was, so the next run restarts.
+# Usage: provision::_pomerium_restart_found NAMESPACE_SSO WHY
+provision::_pomerium_restart_found() {
+  local ns="$1" why="$2" deploy="" name found rc=0
   for name in pomerium-proxy pomerium; do
-    if ! found=$(kubectl -n "$namespace_sso" get deploy "$name" --ignore-not-found -o name 2>/dev/null); then
-      provision::error "pomerium-config updated, but looking up deployment/${name} in ${namespace_sso} failed - not restarted"
+    if ! found=$(kubectl -n "$ns" get deploy "$name" --ignore-not-found -o name 2>/dev/null); then
+      provision::error "${why}, but looking up deployment/${name} in ${ns} failed - not restarted"
       return 1
     fi
     if [[ -n "$found" ]]; then
@@ -1805,19 +1865,32 @@ provision::_pomerium_reload() {
     fi
   done
   if [[ -z "$deploy" ]]; then
-    provision::warn "No pomerium-proxy or pomerium deployment in ${namespace_sso}: the secret is updated, nothing restarted"
-    provision::pomerium_restart_done "$namespace_sso"
-  else
-    provision::pomerium_restart "$namespace_sso" "$deploy" || rc=$?
-    case "$rc" in
-      0) ;;
-      1) provision::error "pomerium-config updated, but restarting deployment/${deploy} failed"; return 1 ;;
-      *) provision::error "pomerium-config updated, but the restart of deployment/${deploy} did not finish within 60 s; the next run restarts it again"; return 1 ;;
-    esac
+    provision::warn "No pomerium-proxy or pomerium deployment in ${ns}: ${why}, nothing restarted"
+    provision::pomerium_restart_done "$ns"
+    return 0
   fi
+  provision::pomerium_restart "$ns" "$deploy" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) provision::error "${why}, but restarting deployment/${deploy} failed; the next run restarts it"; return 1 ;;
+    *) provision::error "${why} and deployment/${deploy} told to restart, but the rollout is not known to have finished (60 s ran out, or its status could not be read); the next run restarts it again. See: kubectl -n ${ns} rollout status deployment/${deploy}"; return 1 ;;
+  esac
+}
 
-  provision::info "Reloaded Pomerium routes from $label"
-  return 0
+# Restart Pomerium when an earlier run left that undone: one read, of that annotation alone.
+# A failed read is a warning: the caller has nothing to change, most callers only warn about a
+# failure here, and the others would stop a run that has nothing to do with it.
+# Usage: provision::_pomerium_restart_if_owed NAMESPACE_SSO   -> 1: it is owed and failed
+provision::_pomerium_restart_if_owed() {
+  local owed
+  if ! owed=$(kubectl -n "$1" get secret pomerium-config --ignore-not-found \
+       -o "jsonpath={.metadata.annotations.${PROVISION_POMERIUM_PENDING}}" 2>/dev/null); then
+    provision::warn "Cannot read ${1}/pomerium-config: not known whether an earlier run still owes Pomerium a restart. If one failed, run tools/k3s/apply-pomerium-routes.sh"
+    return 0
+  fi
+  [[ -n "$owed" ]] || return 0
+  provision::_pomerium_restart_found "$1" "A restart of Pomerium is owed from an earlier run" || return 1
+  provision::info "Restarted Pomerium, as an earlier run still owed"
 }
 
 # Add or update the catch-all route of FROM_URL in the environment's pomerium-routes.yaml.
@@ -1830,7 +1903,8 @@ provision::_pomerium_reload() {
 #   Objects merge key by key and a null value removes that key from the route, so
 #   '{"set_response_headers": {"Content-Security-Policy": null}}' takes back only that header.
 #   The default {} leaves the route exactly as without it.
-provision::pomerium_routes_add() {
+provision::pomerium_routes_add() { provision::without_xtrace provision::_guarded provision::_pomerium_routes_add "$@"; }
+provision::_pomerium_routes_add() {
   local from_url="$1" to_url="$2" namespace_sso="${3:-sso}"
   local preserve_host="${4:-true}" pass_identity_headers="${5:-true}" allow_any="${6:-true}"
   local extra="${7:-}"
@@ -1861,7 +1935,8 @@ provision::pomerium_routes_add() {
 # Usage: provision::pomerium_routes_add_for_groups FROM_URL TO_URL GROUPS [NAMESPACE_SSO] [PRESERVE_HOST=true] [PASS_ID=true] [EXTRA_JSON={}]
 #   GROUPS: comma-separated, e.g. "my-org:admins" or "my-org:admins,my-org:dba"
 #   EXTRA_JSON: as for provision::pomerium_routes_add (its access fields are ignored)
-provision::pomerium_routes_add_for_groups() {
+provision::pomerium_routes_add_for_groups() { provision::without_xtrace provision::_guarded provision::_pomerium_routes_add_for_groups "$@"; }
+provision::_pomerium_routes_add_for_groups() {
   local from_url="$1" to_url="$2" groups="$3" namespace_sso="${4:-sso}"
   local preserve_host="${5:-true}" pass_identity_headers="${6:-true}"
   local extra="${7:-}"
@@ -1937,7 +2012,8 @@ provision::_pomerium_route_merge() {
 # change, no reload; a failed reload leaves the routes file as it was and returns 1 (a rerun
 # retries).
 # The file may still hold literal header secrets next to references, so all of this runs with xtrace
-# off, routes go to jq and yq on stdin, and the staged copy is removed on a signal too.
+# off (the public functions see to it), routes go to jq and yq on stdin, and the staged copy is
+# removed on a signal too. They also guard the whole run: a signal at any step ends the shell.
 # Usage: provision::_pomerium_routes_upsert FROM_URL ROUTE_JSON [NAMESPACE_SSO] [ACCESS=default|explicit]
 #   ACCESS: see provision::_pomerium_route_merge
 provision::_pomerium_routes_upsert() {
@@ -1945,7 +2021,7 @@ provision::_pomerium_routes_upsert() {
   if ! routes_file=$(provision::pomerium_routes_file); then
     return 1
   fi
-  provision::without_xtrace provision::_with_staged_routes provision::_pomerium_routes_upsert_staged \
+  provision::_with_staged_routes provision::_pomerium_routes_upsert_staged \
     "$routes_file" "$@"
 }
 
@@ -2058,8 +2134,8 @@ provision::_pomerium_routes_upsert_staged() {
 }
 
 # Put the staged routes STAGED_FILE in place of ROUTES_FILE.
-#   * Byte for byte the same and without secret references: nothing is read from the cluster,
-#     written or reloaded.
+#   * Byte for byte the same and without secret references: nothing is compared or written. Only a
+#     restart that an earlier run still owes is done (_pomerium_restart_if_owed).
 #   * With references the same text can stand for a new value (a rotated secret), and another text
 #     for the same one, so the resolved routes are compared with the live ones: see
 #     provision::pomerium_reload_routes, which reloads only on a difference or an owed restart.
@@ -2077,8 +2153,9 @@ provision::_pomerium_routes_commit() {
       provision::error "$routes_file could not be checked for secret references - Pomerium not reloaded"
       return 1
     elif (( refs == 1 )); then
-      provision::info "Route in $routes_file unchanged: ${what} - Pomerium not reloaded"
-      return 0
+      provision::info "Route in $routes_file unchanged: ${what} - routes not reloaded"
+      provision::_pomerium_restart_if_owed "$namespace_sso"
+      return
     fi
   fi
   # Where the write will land (the referent when the routes file is a symlink), checked before
@@ -2089,7 +2166,7 @@ provision::_pomerium_routes_commit() {
     return 1
   fi
   if ! provision::pomerium_reload_routes "$namespace_sso" "$staged" "$routes_file (staged)"; then
-    provision::error "Pomerium not reloaded; $routes_file left as it was, a rerun retries: ${what}"
+    provision::error "The reload of Pomerium failed or is not confirmed (see above); $routes_file left as it was, a rerun retries: ${what}"
     return 1
   fi
   if (( unchanged )); then
@@ -2171,7 +2248,8 @@ provision::pomerium_groups_valid() {
 
 # Remove a route by its FROM_URL from the environment's pomerium-routes.yaml (committed like an
 # upsert: no change, no reload; a failed reload leaves the file as it was and returns 1)
-provision::pomerium_routes_remove() {
+provision::pomerium_routes_remove() { provision::without_xtrace provision::_guarded provision::_pomerium_routes_remove "$@"; }
+provision::_pomerium_routes_remove() {
   local from_url="$1" namespace_sso="${2:-sso}"
   if [[ -z "$from_url" ]]; then
     provision::error "pomerium_routes_remove: FROM_URL is required"
@@ -2188,7 +2266,7 @@ provision::pomerium_routes_remove() {
     return 0
   fi
 
-  provision::without_xtrace provision::_with_staged_routes provision::_pomerium_routes_remove_staged \
+  provision::_with_staged_routes provision::_pomerium_routes_remove_staged \
     "$routes_file" "$from_url" "$namespace_sso"
 }
 provision::_pomerium_routes_remove_staged() {

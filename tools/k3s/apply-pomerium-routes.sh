@@ -25,7 +25,8 @@ set -euo pipefail
 #
 # A run that would change nothing (same rendered release, same live config.yaml after the references
 # are resolved, the live Deployment complete and with the release's image, no restart owed from a
-# failed run) does not upgrade or restart.
+# failed run) does not upgrade or restart. When that cannot be found out (a call to Helm or kubectl
+# fails), the script stops before any write; --force leaves the comparison out.
 #
 # Prerequisites:
 #   - Pomerium must be installed (via tools/k3s/identity.sh)
@@ -222,7 +223,7 @@ case "$rc" in
     info "Use --force to upgrade and restart anyway"
     exit 0 ;;
   *)
-    err "The routes were not applied (see above) - Pomerium not restarted"
+    err "The upgrade failed or was not started (see above) - Pomerium not restarted"
     exit 1 ;;
 esac
 
@@ -241,12 +242,15 @@ provision::pomerium_restart "$NAMESPACE_SSO" || rc=$?
 case "$rc" in
   0) ;;
   1) err "Restarting deployment/pomerium-proxy failed - the next run restarts it again"; exit 1 ;;
-  *) warn "Pomerium restart timed out - routes may not be active yet; the next run restarts it again" ;;
+  *)
+    warn "The restart of deployment/pomerium-proxy is not known to have finished (60 s ran out, or its status could not be read) - routes may not be active yet"
+    warn "Check: kubectl -n ${NAMESPACE_SSO} rollout status deployment/pomerium-proxy; the next run of this script restarts it again" ;;
 esac
 
 route_count=$(provision::pomerium_route_count "$NAMESPACE_SSO")
 
-info "✓ Pomerium routes applied successfully"
+if (( rc == 0 )); then info "✓ Pomerium routes applied successfully"
+else info "Pomerium routes written; the restart is not confirmed (see the warning above)"; fi
 info "  Routes configured: ${route_count}"
 info "  Namespace: ${NAMESPACE_SSO}"
 
