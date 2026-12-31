@@ -86,8 +86,9 @@ in-tree `spec.backup.barmanObjectStore`, the script says so. Follow the plugin's
 [migration guide](https://cloudnative-pg.io/plugin-barman-cloud/docs/migration/) first: two archivers
 must never run at once.
 
-If the operator is older than 1.30, the script stops with an error. Upgrade the operator first (see the
-`CNPG_VERSION` note in postgres.sh).
+If the plugin is not installed yet and the operator is older than 1.30, the script stops with an error.
+A plugin that is already there is left alone, with a warning about the older operator. In both cases
+upgrade the operator first (see the `CNPG_VERSION` note in postgres.sh).
 
 ## Checking that it works
 
