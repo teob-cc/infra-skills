@@ -998,6 +998,7 @@ provision::_dex_register_client() {
   # --- Read and check everything first ---
   local config client client_count dex_secret stored_b64 stored_secret missing_uris
   config=$(provision::_dex_config "$namespace_sso") || return 1
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
   client=$(printf '%s\n' "$config" | provision::_dex_client "$client_id") &&
     client_count=$(printf '%s\n' "$client" | jq 'length') &&
     dex_secret=$(printf '%s\n' "$client" | jq -r '.[0].secret // "" | tostring') &&
