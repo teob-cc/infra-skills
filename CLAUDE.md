@@ -42,7 +42,7 @@ envs/
     pomerium-routes.yaml    # auth-proxy routing rules
     apps/                   # ArgoCD Application manifests + Helm charts
     alerts/                 # optional Prometheus alert-group fragments (merged by observability.sh)
-    ci-pools/<pool>.properties, ci-autoscaler.properties   # optional CI pools (docs/CI-POOL.md)
+    ci-pools/<pool>.properties, ci-autoscaler.properties, ci-backends.properties   # optional CI pools (docs/CI-POOL.md)
     kafka-users/            # optional Strimzi KafkaUsers from kafka.sh --provision-credentials
                             #   (no secrets in them; re-applied by every kafka.sh run)
     guests/<guest>/         # optional KVM guests on the host: guest.properties + authorized_keys
@@ -88,6 +88,8 @@ table that says what each kind of peer may reach (docs/GATE.md). Peers are a com
 pod per job, beside or instead of `github-action-runner.sh`; pools are committed files,
 `envs/<env>/ci-pools/<pool>.properties`. `tools/k3s/ci-autoscaler.sh <env> <command>` rents Hetzner servers
 for jobs that wait (docs/CI-POOL.md): `up` allows spending, `down --confirm <env>` deletes the rented servers.
+`tools/k3s/ci-backends.sh <env> up|down|status|render` runs one throw-away Kafka, Scylla and PostgreSQL that the
+jobs of the named pools share (`envs/<env>/ci-backends.properties`); never point an application at them.
 
 ## Conventions all scripts follow
 

@@ -4,6 +4,7 @@
 #   listener      present: the listener is Ready           ns        present: the pool's namespace exists
 #   controller    present: the scale-set controller is installed     no-crd    present: no old controller
 #   down          present: every read fails
+#   shared-ci     the namespace of the shared backends, as JSON      not-ready present: waiting for them fails
 # Applied objects are appended to applied.jsonl. A call that is not listed fails.
 set -uo pipefail
 st="${STUB_STATE:?}"
@@ -20,6 +21,11 @@ case "$a" in
     n=$(cat "$st/busy"); jq -n --argjson n "$n" '{items: [range($n)]}'; ((n == 0)) || echo $((n - 1)) >"$st/busy" ;;
   *" patch runnerdeployments.actions.summerwind.dev "*) printf '%s' "$*" | sed -E 's/.*"replicas":([0-9]+).*/\1/' >"$st/legacy" ;;
   *" get deployment arc-gha-rs-controller "*) [[ -f "$st/controller" ]] ;;
+  *" get namespace shared-ci "*) if [[ -f "$st/shared-ci" ]]; then cat "$st/shared-ci"; fi ;;
+  *" delete namespace shared-ci "*) rm -f "$st/shared-ci" ;;
+  *" wait --for=condition=Available deployment --all "*) [[ ! -f "$st/not-ready" ]] ;;
+  *" -n shared-ci get pods "*) echo '{"items":[{"metadata":{"labels":{"app.kubernetes.io/name":"kafka"}},"status":{"startTime":"2026-01-01T00:00:00Z","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"restartCount":0}]}}]}' ;;
+  *" -n shared-ci logs "*) echo "sweep: 1 names, 0 older" ;;
   *" get namespace "*) [[ -f "$st/ns" ]] ;;
   *" delete namespace "*) rm -f "$st/ns" ;;
   *" get secret harbor-robot-runner "*) jq -n --arg u "$(b64 robot)" --arg p "$(b64 stub-robot-password)" '{data: {username: $u, password: $p}}' ;;
