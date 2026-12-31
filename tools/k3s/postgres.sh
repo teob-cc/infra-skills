@@ -2357,12 +2357,13 @@ SQL
 
   # Apply to kubectl
   info "Applying secret to Kubernetes..."
-  kubectl apply -f "$secret_file" || {
-    err "Failed to apply secret to Kubernetes"
+  # kubectl's error can hold the password: a refused update prints the patch.
+  kubectl apply -f "$secret_file" 2>/dev/null || {
+    err "Failed to apply secret ${app_namespace}/${app_id}-db to Kubernetes (kubectl's error is not shown, it can hold the password)"
     exit 1
   }
   if [[ -n "$mig_role" ]]; then
-    kubectl apply -f "$mig_secret_file" || { err "Failed to apply the migration secret to Kubernetes"; exit 1; }
+    kubectl apply -f "$mig_secret_file" 2>/dev/null || { err "Failed to apply the migration secret ${app_namespace}/${app_id}-db-migrate to Kubernetes (kubectl's error is not shown, it can hold the password)"; exit 1; }
   fi
 
   info "✓ Secret applied to namespace: ${app_namespace}"
@@ -2605,18 +2606,28 @@ live_primary_pod() {
   printf '%s' "${pods%% *}"
 }
 
+# yaml_objects: prints the objects of the YAML on stdin as JSON, one on a line; a List gives its items.
+# Returns 1 when it cannot be read, and says nothing: the errors of yq and jq can quote a value.
+yaml_objects() {
+  local docs
+  docs=$(yq eval -o=json -I=0 '.' - 2>/dev/null) || return 1
+  printf '%s\n' "$docs" | jq -c 'def flat: if type != "object" then empty
+    elif (.items | type) == "array" then .items[] | flat else . end; flat' 2>/dev/null
+}
+
 # secret_in_file <file> <namespace> <name>: true when the YAML file holds that Secret. Returns 1 when
-# it does not, 2 when that cannot be told. SOPS leaves kind and metadata readable, but not without an
-# encrypted_regex in .sops.yaml; such a file is decrypted to look. yq's errors can quote a value.
+# it does not, 2 when that cannot be told. The encrypted_regex in .sops.yaml decides what SOPS leaves
+# readable; when a kind, name or namespace is not, the file is decrypted to look. An object without a
+# kind counts as a Secret (a SecretList may leave it out); only_secret then refuses it.
 secret_in_file() {
-  local found kinds query='select(tag == "!!map") | select(.kind == "Secret" and .metadata.name == strenv(NAME) and .metadata.namespace == strenv(NS)) | .metadata.name'
-  kinds=$(yq eval 'select(tag == "!!map") | .kind // ""' "$1" 2>/dev/null) || return 2
-  if [[ "$kinds" == *'ENC['* ]]; then
-    found=$(sops -d "$1" | NS="$2" NAME="$3" yq eval "$query" - 2>/dev/null) || return 2
-  else
-    found=$(NS="$2" NAME="$3" yq eval "$query" "$1" 2>/dev/null) || return 2
+  local objects names
+  objects=$(yaml_objects < "$1") || return 2
+  names=$(printf '%s\n' "$objects" | jq -r '.kind, .metadata.name?, .metadata.namespace? | tostring' 2>/dev/null) || return 2
+  if [[ "$names" == *'ENC['* ]]; then
+    objects=$(sops -d "$1" 2>/dev/null | yaml_objects) || return 2
   fi
-  [[ -n "$found" ]]
+  printf '%s\n' "$objects" | jq -es --arg ns "$2" --arg name "$3" 'any(.[];
+    (.kind // "Secret") == "Secret" and .metadata.name? == $name and .metadata.namespace? == $ns)' >/dev/null 2>&1
 }
 
 # saved_copy <folder> <namespace> <name>: prints the YAML file of an environment's secrets.sops or
@@ -2645,13 +2656,13 @@ saved_copy() {
 }
 
 # only_secret <namespace> <name> <key>...: reads YAML on stdin and prints that one Secret, without
-# the other objects of the file. Returns 1 when it is not there exactly once, or when one of the keys
-# is missing or empty. Says nothing else: the errors of yq and jq can quote a value.
+# the other objects of the file or of its List. Returns 1 when it is not there exactly once, or when
+# one of the keys is missing or empty. Says nothing else: the errors of yq and jq can quote a value.
 only_secret() {
   local ns="$1" name="$2" docs; shift 2
-  docs=$(yq eval -o=json -I=0 '.' - 2>/dev/null) || return 1
+  docs=$(yaml_objects) || return 1
   printf '%s\n' "$docs" | jq -cse --arg ns "$ns" --arg name "$name" --arg keys "$*" '
-    [.[] | select(type == "object" and .kind == "Secret")
+    [.[] | select(.kind == "Secret")
          | select(.metadata.name? == $name and .metadata.namespace? == $ns)]
     | if length == 1 then .[0] else error("not exactly one") end
     | . as $s
@@ -2709,8 +2720,8 @@ ensure_generated_secret() {
   if [[ -n "$sops_copy" ]]; then
     info "${label}: applying ${secret} from ${sops_copy#"${ENVS_ROOT}/"}"
     # The dot keeps the line breaks at the end, which $(...) drops: they can belong to a value.
-    if ! command -v sops >/dev/null 2>&1 || ! manifest=$(sops -d "$sops_copy" && printf .) || [[ "$manifest" == . ]]; then
-      err "Could not decrypt ${sops_copy#"${ENVS_ROOT}/"} (sops and the age key are needed);"
+    if ! command -v sops >/dev/null 2>&1 || ! manifest=$(sops -d "$sops_copy" 2>/dev/null && printf .) || [[ "$manifest" == . ]]; then
+      err "Could not decrypt ${sops_copy#"${ENVS_ROOT}/"} (sops and the age key are needed; sops's error is not shown, it can quote a value);"
       err "apply the env's secrets first: tools/sops/apply.sh ${ENV_NAME}"
       return 1
     fi
@@ -2719,8 +2730,8 @@ ensure_generated_secret() {
       err "Nothing was applied, and no new value was generated; correct the file and re-run."
       return 1
     }
-    printf '%s\n' "$manifest" | kubectl apply -f - >/dev/null || {
-      err "Could not apply secret ${ns}/${secret} from ${sops_copy#"${ENVS_ROOT}/"} (kubectl's error is above)"
+    printf '%s\n' "$manifest" | kubectl apply -f - >/dev/null 2>&1 || {
+      err "Could not apply secret ${ns}/${secret} from ${sops_copy#"${ENVS_ROOT}/"} (kubectl's error is not shown, it can hold the value)"
       return 1
     }
     return 0
@@ -2753,8 +2764,8 @@ ensure_generated_secret() {
     err "Nothing was applied, and the file was not overwritten with a new value; correct it and re-run."
     return 1
   }
-  printf '%s\n' "$manifest" | kubectl apply -f - >/dev/null || {
-    err "Could not apply secret ${ns}/${secret} (kubectl's error is above)."
+  printf '%s\n' "$manifest" | kubectl apply -f - >/dev/null 2>&1 || {
+    err "Could not apply secret ${ns}/${secret} (kubectl's error is not shown, it can hold the value)."
     err "Its value stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}; the next run applies that one and generates none."
     return 1
   }
@@ -2784,7 +2795,7 @@ ensure_cluster_login_secret() {
     err "Could not build Secret ${ns}/${name} (a value is empty or could not be encoded); it was not created"
     return 1
   }
-  printf '%s\n' "$manifest" | kubectl create -f - || { err "Could not create Secret ${ns}/${name} (kubectl's error is above)"; return 1; }
+  printf '%s\n' "$manifest" | kubectl create -f - 2>/dev/null || { err "Could not create Secret ${ns}/${name} (kubectl's error is not shown, it can hold the password)"; return 1; }
 }
 
 # ============================================================================
