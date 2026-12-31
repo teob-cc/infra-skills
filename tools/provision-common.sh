@@ -3080,7 +3080,7 @@ provision::tailscale_state() {
 # Usage: provision::tailscale_cleanup <hostname> <ssh command, options and user@host...>
 # shellcheck disable=SC2034  # PROVISION_NEEDS_AUTHKEY is read by the caller
 provision::tailscale_cleanup() {
-  local hostname="$1" own tries=0 tailnet devices other; shift
+  local hostname="$1" own tries=0 tailnet devices others other; shift
   local again="run the provisioner again, without --wipe and --confirm-server-name."
   PROVISION_NEEDS_AUTHKEY=true
   while :; do
@@ -3105,19 +3105,26 @@ provision::tailscale_cleanup() {
     provision::warn "$hostname is in the tailnet as $own, but the list of devices cannot be read: devices of earlier servers with this name stay."
     return 0
   fi
+  others="$(jq -r --arg own "$own" --arg h "$hostname" '.devices[] | select(.hostname == $h)
+    | select((.addresses // []) | index($own) | not) | "\(.id) (\((.addresses // []) | join(", ")))"' <<<"$devices")"
   if ! jq -e --arg own "$own" 'any(.devices[]; (.addresses // []) | index($own))' >/dev/null <<<"$devices"; then
     provision::error "$hostname says it is in the tailnet as $own, but the tailnet has no such device: it was deleted, or the server is in"
     provision::error "another tailnet than the one of the API key. The setup did not start, and no device was deleted."
     provision::error "On the server, over its public address: sudo tailscale logout"
     provision::error "Then $again It logs the server in anew."
+    if [[ -n "$others" ]]; then
+      provision::error "That run first deletes every other tailnet device named $hostname, now:"
+      while IFS= read -r other; do provision::error "  $other"; done <<<"$others"
+      provision::error "Before that run, make sure that none of them belongs to a server that is alive. Give such a server another name"
+      provision::error "first, on that server: sudo tailscale set --hostname=<another name>"
+    fi
     return 1
   fi
   while IFS= read -r other; do
     [[ -n "$other" ]] || continue
     provision::warn "Another tailnet device is named $hostname too: $other. It was not deleted."
     provision::warn "If it belongs to a server that is gone, remove it in the Tailscale admin console."
-  done <<<"$(jq -r --arg own "$own" --arg h "$hostname" '.devices[] | select(.hostname == $h)
-    | select((.addresses // []) | index($own) | not) | "\(.id) (\((.addresses // []) | join(", ")))"' <<<"$devices")"
+  done <<<"$others"
   provision::info "$hostname is in the tailnet already, as $own: that device stays, and no auth key is needed."
 }
 
@@ -3146,7 +3153,8 @@ provision::tailscale_login() {
 }
 
 # The last lines of a provisioning run: silent when the server's firewall is on. UFW lets SSH in over Tailscale only, so
-# the postinstall leaves it off when the server is not in the tailnet, or when this computer cannot log in there.
+# the postinstall leaves it off when the server is not in the tailnet, when this computer cannot log in there, or when a
+# rerun logged the server in anew.
 # Usage: provision::firewall_notice <hostname> <tailscale tag or ""> <worker mode: true|false> <ssh command, options and admin@host...>
 provision::firewall_notice() {
   local hostname="$1" tag="$2" worker="$3" out; shift 3

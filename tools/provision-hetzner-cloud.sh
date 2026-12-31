@@ -2036,12 +2036,14 @@ fi
 
 # Step 11: Bring up Tailscale with auth key
 # A server that lost its login since that step (its device was deleted, or the login failed) logs in anew, when there
-# is a key for it.
+# is a key for it. Nobody has checked the new login, so step 15 does not switch UFW on. The marker stays: a run that
+# breaks off before the new login finds the same state.
+TS_LOGIN_LOST=false
 if is_step_done "11-tailscale-up" && [[ -n "@TAILSCALE_AUTHKEY@" ]] && ! tailscale status --peers=false >/dev/null 2>&1; then
   echo "[postinstall] Tailscale is not logged in, although an earlier run did that step: doing it again."
-  rm -f "$MARKER_DIR/11-tailscale-up"
+  TS_LOGIN_LOST=true
 fi
-if skip_if_done "11-tailscale-up" "Tailscale authentication"; then
+if [[ "$TS_LOGIN_LOST" != true ]] && skip_if_done "11-tailscale-up" "Tailscale authentication"; then
   :
 else
   echo "[postinstall] Bringing up Tailscale with provided auth key..."
@@ -2313,9 +2315,14 @@ else
   echo "[postinstall] Checking Tailscale before enabling UFW..."
   TS_CONFIGURED=false
   # A server that was in the tailnet before this run (no auth key): UFW closes the public SSH, so it goes on only when
-  # the provisioner could log in at this address. UFW that is on already stays on.
+  # the provisioner could log in at this address. After a new login of step 11 nobody could try that yet: the next run
+  # does. UFW that is on already stays on.
   TS_LOGIN=true
-  if [[ -z "@TAILSCALE_AUTHKEY@" ]] && ! LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+  if LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+    :
+  elif [[ "$TS_LOGIN_LOST" == true ]]; then
+    TS_LOGIN=false
+  elif [[ -z "@TAILSCALE_AUTHKEY@" ]]; then
     [[ -n "@TAILSCALE_LOGIN_IP@" && "@TAILSCALE_LOGIN_IP@" == "$(tailscale ip -4 2>/dev/null | head -1)" ]] || TS_LOGIN=false
   fi
   if tailscale status --peers=false >/dev/null 2>&1; then
@@ -2323,7 +2330,11 @@ else
   fi
 
   if [[ "$TS_CONFIGURED" == "true" && "$TS_LOGIN" != "true" ]]; then
-    echo "[postinstall] WARNING: the computer that runs the provisioner could not log in to this server over Tailscale."
+    if [[ "$TS_LOGIN_LOST" == true ]]; then
+      echo "[postinstall] WARNING: this server had lost its Tailscale login, and this run logged it in anew: nobody has checked yet that you can log in over Tailscale."
+    else
+      echo "[postinstall] WARNING: the computer that runs the provisioner could not log in to this server over Tailscale."
+    fi
     echo "[postinstall] NOT enabling UFW: it closes the public SSH, and that would lock you out."
   elif [[ "$TS_CONFIGURED" == "true" ]]; then
     TS_INTERFACE_UP=false
@@ -3765,7 +3776,7 @@ if $PROVISION_SERVER; then
       else
         info "Fetching master node-token from ${MASTER_HOSTNAME}..."
         MASTER_SSH_HOST="${MASTER_HOSTNAME}"
-        if [[ -n "${TAILSCALE_IP:-}" ]] && tailscale::read_api_token 2>/dev/null; then
+        if ! $SKIP_TAILSCALE && [[ -n "${TAILSCALE_IP:-}" ]] && tailscale::read_api_token 2>/dev/null; then
           MASTER_TS_IP=$(tailscale::get_device_ip "${MASTER_HOSTNAME}" 2>/dev/null || true)
           if [[ -n "${MASTER_TS_IP}" ]]; then
             MASTER_SSH_HOST="${MASTER_TS_IP}"
@@ -3847,7 +3858,7 @@ AGENT
   fi
 
   # The device with the address on which this very server answered; another one can have the same name.
-  if [[ -n "$TAILSCALE_IP" ]]; then
+  if ! $SKIP_TAILSCALE && [[ -n "$TAILSCALE_IP" ]]; then
     DEVICE_ID=$(tailscale::devices "${HOSTNAME}" | jq -r --arg ip "$TAILSCALE_IP" 'select((.addresses // []) | index($ip)) | .id' || true)
     if [[ -n "$DEVICE_ID" ]]; then ok "Device registered in Tailscale: ${DEVICE_ID}"; fi
   fi
