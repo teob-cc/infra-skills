@@ -23,7 +23,7 @@ case "$a" in
   *" get deployment arc-gha-rs-controller "*) [[ -f "$st/controller" ]] ;;
   *" get namespace shared-ci "*) if [[ -f "$st/shared-ci" ]]; then cat "$st/shared-ci"; fi ;;
   *" delete namespace shared-ci "*) rm -f "$st/shared-ci" ;;
-  *" wait --for=condition=Available deployment --all "*) [[ ! -f "$st/not-ready" ]] ;;
+  *" -n shared-ci rollout status "*) [[ ! -f "$st/not-ready" ]] ;;
   *" -n shared-ci get pods "*) echo '{"items":[{"metadata":{"labels":{"app.kubernetes.io/name":"kafka"}},"status":{"startTime":"2026-01-01T00:00:00Z","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"restartCount":0}]}}]}' ;;
   *" -n shared-ci logs "*) echo "sweep: 1 names, 0 older" ;;
   *" get namespace "*) [[ -f "$st/ns" ]] ;;

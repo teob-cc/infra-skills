@@ -53,10 +53,10 @@ refuses "an unknown command" "Usage" "$B" fake start
 "$B" fake up --dry-run >/dev/null
 check "a dry run on an empty cluster asks about the namespace only" bash -c 'grep -q "dry-run=server" "$STUB_LOG" && [[ $(jq -r .kind "$STUB_STATE/applied.jsonl") == Namespace ]]'
 reset; "$B" fake up >"$WORK/up.out"
-check "up applies everything and waits for the pods" bash -c '[[ $(wc -l <"$STUB_STATE/applied.jsonl") -eq 11 ]] && grep -q " wait --for=condition=Available deployment --all" "$STUB_LOG"'
+check "up applies everything and waits for the pods" bash -c '[[ $(wc -l <"$STUB_STATE/applied.jsonl") -eq 11 ]] && [[ $(grep -c " rollout status deployment/" "$STUB_LOG") -eq 3 ]]'
 check "up says what the pool files need" grep -qF 'CI_BACKENDS="shared-ci/kafka:19092 shared-ci/scylla:9042 shared-ci/postgres:5432"' "$WORK/up.out"
 reset; : >"$STUB_STATE/not-ready"
-refuses "backends that do not start" "Not all backends answer" "$B" fake up
+refuses "backends that do not start" "kafka does not answer" "$B" fake up
 reset; echo '{"metadata":{"labels":{}}}' >"$STUB_STATE/shared-ci"
 refuses "up in somebody else's namespace" "not made by this script" "$B" fake up
 refuses "down of somebody else's namespace" "not made by this script" "$B" fake down

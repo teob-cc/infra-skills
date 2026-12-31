@@ -29,8 +29,8 @@ set -euo pipefail
 #   CI_BACKENDS_SWEEP_TOPICS       names of leftover topics that may be deleted: an anchored regular expression with
 #                                  the time of creation as its first group, ([0-9]{10}). Default: delete none
 #   CI_BACKENDS_SWEEP_NAMES        the same for Scylla keyspaces and PostgreSQL databases
-#   CI_BACKENDS_SWEEP_AGE          seconds, longer than the longest job (default 25200: 7 hours, GitHub ends a job
-#                                  after 6)
+#   CI_BACKENDS_SWEEP_AGE          seconds, longer than the longest job (default 25200: 7 hours). A job ends after 6
+#                                  hours unless its workflow sets another timeout-minutes: then raise this too
 #
 # What a job finds in namespace shared-ci (the last label is the port):
 #
@@ -208,7 +208,7 @@ namespace_exists() {
 }
 
 do_up() {
-  local manifest flags=(--server-side "--field-manager=$OWNER" --force-conflicts) exists=true
+  local name manifest flags=(--server-side "--field-manager=$OWNER" --force-conflicts) exists=true
   manifest=$(render)
   namespace_exists || exists=false
   if $DRY_RUN; then
@@ -218,8 +218,11 @@ do_up() {
   fi
   kubectl apply "${flags[@]}" -f - >/dev/null <<<"$manifest"
   if $DRY_RUN; then log "Accepted by the API server (dry run)$($exists || echo ', the namespace only: the rest needs it')"; return; fi
-  kubectl -n "$NS" wait --for=condition=Available deployment --all --timeout="${BACKENDS_WAIT:-10m}" >/dev/null ||
-    die "Not all backends answer. Look at: $0 ${ENV_NAME} status"
+  # Not "wait --for=condition=Available": after a changed setting that may still be true of the old pod.
+  for name in kafka scylla postgres; do
+    kubectl -n "$NS" rollout status "deployment/$name" --timeout="${BACKENDS_WAIT:-10m}" >/dev/null ||
+      die "${name} does not answer. Look at: $0 ${ENV_NAME} status"
+  done
   log "Kafka, Scylla and PostgreSQL answer in ${NS}. For the pool files of $(jq -r 'join(", ")' <<<"$POOLS_J"):"
   log "  CI_BACKENDS=\"${NS}/kafka:19092 ${NS}/scylla:9042 ${NS}/postgres:5432\""
 }
