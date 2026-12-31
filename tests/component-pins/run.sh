@@ -481,6 +481,7 @@ my() {
     yq -N '.data.MYSQL_PASSWORD // "" | @base64d' "$WORK/secret.yaml" | tr -d '\n' > "$WORK/secret-password"
     yq -N '.data[] | (., @base64d)' "$WORK/secret.yaml" > "$WORK/secret-values"
   }
+  # shellcheck disable=SC2120  # the script calls it with -d
   [[ "${B64:-ok}" == ok ]] || base64() { [[ "$*" == *-d* ]] && command base64 "$@"; }
   helm() { echo "helm $*" >> "$CALLS"; [[ "${HELM:-ok}" == ok ]]; }
   both() { MYSQL_READY=false; create_mysql_instance; deploy_mysql_exporter; }
