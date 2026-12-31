@@ -1361,6 +1361,7 @@ provision::_guard_on_signal() {
   _cmd=$(trap -p "$1")
   if [[ -n "$_cmd" ]]; then
     eval "set -- $1 $2 ${_cmd#trap -- }"   # trap -- '<command>' SIG<signal>
+    # shellcheck disable=SC2043  # one pass on purpose
     for _cmd in once; do provision::_run_trap "$3" || true; done
   else
     # To this shell, which may be a subshell, where $$ is the parent.
