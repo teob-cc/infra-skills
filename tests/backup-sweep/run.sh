@@ -15,7 +15,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-WORK="$(cd "$(mktemp -d -t backup-sweep-test-XXXX)" && pwd -P)"
+# In two steps: bash 3.2 takes `cd ""` for the current folder, and the trap would delete what is in it.
+WORK="$(mktemp -d -t backup-sweep-test-XXXX)" && [ -n "$WORK" ] && [ -d "$WORK" ] \
+  || { echo "mktemp made no scratch folder" >&2; exit 1; }
+WORK="$(cd "$WORK" && pwd -P)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/home" "$WORK/envs"
 cp -R "$HERE/envs/fake" "$WORK/envs/"
@@ -31,6 +34,9 @@ check() { # <description> <command...>
   if "$@"; then echo "ok    $d"; else echo "FAIL  $d"; failures=$((failures + 1)); fi
 }
 not() { ! "$@"; }
+
+echo "== 0. a mktemp that fails"
+check "the test stops and deletes nothing" "$BASH" "$REPO/tests/failing-mktemp.sh" "$0" "$WORK"
 
 echo "== 1. backup.sh renders the sweep"
 "$REPO/tools/backup.sh" fake > "$WORK/out" 2>&1 || { cat "$WORK/out"; exit 1; }
