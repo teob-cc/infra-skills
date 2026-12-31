@@ -146,7 +146,7 @@ load_pool() {
   LEGACY_REPLICAS="${CI_LEGACY_REPLICAS:-1}"
   [[ "$LEGACY_REPLICAS" =~ ^[1-9][0-9]?$ ]] || die "CI_LEGACY_REPLICAS must be 1-99: ${LEGACY_REPLICAS}"
 
-  local entry
+  local entry ns name port
   ENV_J='[]'
   for entry in ${CI_ENV:-}; do
     [[ "$entry" =~ ^([A-Za-z_][A-Za-z0-9_]*)=([a-z0-9.-]+):([A-Za-z0-9._-]+)$ ]] ||
@@ -160,10 +160,14 @@ load_pool() {
   done
   BACKENDS_J='[]'
   for entry in ${CI_BACKENDS:-}; do
-    if ! [[ "$entry" =~ ^([a-z0-9-]+)/([A-Za-z0-9._-]+):([1-9][0-9]{0,4})$ ]] || ((BASH_REMATCH[3] > 65535)); then
+    ns="${entry%%/*}" name="${entry#*/}" port="${entry##*:}"
+    name="${name%:*}"
+    # As strict as the API server on label values: "switch" stops the old pool before it applies the rules.
+    if [[ "$entry" != "$ns/$name:$port" || ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || ((port > 65535)) ||
+      ! name_ok "$ns" || ((${#ns} > 63 || ${#name} > 63)) || ! [[ "$name" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
       die "CI_BACKENDS entries are <namespace>/<name>:<port>: ${entry}"
     fi
-    BACKENDS_J=$(jq -c --arg ns "${BASH_REMATCH[1]}" --arg n "${BASH_REMATCH[2]}" --argjson p "${BASH_REMATCH[3]}" \
+    BACKENDS_J=$(jq -c --arg ns "$ns" --arg n "$name" --argjson p "$port" \
       '. + [{ns: $ns, name: $n, port: $p}]' <<<"$BACKENDS_J")
   done
 }

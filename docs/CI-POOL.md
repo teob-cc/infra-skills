@@ -66,12 +66,12 @@ What follows from that for jobs:
 - A rented server reaches the server with the gate and the Internet, not the other nodes. CoreDNS must run on that
   server, and so must every service in the cluster that a job uses.
 - Registries and Nexus are addressed by their public hostnames (`CI_ENV_VALUES`), not by service names.
-- Jobs may share databases and brokers that run in the cluster instead of starting their own containers.
-  `CI_BACKENDS` in the pool file opens the way to exactly those pods and ports; without it a job reaches no service in
-  the cluster but DNS and Traefik. For a pool that rents servers they must run on the server with the gate. The setting
-  opens only the pool's side: a backend's own NetworkPolicy must allow the namespace `ci-<pool>`, and refuse the rest
-  when it takes connections without a login. Give CI backends of its own, never those that hold an application's data:
-  every job can read and delete what the others put there.
+- Jobs may share databases and brokers that run in the cluster instead of starting their own containers. `CI_BACKENDS`
+  in the pool file opens the way to exactly those pods and ports; without it a job reaches no service in the cluster
+  but DNS and Traefik. It does not reach pods on the host network. For a pool that rents servers they must run on the
+  server with the gate. The setting opens only the pool's side: a backend's own NetworkPolicy must allow the namespace
+  `ci-<pool>`, and refuse the rest when it takes connections without a login. Give CI backends of its own, never those
+  that hold an application's data: every job can read and delete what the others put there.
 - Its build cache starts empty. DaemonSets without a toleration (log shipping, node exporter) do not run there; the
   log of a job is on GitHub.
 

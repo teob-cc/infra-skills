@@ -76,8 +76,12 @@ bad 'CI_LABELS=""'; refuses "no labels" "CI_LABELS is empty" pool render bad
 bad 'CI_RUNNER_MEMORY_REQUEST=9G'; refuses "memory in another unit" "Memory must be written" pool render bad
 bad 'CI_ENV="TOKEN=abc"'; refuses "a value where a Secret belongs, without repeating it" "this one is not: TOKEN" pool render bad
 bad 'CI_BURST=yes'; refuses "burst is true or false" "CI_BURST must be" pool render bad
-bad 'CI_BACKENDS=ci-backends/kafka'; refuses "a backend without a port" "CI_BACKENDS entries are" pool render bad
-bad 'CI_BACKENDS=ci-backends/kafka:70000'; refuses "a port that does not exist" "CI_BACKENDS entries are" pool render bad
-bad 'CI_BACKENDS=kafka:19092'; refuses "a backend without a namespace" "CI_BACKENDS entries are" pool render bad
+long=$(printf 'a%.0s' {1..64})
+for entry in ci-backends/kafka kafka:19092 /kafka:1 ns/:1 ns/kafka: ns/kafka:0 ns/kafka:65536 ns/kafka:1/UDP ns/kafka:1:2 \
+  ns/a/b:1 ns/kafka-:1 ns/.kafka:1 'ns/ka*:1' -ns/kafka:1 Ns/kafka:1 "ns/$long:1" "$long/kafka:1"; do
+  bad "CI_BACKENDS='$entry'"; refuses "no such backend: ${entry:0:30}" "CI_BACKENDS entries are" pool render bad
+done
+bad "CI_BACKENDS='${long:1}/${long:1}:65535 n/K.a_f-1:1'"
+check "names of 63 characters and the last port are fine" pool render bad
 refuses "an unknown pool" "No pool file" pool render nope
 finish
