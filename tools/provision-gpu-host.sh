@@ -329,8 +329,8 @@ opens_ssh_everywhere() { # opens_ssh_everywhere <rule>: this rule admits 22/tcp 
   [[ "$1" =~ ^ufw\ (allow|limit)\ (in\ )?(log\ |log-all\ )?(ssh|OpenSSH|([0-9][0-9,:]*)(/tcp)?)$ ]] || return 1
   [ -z "${BASH_REMATCH[5]}" ] || has22 "${BASH_REMATCH[5]}"
 }
-names_ipv6() { # names_ipv6 <rule>: this rule has an IPv6 address, so it exists for IPv6 only
-  [[ "$1" =~ \ (from|to)\ [0-9a-fA-F]*:[0-9a-fA-F:.]*(/[0-9]+)?(\ |$) ]]
+names_ipv4() { # names_ipv4 <rule>: this rule has an IPv4 address, so it exists for IPv4 only
+  [[ "$1" =~ \ (from|to)\ [0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]+)?(\ |$) ]]
 }
 SCRIPT
 }
@@ -342,8 +342,10 @@ SCRIPT
 # A firewall that is off can have saved rules, and the rules added here go behind them. The first
 # match decides, so a saved deny can shut this login out the moment the firewall goes on: then nothing
 # is changed and the firewall stays off. The order of an operator's rules is the operator's decision.
-# A deny behind a rule that admits SSH is harmless, except one with an IPv6 address: `ufw show added`
-# lists those after all others, whatever their real order.
+# A deny behind a rule that admits SSH is harmless only when the listed order is the real one for this
+# login. `ufw show added` lists all IPv4 rules first and the IPv6 ones behind them, and it leaves out
+# the address ::/0: "deny in on eth0 from ::/0" is listed as "ufw deny in on eth0". So a deny in the
+# list can be one for IPv6 that really comes first, unless it names an IPv4 address.
 #
 # Prints the script; fails when a part of it could not be printed.
 ufw_script() {
@@ -366,8 +368,8 @@ if [[ "$status" != *"${nl}Status: active"* ]]; then
     case "$rule" in
       "ufw deny "*|"ufw reject "*)
         if spares_ssh "$rule" || { $over_tailnet && spares_tailnet_ssh "$rule"; }; then continue; fi
-        # A login over the tailnet is IPv4, so there the listed order holds.
-        if $admitted && { $over_tailnet || ! names_ipv6 "$rule"; }; then continue; fi
+        # A login over the tailnet is IPv4, so there the listed order holds. Any other may be IPv6.
+        if $admitted && { $over_tailnet || names_ipv4 "$rule"; }; then continue; fi
         echo "[ufw] ERROR: UFW is off, and this saved rule could block the SSH login in use once it is on:" >&2
         echo "$line" >&2
         echo "[ufw] No rule was changed, UFW stays off. Delete the rule on the host, then re-run:" >&2
@@ -507,7 +509,7 @@ fi
 # A connection of its own (no multiplexing), so an open session cannot stand in for it.
 ssh_over_tailscale() {
   local out pid waited=0 rc=0
-  out=$(mktemp)
+  out=$(mktemp) || return 1
   ssh "${SSH_OPTS[@]}" -o ControlMaster=no -o ControlPath=none "${SSH_USER}@${TS_IP}" \
     "sudo -n cat /etc/machine-id" </dev/null >"$out" 2>/dev/null &
   pid=$!
@@ -516,7 +518,8 @@ ssh_over_tailscale() {
     sleep 1; waited=$((waited + 1))
   done
   wait "$pid" 2>/dev/null || rc=$?
-  cat "$out"; rm -f "$out"
+  cat "$out" || rc=1 # what a failed cat has printed proves nothing
+  rm -f "$out"
   return "$rc"
 }
 
@@ -524,7 +527,7 @@ ssh_over_tailscale() {
 tailscale0_ip() {
   local out ip
   out=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "ip -4 -o addr show dev tailscale0 2>/dev/null") || return 1
-  ip=$(awk '$2 == "tailscale0" && $3 == "inet" {sub("/.*", "", $4); print $4}' <<<"$out")
+  ip=$(awk '$2 == "tailscale0" && $3 == "inet" {sub("/.*", "", $4); print $4}' <<<"$out") || return 1
   [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
   printf '%s\n' "$ip"
 }

@@ -15,7 +15,7 @@
 #      rule that may open SSH is reported, and then the script does not call SSH closed; a rule in
 #      front of the tailscale0 rule that can block SSH over Tailscale keeps the open rule; a firewall
 #      that is off, with a saved rule that could block the login in use, is not switched on, also when
-#      ufw lists that rule behind an allow because it is for IPv6;
+#      ufw lists that rule behind an allow: it may be one for IPv6 that really comes first;
 #   6. --nvidia-driver reaches the script sent to the host; a value that is no driver branch is refused;
 #   7. a tool that fails, here or on the host, is not taken for an answer.
 # Usage: tests/gpu-host/run.sh
@@ -208,22 +208,35 @@ for r in "ufw deny 3389" "ufw deny out 25/tcp" "ufw deny 22/udp" "ufw reject in 
     '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@100.100.0.2 true' _ "$(rc "savedspare$n")" "$STUB_HOST"
 done
 for r in "ufw allow 22/tcp" "ufw limit OpenSSH"; do
-  n=$((n+1)); fresh "savedfirst$n"; saved "$r" "ufw deny 22"; STUB_TAILNET=down run "savedfirst$n"
-  check "saved '$r' in front of a deny: the firewall goes on, reachable over the LAN" bash -c '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@192.0.2.20 true' _ "$(rc "savedfirst$n")" "$STUB_HOST"
+  n=$((n+1)); fresh "savedfirst$n"; saved "$r" "ufw deny from 192.0.2.0/24"; STUB_TAILNET=down run "savedfirst$n"
+  check "saved '$r' in front of a deny with an IPv4 address: the firewall goes on, reachable over the LAN" bash -c '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@192.0.2.20 true' _ "$(rc "savedfirst$n")" "$STUB_HOST"
 done
 for r in "ufw deny from 2001:db8::/32" "ufw reject from 2001:db8::7 to any port 22 proto tcp" "ufw deny to 2001:db8::20 port 22 proto tcp" "ufw deny in on eth0 from 2001:db8::/32"; do
   n=$((n+1)); fresh "saved6$n" 'EXTERNAL_IP=2001:db8::20'; saved "$r" "ufw allow 22/tcp"; run "saved6$n"
   check "saved '$r', listed behind an allow: the firewall stays off, the rule is named" stays_off "saved6$n" "$r"
   check "saved '$r', listed behind an allow: the host is still reachable over IPv6" reach 2001:db8::20
 done
-for r in "ufw deny from 2001:db8::/32 to any port 443 proto tcp" "ufw deny from 192.0.2.0/24" "ufw deny in on eth0"; do
+for r in "ufw deny in on eth0 from ::/0|ufw deny in on eth0" "ufw reject from ::/0 to any port 22 proto tcp|ufw reject 22/tcp"; do
+  for ip in 2001:db8::20 192.0.2.20; do # the login over the LAN need not suffer, but the list does not tell
+    n=$((n+1)); fresh "savedany$n" "EXTERNAL_IP=$ip"; saved "${r%|*}" "ufw allow 22/tcp"; run "savedany$n"
+    check "saved '${r%|*}', listed as '${r#*|}' behind an allow, login to $ip: the firewall stays off, the rule is named" stays_off "savedany$n" "${r#*|}"
+    check "saved '${r%|*}', login to $ip: the host is still reachable over IPv6" reach 2001:db8::20
+  done
+done
+for r in "ufw deny 22" "ufw deny in on eth0"; do
+  n=$((n+1)); fresh "savedboth$n"; saved "ufw allow 22/tcp" "$r"; run "savedboth$n"
+  check "saved '$r' behind an allow, no address that tells IPv4 from IPv6: the firewall stays off, the rule is named" stays_off "savedboth$n" "$r"
+done
+for r in "ufw deny from 2001:db8::/32 to any port 443 proto tcp" "ufw deny from 192.0.2.0/24" "ufw deny to 192.0.2.20 port 22 proto tcp"; do
   n=$((n+1)); fresh "savedbehind$n" 'EXTERNAL_IP=2001:db8::20'; saved "ufw allow 22/tcp" "$r"; STUB_TAILNET=down run "savedbehind$n"
   check "saved '$r' behind an allow: harmless, the firewall goes on, reachable over IPv6 and the LAN" bash -c \
     '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@2001:db8::20 true && ssh stub@192.0.2.20 true' _ "$(rc "savedbehind$n")" "$STUB_HOST"
 done
-fresh savedts6 'EXTERNAL_IP=100.100.0.2'; saved "ufw allow in on tailscale0" "ufw deny to 2001:db8::20 port 22 proto tcp"; run savedts6
-check "saved IPv6 deny, login over Tailscale, which is IPv4: the firewall goes on, still reachable" bash -c \
-  '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@100.100.0.2 true' _ "$(rc savedts6)" "$STUB_HOST"
+for r in "ufw deny to 2001:db8::20 port 22 proto tcp" "ufw deny in on tailscale0 from ::/0" "ufw deny 22"; do
+  n=$((n+1)); fresh "savedts6$n" 'EXTERNAL_IP=100.100.0.2'; saved "ufw allow in on tailscale0" "$r"; run "savedts6$n"
+  check "saved '$r' behind an allow, login over Tailscale, which is IPv4: the firewall goes on, still reachable" bash -c \
+    '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@100.100.0.2 true' _ "$(rc "savedts6$n")" "$STUB_HOST"
+done
 
 echo "== 6. --nvidia-driver"
 nvidia() { # nvidia <tag> [flags]: like run, with the driver step
@@ -268,6 +281,18 @@ done
 fresh buildclose; BROKEN_CAT="can block SSH over Tailscale" PATH="$WORK/shims:$PATH" run buildclose
 check "the closing script cannot be built: the open rule stays, SSH is not called closed" bash -c \
   '[[ $1 == 0 ]] && grep -qE "$2" "$3" && ! grep -q "no longer opens" "$4" && grep -q "Could not close 22/tcp" "$4"' _ "$(rc buildclose)" "$OPEN" "$STUB_HOST/rules" "$WORK/buildclose.out"
+for c in "mktemp|" "awk|tailscale0" "cat|$WORK/late/file"; do # here, on the operator's side: the right output and then a failure
+  tool=${c%%|*}; mkdir -p "$WORK/late"; rm -f "$WORK/late"/*
+  # shellcheck disable=SC2016  # the text of the stand-ins
+  # mktemp gives one fixed name, by which the stand-in for cat knows the file with the login's answer
+  printf '#!/bin/bash\n: >%q; echo %q\n' "$WORK/late/file" "$WORK/late/file" >"$WORK/late/mktemp"
+  [[ "$tool" == mktemp ]] || printf '#!/bin/bash\n%q "$@"; rc=$?\n[[ "$*" != *%q* ]] || exit 5\nexit $rc\n' "$(command -v "$tool")" "${c#*|}" >"$WORK/late/$tool"
+  [[ "$tool" != mktemp ]] || echo 'exit 5' >>"$WORK/late/mktemp"
+  chmod +x "$WORK/late/mktemp" "$WORK/late/$tool"
+  fresh "late-$tool"; PATH="$WORK/late:$PATH" run "late-$tool"
+  check "$tool fails after it has printed the right text: no proof of a login, the open rule stays" bash -c \
+    '[[ $1 == 0 ]] && grep -qE "$2" "$3" && grep -q "not confirmed" "$4"' _ "$(rc "late-$tool")" "$OPEN" "$STUB_HOST/rules" "$WORK/late-$tool.out"
+done
 
 echo
 if (( fails )); then echo "$fails check(s) failed" >&2; exit 1; fi
