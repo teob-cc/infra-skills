@@ -259,6 +259,17 @@ read_live() {
   printf '%s' "$out"
 }
 
+# live_mysql_pod: the name of the MySQL pod, empty when the API server says that there is none.
+# Returns 1 when the pods cannot be read (get_mysql_pod gives an empty name for that too).
+live_mysql_pod() {
+  local pods
+  # {.items[*]} and not {.items[0]}: the latter is an error on an empty list.
+  pods=$(read_live "the MySQL pods in ${NAMESPACE_MYSQL}" -n "$NAMESPACE_MYSQL" get pods \
+    -l "app.kubernetes.io/instance=${MYSQL_CLUSTER_NAME},app.kubernetes.io/component=database" \
+    -o jsonpath='{.items[*].metadata.name}') || return 1
+  printf '%s' "${pods%% *}"
+}
+
 # ============================================================================
 # Show Credentials Mode
 # ============================================================================
@@ -563,10 +574,11 @@ provision_credentials() {
     fi
   fi
 
-  # Get root credentials
-  local root_pass
-  root_pass=$(get_mysql_root_password) || true
-  if [[ -z "$root_pass" ]]; then
+  # The root password itself stays in the pod (mysql_root); only its Secret has to be there.
+  local root_secret
+  root_secret=$(read_live "Secret ${namespace}/${MYSQL_CLUSTER_NAME}-secrets" \
+    -n "$namespace" get secret "${MYSQL_CLUSTER_NAME}-secrets" -o name) || exit 1
+  if [[ -z "$root_secret" ]]; then
     err "MySQL root password not found"
     err "Run provisioning first: tools/k3s/mysql.sh ${ENV_NAME}"
     exit 1
@@ -576,7 +588,8 @@ provision_credentials() {
   mysql_host=$(get_mysql_host)
   local mysql_port="3306"
 
-  # Generate app credentials
+  # Generate app credentials. No xtrace until they are in the cluster: it prints the password.
+  provision::xtrace_off
   local app_username="${app_id}"
   local app_password
   app_password=$(openssl rand -base64 24 | tr -d '\n')
@@ -591,7 +604,7 @@ provision_credentials() {
 
   # Find a MySQL pod to execute commands
   local mysql_pod
-  mysql_pod=$(get_mysql_pod)
+  mysql_pod=$(live_mysql_pod) || exit 1
 
   if [[ -z "$mysql_pod" ]]; then
     err "No MySQL pod found in cluster"
@@ -607,16 +620,12 @@ provision_credentials() {
     exit 1
   }
 
-  # Create user (or update password if exists)
+  # Create the user, grant, and set the password last: when the grant fails, the password that an
+  # existing application uses is still the old one.
   # The new password is in the SQL, so the SQL goes in on stdin.
-  printf '%s\n' "CREATE USER IF NOT EXISTS '${app_username}'@'%' IDENTIFIED BY '${app_password}'; ALTER USER '${app_username}'@'%' IDENTIFIED BY '${app_password}';" | mysql_root "$mysql_pod" || {
-    err "Failed to create/update database user"
+  printf '%s\n' "CREATE USER IF NOT EXISTS '${app_username}'@'%' IDENTIFIED BY '${app_password}'; GRANT ALL PRIVILEGES ON \`${app_database}\`.* TO '${app_username}'@'%'; FLUSH PRIVILEGES; ALTER USER '${app_username}'@'%' IDENTIFIED BY '${app_password}';" | mysql_root "$mysql_pod" || {
+    err "Failed to create the database user, to grant its privileges or to set its password"
     exit 1
-  }
-
-  # Grant privileges
-  printf '%s\n' "GRANT ALL PRIVILEGES ON \`${app_database}\`.* TO '${app_username}'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" || {
-    warn "Failed to grant privileges (database may already have correct permissions)"
   }
 
   info "Database and user created"
@@ -665,6 +674,8 @@ YAML
     err "Failed to apply secret to Kubernetes"
     exit 1
   }
+
+  provision::xtrace_restore
 
   info "Secret applied to namespace: ${app_namespace}"
 
@@ -821,7 +832,8 @@ install_percona_operator() {
   # Force cleanup if requested
   if [[ "$FORCE_CLEANUP" == "true" ]]; then
     info "Force cleanup requested - removing existing operator resources"
-    helm uninstall ps-operator --namespace "$PERCONA_NAMESPACE" 2>/dev/null || true
+    # --ignore-not-found: nothing to remove is fine; a failed removal stops here (set -e).
+    helm uninstall ps-operator --namespace "$PERCONA_NAMESPACE" --ignore-not-found=true
     info "Force cleanup completed"
   fi
 
@@ -871,6 +883,9 @@ install_percona_operator
 # ============================================================================
 # Phase 2: Create MySQL Instance
 # ============================================================================
+# Set once the cluster was seen in state ready; the exporter phase must then succeed.
+MYSQL_READY=false
+
 create_mysql_instance() {
   log "=== Phase 2: MySQL Instance ==="
 
@@ -891,6 +906,7 @@ create_mysql_instance() {
 
     if [[ "$state" == "ready" ]]; then
       info "MySQL cluster is ready"
+      MYSQL_READY=true
       return 0
     else
       info "Waiting for cluster to become ready..."
@@ -902,6 +918,7 @@ create_mysql_instance() {
     # the bootstrap sidecar fails (missing operator/heartbeat keys). The operator
     # auto-generates missing keys in secretsName but does NOT re-sync to internal secret.
     info "Generating MySQL credentials (all required keys)..."
+    provision::xtrace_off
     local root_pass
     root_pass=$(openssl rand -base64 24 | tr -d '\n')
 
@@ -910,6 +927,7 @@ create_mysql_instance() {
       extra+=("$k" "$(openssl rand -base64 24 | tr -d '\n')")
     done
     apply_mysql_secret "${MYSQL_CLUSTER_NAME}-secrets" root "$root_pass" "${extra[@]}"
+    provision::xtrace_restore
 
     # Create the MySQL cluster
     info "Creating single-instance MySQL cluster..."
@@ -1012,6 +1030,14 @@ YAML
   done
 
   if [[ "$ready" != "true" ]]; then
+    # The loop shows a failed read as "Unknown". Not ready yet may go on to Adminer; a cluster that
+    # cannot be read, or is gone, may not.
+    live_cluster=$(read_live "PerconaServerMySQL ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}" \
+      -n "$NAMESPACE_MYSQL" get perconaservermysql "$MYSQL_CLUSTER_NAME" -o name) || exit 1
+    [[ -n "$live_cluster" ]] || {
+      err "PerconaServerMySQL ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME} is not there after it was applied"
+      exit 1
+    }
     warn "MySQL cluster did not become ready within 1 minute"
     warn ""
     warn "Diagnostic information:"
@@ -1036,6 +1062,7 @@ YAML
   fi
 
   info "MySQL cluster is ready"
+  MYSQL_READY=true
 }
 
 create_mysql_instance
@@ -1046,64 +1073,84 @@ create_mysql_instance
 deploy_mysql_exporter() {
   log "=== Phase 3: MySQL Exporter Deployment ==="
 
-  # Wait for cluster to be ready and get credentials
-  local root_pass
-  root_pass=$(get_mysql_root_password) || true
-
-  if [[ -z "$root_pass" ]]; then
+  # mysql_root needs the cluster's Secret in the pod; here it only has to be there.
+  local root_secret
+  root_secret=$(read_live "Secret ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}-secrets" \
+    -n "$NAMESPACE_MYSQL" get secret "${MYSQL_CLUSTER_NAME}-secrets" -o name) || exit 1
+  if [[ -z "$root_secret" ]]; then
     warn "MySQL root credentials not found - skipping mysqld-exporter deployment"
     warn "Run provisioning again after cluster is ready"
     return 0
   fi
 
-  # Create exporter user in MySQL
   local mysql_pod my_cnf_checksum
-  mysql_pod=$(get_mysql_pod)
-  if [[ -n "$mysql_pod" ]]; then
-    # The Secret's password when there is one; a new one only when the API server says that there is
-    # none. CREATE USER IF NOT EXISTS keeps the password of a user that is already there; ALTER USER
-    # makes it the Secret's.
-    local exporter_pass live_pass
-    live_pass=$(read_live "Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials" \
-      -n "$NAMESPACE_MYSQL" get secret mysql-exporter-credentials -o jsonpath='{.data.MYSQL_PASSWORD}') || exit 1
-    live_pass=$(printf '%s' "$live_pass" | base64 -d) || {
-      err "MYSQL_PASSWORD in Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials is not base64; nothing was changed"
-      exit 1
-    }
-    exporter_pass="$live_pass"
-    [[ -n "$exporter_pass" ]] || exporter_pass=$(openssl rand -base64 16 | tr -d '\n')
-
-    info "Creating mysqld-exporter user..."
-    printf '%s\n' \
-      "CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; ALTER USER 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" 2>/dev/null || {
-      warn "Failed to create exporter user (may already exist)"
-      if [[ -z "$live_pass" ]]; then
-        warn "No existing exporter credentials found - skipping exporter deployment"
-        return 0
-      fi
-    }
-
-    local mysql_host
-    mysql_host=$(get_mysql_host)
-
-    # Create secret for mysqld-exporter connection (.my.cnf format for v0.16+)
-    local my_cnf
-    my_cnf=$(cat <<EOF
-[client]
-user=exporter
-password=${exporter_pass}
-host=${mysql_host}
-port=3306
-EOF
-)
-    apply_mysql_secret mysql-exporter-credentials .my.cnf "$my_cnf" MYSQL_PASSWORD "$exporter_pass"
-    # The exporter reads .my.cnf only at start: this checksum in the pod template restarts it when
-    # the password (or host) changed, and only then. openssl reads the value on stdin.
-    my_cnf_checksum=$(printf '%s' "$my_cnf" | openssl dgst -sha256 -r | cut -d' ' -f1)
-  else
+  mysql_pod=$(live_mysql_pod) || exit 1
+  if [[ -z "$mysql_pod" ]]; then
     warn "No MySQL pod found - skipping exporter user creation"
     return 0
   fi
+
+  # The order is user, Secret, Deployment, and a failure stops there, so a rerun converges: with a
+  # Secret it sets the same password again, without one it sets and writes a new one.
+  # No xtrace from here to the restore below: it prints the password.
+  provision::xtrace_off
+  # The Secret's password when there is a Secret; a new one only when the API server says that there
+  # is none. The name comes with the field, because a missing field reads as empty too.
+  local exporter_pass live_exporter
+  live_exporter=$(read_live "Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials" \
+    -n "$NAMESPACE_MYSQL" get secret mysql-exporter-credentials \
+    -o jsonpath='{.metadata.name}/{.data.MYSQL_PASSWORD}') || exit 1
+  if [[ -n "$live_exporter" ]]; then
+    exporter_pass=$(printf '%s' "${live_exporter#*/}" | base64 -d) || {
+      err "MYSQL_PASSWORD in Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials is not base64; nothing was changed"
+      exit 1
+    }
+    # This script always writes the field, so someone changed the Secret. Its .my.cnf may still hold
+    # the password that the running exporter uses: do not replace that behind the operator's back.
+    [[ -n "$exporter_pass" ]] || {
+      err "Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials is there but has no MYSQL_PASSWORD; nothing was changed"
+      err "Put the exporter's password back in it (the one in its .my.cnf), or delete the Secret to get a new password, and re-run."
+      exit 1
+    }
+  else
+    exporter_pass=$(openssl rand -base64 16 | tr -d '\n')
+  fi
+
+  # CREATE USER IF NOT EXISTS keeps the password of a user that is already there; ALTER USER makes
+  # it the Secret's. mysql's own error stays hidden: it can quote the SQL, which has the password.
+  info "Creating mysqld-exporter user..."
+  printf '%s\n' \
+    "CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; ALTER USER 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" 2>/dev/null || {
+    if [[ -z "$live_exporter" && "${MYSQL_READY:-false}" != "true" ]]; then
+      # First install, MySQL still starting (create_mysql_instance lets the run go on to Adminer).
+      warn "MySQL is not ready yet, so the exporter user could not be created - skipping mysqld-exporter deployment"
+      warn "Run provisioning again after cluster is ready"
+      provision::xtrace_restore
+      return 0
+    fi
+    err "Could not create or update the MySQL user 'exporter' in pod ${NAMESPACE_MYSQL}/${mysql_pod}"
+    err "(mysql's error is not shown, it can quote the password). Its Secret and Deployment were not touched; re-run when MySQL answers."
+    exit 1
+  }
+
+  # Create secret for mysqld-exporter connection (.my.cnf format for v0.16+)
+  local my_cnf
+  my_cnf=$(cat <<EOF
+[client]
+user=exporter
+password=${exporter_pass}
+host=$(get_mysql_host)
+port=3306
+EOF
+)
+  apply_mysql_secret mysql-exporter-credentials .my.cnf "$my_cnf" MYSQL_PASSWORD "$exporter_pass" || {
+    err "Could not write Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials; the exporter was not deployed. Re-run: the user and the Secret then get the same password."
+    exit 1
+  }
+  # The exporter reads .my.cnf only at start: this checksum in the pod template restarts it when
+  # the password (or host) changed, and only then. openssl reads the value on stdin.
+  my_cnf_checksum=$(printf '%s' "$my_cnf" | openssl dgst -sha256 -r | cut -d' ' -f1)
+  provision::xtrace_restore
 
   # Deploy mysqld-exporter
   cat <<YAML | kubectl apply -f -
@@ -1204,7 +1251,9 @@ deploy_mysql_dashboard() {
   local namespace="${NAMESPACE_OBSERVABILITY:-observability}"
 
   # Check if Grafana is deployed (skip if observability stack not present)
-  if ! kubectl get ns "$namespace" >/dev/null 2>&1; then
+  local live_ns
+  live_ns=$(read_live "namespace ${namespace}" get ns "$namespace" -o name) || exit 1
+  if [[ -z "$live_ns" ]]; then
     info "Observability namespace '${namespace}' not found - skipping dashboard deployment"
     info "Deploy observability stack first: tools/k3s/observability.sh ${ENV_NAME}"
     return 0
