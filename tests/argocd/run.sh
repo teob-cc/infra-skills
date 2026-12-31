@@ -4,13 +4,18 @@
 #
 #   1. provision::dex_register_client: the secret in Dex's config wins, is returned and copied to the
 #      Kubernetes Secret, without a warning; a client without one gets the Secret's value and the
-#      warning; a new client is added (yq is the real one); nothing is written after a failed read or
-#      over a configuration that is not Dex's; a rejected write is an error; each object is written at
-#      most once; no secret in arguments, in the xtrace output or in a file left behind;
+#      warning; a new client is added (yq is the real one); nothing is written after a failed read, a
+#      tool that failed, or over a configuration that is not Dex's; a rejected or lost write is an
+#      error; each object is written at most once per attempt; a change by something else in between
+#      is kept; a secret that a shell variable cannot hold is refused; Dex is restarted exactly when
+#      it does not run the configuration that is there; no secret in arguments, in the xtrace output
+#      or in a file left behind;
 #   2. argocd.sh runs end to end while the old pods are still around; a rollout that never finishes,
 #      a server with zero replicas, a rejected write, or an argocd-secret with another client secret
-#      than Dex fails the run; a Dex that is not ready is only a warning;
+#      than Dex fails the run; a Dex that is not ready is only a warning, repeated in the last lines
+#      (also by harbor.sh);
 #   3. the Helm values have no key the chart does not know; the repo server keeps its git settings;
+#      secrets with quotes and backslashes reach the values as they are;
 #   4. lint: no script selects Dex pods by a label the Dex chart does not set; no yq call uses `empty`,
 #      which only jq has;
 #   5. identity.sh counts the ready cert-manager pods as one number, also when none is ready, and does
@@ -53,7 +58,18 @@ staticClients:
     name: Bare
     redirectURIs: [https://bare.fake.example.com/callback]
 Y
+  echo '{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "dex-config", "namespace": "sso", "labels": {"app": "dex"},
+    "annotations": {"note": "keep"}}, "data": {"other.yaml": "keep\n"}}' >"$STUB_STATE/config-map.json"
+  echo '{"kind": "Deployment", "metadata": {"name": "dex"}, "spec": {"template": {"metadata": {"labels": {"app": "dex"}}}}}' >"$STUB_STATE/dex.json"
+  cp "$STUB_STATE/dex-config.yaml" "$STUB_STATE/loaded.yaml"
 }
+annotated() { # Dex's Deployment says that it runs the configuration that is there now
+  H=$(openssl dgst -sha256 -r <"$STUB_STATE/dex-config.yaml" | cut -d' ' -f1) yq -i -o=json \
+    '.spec.template.metadata.annotations."infra-skills/dex-config-sha256" = strenv(H)' "$STUB_STATE/dex.json"
+  cp "$STUB_STATE/dex-config.yaml" "$STUB_STATE/loaded.yaml"
+}
+loaded() { cmp -s "$STUB_STATE/dex-config.yaml" "$STUB_STATE/loaded.yaml"; } # Dex runs what the ConfigMap holds
+said() { grep -qF -- "$1" "$WORK/reg.err"; }
 register() { # register <client> <uris>: the returned secret in $WORK/reg.out, messages in $WORK/reg.err
   bash -euo pipefail -c 'source "$1/tools/provision-common.sh"; provision::dex_register_client "$2" "$2" "$3"' \
     _ "$REPO" "$1" "$2" >"$WORK/reg.out" 2>"$WORK/reg.err" </dev/null
@@ -67,7 +83,7 @@ k8s() { cat "$STUB_STATE/secrets/dex-client-$1"; }
 writes() { # writes <kind>/<name>: how often it was applied
   O=$1 yq -N 'select(.kind + "/" + .metadata.name == strenv(O)) | .kind' "$STUB_LOG.applied" | grep -c . || true
 }
-restarts() { grep -c "rollout restart" "$STUB_LOG" || true; }
+restarts() { grep -cE "rollout restart deploy(ment)?/dex|patch deployment dex" "$STUB_LOG" || true; }
 keep() { cp "$STUB_STATE/dex-config.yaml" "$STUB_STATE/before.yaml"; }
 untouched() { # since keep: Dex's configuration is the same, nothing was applied, Dex not restarted
   cmp -s "$STUB_STATE/before.yaml" "$STUB_STATE/dex-config.yaml" && [[ ! -s "$STUB_LOG.applied" && "$(restarts)" == 0 ]]
@@ -96,7 +112,7 @@ check "new client: in Dex's config with the returned secret" test "$(dex app .se
 check "new client: Kubernetes Secret with the same value" test "$(k8s app)" = "$(out)"
 
 URI=https://argocd.fake.example.com/auth/callback NEW=https://argocd.fake.example.com/new BARE=https://bare.fake.example.com
-fresh again; printf secret-in-dex >"$STUB_STATE/secrets/dex-client-argocd"; keep
+fresh again; annotated; printf secret-in-dex >"$STUB_STATE/secrets/dex-client-argocd"; keep
 check "nothing to change: runs" register argocd "$URI"
 check "nothing to change: nothing written, Dex not restarted" untouched
 
@@ -157,8 +173,120 @@ for kind in Secret ConfigMap; do
 done
 fresh lost-secret; STUB_APPLY_LOST=Secret check "the Secret is not there after its apply: an error" refused argocd "$URI"
 fresh lost-config; STUB_APPLY_LOST=ConfigMap check "Dex's config is unchanged after its apply: an error" refused bare "$BARE/callback"
+fresh lost-uri; printf secret-in-dex >"$STUB_STATE/secrets/dex-client-argocd"
+STUB_APPLY_LOST=uris check "the new redirect URI is not there after the write: an error" refused argocd "$NEW"
+check "the new redirect URI is not there after the write: no secret returned, Dex not restarted" test "$(out)/$(restarts)" = /0
 fresh norestart; STUB_RESTART_FAIL=1 check "Dex cannot be restarted: an error" refused app "$NEW"
 check "Dex cannot be restarted: says how to do it" grep -q "rollout restart deployment/dex" "$WORK/reg.err"
+
+echo "-- something else changes Dex's configuration between the read and the write"
+for id in argocd bare app; do
+  fresh "change-$id"; STUB_CHANGE=once check "$id, changed once: runs" register "$id" "$NEW"
+  check "$id, changed once: the other change is still there" test "$(dex other7 .secret)" = of-other7
+  check "$id, changed once: the new redirect URI is there too, the secret is the same everywhere" \
+    bash -c '[[ "$1" == *"$2"* && "$3" == yes ]]' _ "$(dex "$id" '.redirectURIs | join(" ")')" "$NEW" "$(in_step "$id" && echo yes)"
+  check "$id, changed once: Dex runs the result" loaded
+done
+check "a new secret is the same in every attempt: the Secret is written once" test "$(writes Secret/dex-client-app)" = 1
+fresh change-always; STUB_CHANGE=always check "changed before every write: an error" refused app "$NEW"
+check "changed before every write: stops after five attempts, and says why" \
+  bash -c '[[ "$1" == 5 ]] && grep -q "kept changing" "$2"' _ "$(writes ConfigMap/dex-config)" "$WORK/reg.err"
+check "changed before every write: every other change is still there" test "$(yq '.staticClients | length' "$STUB_STATE/dex-config.yaml")" = 7
+check "changed before every write: no secret returned, Dex not restarted" test "$(out)/$(restarts)" = /0
+fresh others; before=$(jq -S . "$STUB_STATE/config-map.json"); register app "$NEW" || true
+check "labels, annotations and other keys of the ConfigMap are kept" test "$(jq -S . "$STUB_STATE/config-map.json")" = "$before"
+check "the write names the resourceVersion that was read" \
+  test "$(yq -N 'select(.kind == "ConfigMap") | .metadata.resourceVersion' "$STUB_LOG.applied")" = 7
+fresh noversion; : >"$STUB_STATE/version"; keep
+check "a ConfigMap without a resourceVersion: an error" refused app "$NEW"
+check "a ConfigMap without a resourceVersion: nothing written" untouched
+fresh absent; rm "$STUB_STATE/dex-config.yaml"
+check "no ConfigMap: an error" refused app "$NEW"
+check "no ConfigMap: says that Dex is not provisioned" said "not been provisioned"
+fresh blind; STUB_READ_FAIL=config register app "$NEW" || true
+check "a ConfigMap that cannot be read is not called absent" bash -c \
+  'grep -q "Could not read ConfigMap" "$1" && ! grep -q "not been provisioned" "$1"' _ "$WORK/reg.err"
+
+echo "-- secrets that a shell variable cannot hold"
+block() { S=$1 C=$2 yq -i '(.staticClients[] | select(.id == strenv(C))).secret = strenv(S) | .. style=""' "$STUB_STATE/dex-config.yaml"; }
+fresh dexnl; block $'with-newline\n' argocd; annotated; keep
+check "Dex's secret ends in a newline: an error" refused argocd "$NEW"
+check "Dex's secret ends in a newline: nothing written, Dex not restarted" untouched
+check "Dex's secret ends in a newline: says what to do" said "edit configmap dex-config"
+fresh dexnl2; printf 'issuer: https://x\nstaticClients:\n  - id: argocd\n    redirectURIs: [%s]\n    secret: |+\n      last\n\n\n' "$URI" >"$STUB_STATE/dex-config.yaml"; keep
+check "the newlines are the last bytes of the configuration: an error" refused argocd "$NEW"
+check "the newlines are the last bytes of the configuration: nothing written" untouched
+check "another client: runs" register app "$NEW"
+check "another client: those newlines are kept" test "$(dex argocd '.secret | length')" = 7
+for c in 'newline|with-newline\n' 'NUL|with\0nul' 'bytes|\xff\xfe'; do
+  for id in bare argocd app; do
+    fresh "k8s-${c%%|*}-$id"; printf "${c#*|}" >"$STUB_STATE/secrets/dex-client-$id"; cp "$STUB_STATE/secrets/dex-client-$id" "$WORK/bytes"; keep
+    check "Kubernetes Secret with ${c%%|*}, client $id: an error" refused "$id" "$NEW"
+    check "Kubernetes Secret with ${c%%|*}, client $id: nothing written, the Secret as it was" \
+      bash -c '"$1" && cmp "$2" "$3"' _ "$(untouched && echo true || echo false)" "$WORK/bytes" "$STUB_STATE/secrets/dex-client-$id"
+    check "Kubernetes Secret with ${c%%|*}, client $id: says what to do" said "delete secret dex-client-$id"
+  done
+done
+
+echo "-- a tool that fails is not an answer"
+broken() { # broken <tool> <text in its arguments>: from now on this tool fails when called with it
+  mkdir -p "$WORK/shims"; rm -f "$WORK/shims"/*
+  printf '#!/bin/bash\n[[ "$*" != *%q* ]] || { echo "%s: killed" >&2; exit 5; }\nexec %q "$@"\n' "$2" "$1" "$(command -v "$1")" >"$WORK/shims/$1"
+  chmod +x "$WORK/shims/$1"
+}
+fresh broken-public; yq -i '.staticClients[1].public = true' "$STUB_STATE/dex-config.yaml"; keep
+broken jq 'public == true'; PATH="$WORK/shims:$PATH" check "public or not cannot be told: an error" refused bare "$BARE/callback"
+check "public or not cannot be told: nothing written" untouched
+while IFS='|' read -r tool text; do
+  fresh broken; printf from-k8s >"$STUB_STATE/secrets/dex-client-bare"; keep; broken "$tool" "$text"
+  PATH="$WORK/shims:$PATH" check "$tool fails at '$text': an error" refused bare "$BARE/other"
+  check "$tool fails at '$text': nothing written, no secret returned" bash -c '[[ "$1" == yes && ! -s "$2" ]]' _ "$(untouched && echo yes)" "$WORK/reg.out"
+done <<'T'
+jq|.metadata.resourceVersion |
+jq|staticClients // [])[]
+jq|length
+jq|tostring | @base64
+jq|split(",")
+jq|-Rrs @base64
+jq|-Rsc .
+jq|annotations[$a]
+base64|-d
+yq|with(.staticClients
+T
+fresh broken-secret; keep; broken jq '{apiVersion: "v1"'
+PATH="$WORK/shims:$PATH" check "the new Secret cannot be built: an error" refused argocd "$URI"
+check "the new Secret cannot be built: nothing written" untouched
+fresh broken-map; keep; broken jq '.metadata.resourceVersion = $v'
+PATH="$WORK/shims:$PATH" check "the new ConfigMap cannot be built: an error" refused app "$NEW"
+check "the new ConfigMap cannot be built: not written, Dex not restarted" \
+  bash -c '[[ "$1" == 0/0 ]] && cmp "$2/before.yaml" "$2/dex-config.yaml"' _ "$(writes ConfigMap/dex-config)/$(restarts)" "$STUB_STATE"
+for what in config secret deploy; do
+  fresh "read-$what"; keep; STUB_READ_FAIL=$what check "reading fails ($what): an error" refused bare "$BARE/other"
+  check "reading fails ($what): nothing written, Dex not restarted" untouched
+done
+
+echo "-- Dex runs the configuration that is there"
+fresh rerun; STUB_RESTART_FAIL=1 register app "$NEW" || true
+check "after a restart that failed: Dex still runs the old configuration" bash -c '! "$@"' _ cmp -s "$STUB_STATE/dex-config.yaml" "$STUB_STATE/loaded.yaml"
+STUB_RESTART_FAIL=1 check "a re-run that cannot restart Dex either: an error" refused app "$NEW"
+check "a re-run restarts Dex" bash -c '[[ "$1" == yes ]]' _ "$(register app "$NEW" && loaded && echo yes)"
+: >"$STUB_LOG"; : >"$STUB_LOG.applied"; keep
+check "the run after that: runs" register app "$NEW"
+check "the run after that: nothing written, Dex not restarted" untouched
+fresh unknown; printf secret-in-dex >"$STUB_STATE/secrets/dex-client-argocd"; keep
+register argocd "$URI" || true
+check "a Deployment that does not say what it runs: restarted once, nothing else written" \
+  test "$(restarts) $(cat "$STUB_LOG.applied")" = "1 "
+register argocd "$URI" || true
+check "a Deployment that does not say what it runs: the next run leaves it alone" test "$(restarts)" = 1
+printf '# by hand\n' >>"$STUB_STATE/dex-config.yaml"; register argocd "$URI" || true
+check "a configuration changed by something else: Dex is restarted to load it" bash -c '[[ "$1 $2" == "2 yes" ]]' _ "$(restarts)" "$(loaded && echo yes)"
+check "the patch keeps the rest of the pod template" test "$(jq -r .spec.template.metadata.labels.app "$STUB_STATE/dex.json")" = dex
+fresh nodeploy; STUB_NO_DEX=1 check "no Deployment of Dex: runs" register app "$NEW"
+check "no Deployment of Dex: a warning, no restart" bash -c '[[ "$1" == 0 ]] && grep -q "No Deployment" "$2"' _ "$(restarts)" "$WORK/reg.err"
+fresh slow; annotated; printf secret-in-dex >"$STUB_STATE/secrets/dex-client-argocd"
+STUB_NO_REPLICAS=dex register argocd "$URI" || true
+check "nothing to change, Dex not ready: a warning, no restart" bash -c '[[ "$1" == 0 ]] && grep -q "Dex is not ready" "$2"' _ "$(restarts)" "$WORK/reg.err"
 
 echo "-- no secret in arguments, traces or files"
 mkdir "$WORK/argv" # stand-ins that log their arguments and run the real tool
@@ -240,6 +368,23 @@ check "Dex with zero replicas: not reported ready" \
 fresh nodex; STUB_ROLLOUT_FAIL=dex argocd nodex
 check "Dex not ready: a warning, the run goes on" \
   bash -c '[[ "$1" == 0 ]] && grep -q "Dex is deployed but not ready" "$2"' _ "$(cat "$WORK/nodex.rc")" "$WORK/nodex.out"
+for tag in nodex nodexpod; do
+  check "$tag: not 'all validations passed', and the last lines say that Dex is not ready" \
+    bash -c '! grep -q "All validations passed" "$1" && tail -3 "$1" | grep -q "Dex is NOT ready"' _ "$WORK/$tag.out"
+done
+check "Dex ready: the last lines do not say otherwise" bash -c '! grep -q "NOT ready" "$1"' _ "$WORK/full.out"
+harbor() { # harbor <Deployment without replicas>: the validation of harbor.sh and its last line, everything else in order
+  STUB_NO_REPLICAS=$1 bash -euo pipefail -c '
+    source "$1/tools/provision-common.sh"; info() { echo "$*"; }; warn() { echo "$*"; }; log() { :; }; sleep() { :; }
+    kubectl() { case "$*" in *availableReplicas*|*"rollout status"*) command kubectl "$@" ;; *) printf True ;; esac; }
+    NAMESPACE_SSO=sso NAMESPACE_HARBOR=harbor HARBOR_HOST="" DEX_READY=true
+    source "$2"; validate_deployment; eval "$(tail -1 "$1/tools/k3s/harbor.sh")"' _ "$REPO" "$WORK/harbor.sh" 2>&1
+}
+sed -n '/^validate_deployment() {/,/^}/p' "$REPO/tools/k3s/harbor.sh" >"$WORK/harbor.sh"
+fresh harbor; harbor none >"$WORK/harbor.ok" || true; harbor dex >"$WORK/harbor.nodex" || true
+check "harbor.sh, Dex ready: all validations passed" bash -c 'grep -q "All validations passed" "$1" && ! grep -q "NOT ready" "$1"' _ "$WORK/harbor.ok"
+check "harbor.sh, Dex not ready: not 'all validations passed', the last lines say so" \
+  bash -c '! grep -q "All validations passed" "$1" && tail -3 "$1" | grep -q "Dex is NOT ready"' _ "$WORK/harbor.nodex"
 
 echo "== 3. Helm values"
 V="$WORK/full/values.yaml"
@@ -248,6 +393,16 @@ check "top-level keys are the chart's" test "$(yq 'keys | sort | join(" ")' "$V"
 check "the repo server has its git settings" \
   test "$(yq '[.repoServer.env[].name] | join(" ")' "$V")" = "ARGOCD_GIT_USE_SSH_AGENT GIT_SSH_COMMAND"
 check "the Dex client secret reaches the values" test "$(yq '.configs.secret.extra."oidc.default.clientSecret"' "$V")" = secret-in-dex
+n=0
+for v in 'back\slash\n' 'quo"te' '$HOME `id` $(id)' ': # {' 0123 'é'; do
+  n=$((n+1)); fresh "odd$n"; S=$v yq -i '.staticClients[0].secret = strenv(S)' "$STUB_STATE/dex-config.yaml"
+  STUB_WEBHOOK=$v argocd "odd$n"
+  check "secrets '$v': runs, and both reach the values as they are" test "$(cat "$WORK/odd$n.rc") $(yq -o=json "$STUB_STATE/values.yaml" |
+    jq --arg v "$v" '.configs.secret | .extra."oidc.default.clientSecret" == $v and .githubSecret == $v')" = "0 true"
+done
+fresh noencode; broken jq env.DEX_CLIENT_SECRET; PATH="$WORK/shims:$PATH" argocd noencode
+check "a secret that cannot be encoded: exits non-zero before Argo CD is touched" bash -c \
+  '[[ "$1" != 0 ]] && ! grep -q "upgrade --install" "$2"' _ "$(cat "$WORK/noencode.rc")" "$STUB_LOG"
 
 echo "== 4. lint"
 if [[ -n "$HELM" ]]; then

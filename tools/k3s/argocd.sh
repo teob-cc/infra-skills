@@ -394,6 +394,9 @@ provision_argocd() {
     # component except the server gets its own policy back (ARGOCD_NETWORK_POLICIES), and
     # argocd-server is left to network-policies.sh (same namespace, Traefik, Pomerium,
     # Prometheus). The same keys exist in chart 9.x, where all of them default to off.
+    #
+    # The two secrets are written as JSON strings, which YAML reads as they are. jq takes them from
+    # the environment, so they are in no argument and in no bash -x output.
     cat <<YAML
 global:
   domain: ${ARGOCD_HOST}
@@ -406,9 +409,9 @@ configs:
   params:
     server.insecure: true
   secret:
-    githubSecret: "${ARGOCD_WEBHOOK_SECRET}"
+    githubSecret: $(jq -n 'env.ARGOCD_WEBHOOK_SECRET')
     extra:
-      oidc.default.clientSecret: "${DEX_CLIENT_SECRET}"
+      oidc.default.clientSecret: $(jq -n 'env.DEX_CLIENT_SECRET')
   cm:
     url: https://${ARGOCD_HOST}
     admin.enabled: "${ARGOCD_ADMIN_ENABLED}"
@@ -508,6 +511,12 @@ server:
     enabled: false
 YAML
   } > "$values_file"
+  # A substitution that fails inside the text above does not stop the run by itself.
+  if ! yq -e '(.configs.secret.githubSecret == strenv(ARGOCD_WEBHOOK_SECRET)) and
+      (.configs.secret.extra."oidc.default.clientSecret" == strenv(DEX_CLIENT_SECRET))' "$values_file" >/dev/null 2>&1; then
+    err "The Helm values do not hold the client secret and the webhook secret as they are; Argo CD was not touched"
+    exit 1
+  fi
 
   local helm_args=(--namespace "$NAMESPACE_ARGOCD" --version "$ARGOCD_CHART_VERSION" --wait --timeout 10m)
   # Helm refuses --force-conflicts for a release it applies client-side, which is what it does by
@@ -854,6 +863,10 @@ validate_deployment() {
     warn "  curl -k https://${ARGOCD_HOST}"
     warn ""
     return 1
+  elif ! provision::deployment_ready "$NAMESPACE_SSO" dex 10s; then
+    # Registering the client can have restarted Dex. Not an error of Argo CD; said again in the last lines.
+    DEX_READY=false
+    warn "  ⚠ Argo CD passed its validations, but Dex is not ready"
   else
     info "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     info "  ✓ All validations passed"
@@ -862,6 +875,7 @@ validate_deployment() {
   fi
 }
 
+DEX_READY=true
 validate_deployment
 
 # ============================================================================
@@ -914,3 +928,4 @@ else
   info "  3. Re-run without ARGOCD_ADMIN_ENABLED afterwards to switch it off again."
 fi
 info ""
+[[ "$DEX_READY" == true ]] || provision::warn_dex_not_ready "$NAMESPACE_SSO"
