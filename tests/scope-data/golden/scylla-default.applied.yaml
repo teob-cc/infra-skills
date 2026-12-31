@@ -220,4 +220,5 @@ spec:
             port:
               number: 80
 ---
-# kubectl apply -f -
+# kubectl -n sso apply -f -
+{"apiVersion":"v1","kind":"Secret","type":"Opaque","metadata":{"name":"pomerium-config","namespace":"sso","annotations":{"infra-skills/restart-pending":"true"}},"data":{"config.yaml":"cm91dGVzOgogIC0gZnJvbTogaHR0cHM6Ly9jYXNzYW5kcmEuZmFrZS5leGFtcGxlLmNvbQogICAgdG86IGh0dHA6Ly9jYXNzYW5kcmEtd2ViLnNjeWxsYS5zdmMuY2x1c3Rlci5sb2NhbDo4MDgzCiAgICBwcmVzZXJ2ZV9ob3N0X2hlYWRlcjogdHJ1ZQogICAgcGFzc19pZGVudGl0eV9oZWFkZXJzOiB0cnVlCiAgICBhbGxvd19hbnlfYXV0aGVudGljYXRlZF91c2VyOiB0cnVlCg=="}}
