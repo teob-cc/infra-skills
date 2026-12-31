@@ -328,14 +328,20 @@ NAMESPACE_SSO="${NAMESPACE_SSO:-sso}"
 # That is safe only within one minor, after comparing the two release manifests: 1.30.3 has the
 # RBAC of 1.30.2 and the same CRDs, less one default that the operator now applies itself.
 # The chart has no digest field, so the digest rides in the tag. Empty = the chart's appVersion.
-# Set both together: CNPG_VERSION alone would leave this image on another minor's chart.
+# The default belongs to that one chart: with another CNPG_VERSION the image is the chart's own
+# appVersion, unless CNPG_IMAGE_TAG says otherwise (keep it within the chart's minor).
 # Earlier pairs: 0.22.0 = 1.24.0 (EOL May 2025), 0.27.0 = 1.28.0, 0.28.0 = 1.29.0.
 # Only the latest CNPG minor is supported (plus 3 months); bump this every quarter.
 # This script installs the operator but never upgrades a running one; to upgrade,
 # see the warning printed by install_cnpg_operator below.
 CNPG_NAMESPACE="${CNPG_NAMESPACE:-cnpg-system}"
 CNPG_VERSION="${CNPG_VERSION:-0.29.2}"
-CNPG_IMAGE_TAG="${CNPG_IMAGE_TAG-1.30.3@sha256:9f17767e19b273220953f92a5554da7ed6b4aef8c99eae64340c3f8215136357}"
+CNPG_IMAGE_TAG_FOR_0_29_2="1.30.3@sha256:9f17767e19b273220953f92a5554da7ed6b4aef8c99eae64340c3f8215136357"
+if [[ "$CNPG_VERSION" == "0.29.2" ]]; then
+  CNPG_IMAGE_TAG="${CNPG_IMAGE_TAG-$CNPG_IMAGE_TAG_FOR_0_29_2}"
+else
+  CNPG_IMAGE_TAG="${CNPG_IMAGE_TAG-}"
+fi
 
 # Optional read-only login on postgres-cluster (e.g. for an operator's or an
 # agent's Postgres MCP server): set PG_READONLY_ROLE (e.g. claude_ro) in
@@ -2573,6 +2579,21 @@ ensure_dns_records() {
 
 ensure_dns_records
 
+# read_live <what> <kubectl get args...>: one object as kubectl prints it. Empty output means the
+# API server answered that the object is not there. A read that fails for any other reason (a
+# timeout, no permission, an unknown resource type) returns 1 after an error, so call it as
+# x=$(read_live ...) || exit 1: a failed read must never pass for "not installed".
+# (mysql.sh has the same helper.)
+read_live() {
+  local what="$1" out; shift
+  if ! out=$(kubectl "$@" --ignore-not-found); then
+    err "Could not read ${what} (kubectl's error is above), so this script cannot tell whether it is there."
+    err "Stopping before anything is installed or changed on that guess; re-run when the cluster answers."
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
 # ============================================================================
 # Phase 1: Install CloudNativePG Operator
 # ============================================================================
@@ -2581,10 +2602,10 @@ ensure_dns_records
 # not a side effect of re-running this script. Say so when the live chart or image differs.
 warn_cnpg_chart_drift() {
   local live_chart live_image live_tag set_tag=""
-  live_chart=$(kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
-    -o jsonpath='{.metadata.labels.helm\.sh/chart}' 2>/dev/null || true)
-  live_image=$(kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
-    -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+  live_chart=$(read_live "the operator's chart label" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
+    -o jsonpath='{.metadata.labels.helm\.sh/chart}') || exit 1
+  live_image=$(read_live "the operator's image" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
+    -o jsonpath='{.spec.template.spec.containers[0].image}') || exit 1
   # The tag without registry, repository and digest: a registry port has a colon too.
   live_tag="${live_image%%@*}"
   live_tag="${live_tag##*/}"
@@ -2616,27 +2637,20 @@ install_cnpg_operator() {
     info "✓ Force cleanup completed"
   fi
 
-  # Check if already installed
-  # First check if CRDs exist (most reliable indicator)
-  if kubectl get crd clusters.postgresql.cnpg.io >/dev/null 2>&1; then
-    info "✓ CloudNativePG CRDs already configured"
-
-    # Check if operator is running
-    if kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg >/dev/null 2>&1; then
-      info "CloudNativePG operator already installed and running"
-      warn_cnpg_chart_drift
-      return 0
-    else
-      warn "CloudNativePG CRDs exist but operator deployment not found"
-      warn "This might indicate an incomplete installation"
-    fi
-  fi
-
-  # Additional check for namespace and deployment
-  if kubectl get ns "$CNPG_NAMESPACE" >/dev/null 2>&1 && \
-     kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg >/dev/null 2>&1; then
+  # Already there? The Deployment decides. An upgrade restarts every instance, so the install below
+  # runs only once the API server has said that there is none.
+  local live_operator live_crd
+  live_operator=$(read_live "Deployment ${CNPG_NAMESPACE}/cnpg-cloudnative-pg" \
+    -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg -o name) || exit 1
+  if [[ -n "$live_operator" ]]; then
     info "CloudNativePG operator already installed"
+    warn_cnpg_chart_drift
     return 0
+  fi
+  live_crd=$(read_live "CRD clusters.postgresql.cnpg.io" get crd clusters.postgresql.cnpg.io -o name) || exit 1
+  if [[ -n "$live_crd" ]]; then
+    warn "CloudNativePG CRDs exist but there is no Deployment ${CNPG_NAMESPACE}/cnpg-cloudnative-pg (an incomplete"
+    warn "  installation, or --force-cleanup). Installing the operator restarts the instances of Clusters that exist."
   fi
 
   # Add Helm repo
@@ -2679,39 +2693,46 @@ install_cnpg_operator
 # Recovery and the restore drill: docs/POSTGRES-BACKUP.md.
 wal_archive_enabled() { [[ "$PG_WAL_ARCHIVE" == "minio" ]]; }
 
-# "1.30" from the operator's image (…/cloudnative-pg:1.30.1[@sha256:…]); empty if unknown.
+# "1.30" from the operator's image (…/cloudnative-pg:1.30.1[@sha256:…]); empty if there is no such
+# Deployment or its tag is no version; returns 1 when the read fails.
 cnpg_operator_minor() {
   local image tag
-  image=$(kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
-            -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+  image=$(read_live "the operator's image" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
+            -o jsonpath='{.spec.template.spec.containers[0].image}') || return 1
   tag="${image%%@*}"
   tag="${tag##*:}"
-  [[ "$tag" =~ ^v?([0-9]+)\.([0-9]+) ]] && echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+  if [[ "$tag" =~ ^v?([0-9]+)\.([0-9]+) ]]; then echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"; fi
 }
 
 install_barman_plugin() {
   wal_archive_enabled || return 0
   log "=== Phase 1b: Barman Cloud plugin ==="
 
-  if ! kubectl get crd certificates.cert-manager.io >/dev/null 2>&1; then
+  local cert_manager
+  cert_manager=$(read_live "CRD certificates.cert-manager.io" get crd certificates.cert-manager.io -o name) || exit 1
+  if [[ -z "$cert_manager" ]]; then
     err "cert-manager is not installed; the Barman Cloud plugin needs it for its operator TLS."
     err "Run tools/k3s/identity.sh ${ENV_NAME} first."
     exit 1
   fi
   local minor
-  minor=$(cnpg_operator_minor)
+  minor=$(cnpg_operator_minor) || exit 1
   if [[ -z "$minor" ]]; then
-    warn "Could not read the CloudNativePG operator version; the plugin needs 1.30 or later"
+    warn "No CloudNativePG operator version found in ${CNPG_NAMESPACE}; the plugin needs 1.30 or later"
   elif (( ${minor%%.*} == 1 && ${minor#*.} < 30 )); then
     err "CloudNativePG operator ${minor} is too old for the Barman Cloud plugin (needs 1.30+)."
     err "Upgrade the operator first (see the CNPG_VERSION note above), or unset PG_WAL_ARCHIVE."
     exit 1
   fi
 
-  local live_chart
-  live_chart=$(kubectl -n "$CNPG_NAMESPACE" get deploy plugin-barman-cloud \
-                 -o jsonpath='{.metadata.labels.helm\.sh/chart}' 2>/dev/null || true)
-  if [[ -n "$live_chart" ]]; then
+  # The Deployment decides, not its chart label: one without the label is installed all the same.
+  local live_plugin live_chart
+  live_plugin=$(read_live "Deployment ${CNPG_NAMESPACE}/plugin-barman-cloud" \
+                  -n "$CNPG_NAMESPACE" get deploy plugin-barman-cloud -o name) || exit 1
+  if [[ -n "$live_plugin" ]]; then
+    live_chart=$(read_live "the Barman Cloud plugin's chart label" -n "$CNPG_NAMESPACE" get deploy plugin-barman-cloud \
+                   -o jsonpath='{.metadata.labels.helm\.sh/chart}') || exit 1
+    live_chart="${live_chart:-an unknown chart}"
     info "Barman Cloud plugin already installed (${live_chart})"
     if [[ "$live_chart" != "plugin-barman-cloud-${BARMAN_PLUGIN_CHART_VERSION}" ]]; then
       warn "Barman Cloud plugin runs ${live_chart}; BARMAN_PLUGIN_CHART_VERSION is ${BARMAN_PLUGIN_CHART_VERSION}. Not upgrading it here."
@@ -2741,8 +2762,9 @@ install_barman_plugin() {
 # key in it); otherwise generated, applied, and encrypted into envs/<env>/secrets.sops.
 # The secret key is never printed.
 ensure_backup_s3_secret() {
-  local ns="$NAMESPACE_POSTGRES" secret="$PG_BACKUP_S3_SECRET" f sops_copy=""
-  if kubectl -n "$ns" get secret "$secret" >/dev/null 2>&1; then
+  local ns="$NAMESPACE_POSTGRES" secret="$PG_BACKUP_S3_SECRET" f sops_copy="" live
+  live=$(read_live "Secret ${ns}/${secret}" -n "$ns" get secret "$secret" -o name) || return 1
+  if [[ -n "$live" ]]; then
     info "Backup S3 key: keeping the existing secret ${ns}/${secret}"
     return 0
   fi
@@ -2985,8 +3007,9 @@ pg_readonly_role_json() {
 # SOPS copy when there is one; otherwise generated, applied, and encrypted into
 # envs/<env>/secrets.sops (the plaintext is removed). The value is never printed.
 ensure_pg_readonly_secret() {
-  local ns="$NAMESPACE_POSTGRES" secret="$PG_READONLY_SECRET" f sops_copy=""
-  if kubectl -n "$ns" get secret "$secret" >/dev/null 2>&1; then
+  local ns="$NAMESPACE_POSTGRES" secret="$PG_READONLY_SECRET" f sops_copy="" live
+  live=$(read_live "Secret ${ns}/${secret}" -n "$ns" get secret "$secret" -o name) || return 1
+  if [[ -n "$live" ]]; then
     info "Read-only login: keeping the existing secret ${ns}/${secret}"
     return 0
   fi
@@ -3243,8 +3266,12 @@ create_postgres_cluster() {
   # Create namespace
   kubectl get ns "$NAMESPACE_POSTGRES" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_POSTGRES"
 
-  # Check if cluster already exists
-  if kubectl -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster >/dev/null 2>&1; then
+  # Check if cluster already exists. The manifest below on a running cluster would change its image
+  # and sizes and so restart it.
+  local live_cluster
+  live_cluster=$(read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
+    -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o name) || exit 1
+  if [[ -n "$live_cluster" ]]; then
     info "PostgreSQL cluster already exists"
 
     # Check cluster status
@@ -3254,7 +3281,7 @@ create_postgres_cluster() {
 
     # The image is never changed here: a new imageName restarts the instance. Say so.
     local live_image
-    live_image=$(kubectl -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.imageName}' 2>/dev/null || true)
+    live_image=$(read_live "the image of postgres-cluster" -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.imageName}') || exit 1
     if [[ -n "$live_image" && "$live_image" != "$POSTGRES_IMAGE" ]]; then
       warn "postgres-cluster runs ${live_image}; POSTGRES_IMAGE is ${POSTGRES_IMAGE}. Not changing it here."
       warn "  Back up, then (restarts the instance; same major only, a major upgrade needs its own plan):"
@@ -3264,7 +3291,7 @@ create_postgres_cluster() {
     # instance). Compared as written, so "8" and "8000m" count as different: keep the live
     # patch and env.properties in the same notation.
     local live_sizing want_sizing
-    live_sizing=$(kubectl -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.resources.limits.cpu}/{.spec.resources.limits.memory}/{.spec.postgresql.parameters.shared_buffers}' 2>/dev/null || true)
+    live_sizing=$(read_live "the sizes of postgres-cluster" -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.resources.limits.cpu}/{.spec.resources.limits.memory}/{.spec.postgresql.parameters.shared_buffers}') || exit 1
     want_sizing="${POSTGRES_CPU_LIMIT}/${POSTGRES_MEMORY_LIMIT}/${POSTGRES_SHARED_BUFFERS}"
     if [[ -n "$live_sizing" && "$live_sizing" != "$want_sizing" ]]; then
       warn "postgres-cluster limits cpu/memory/shared_buffers are ${live_sizing}; env.properties says ${want_sizing}. Not changing it here."
