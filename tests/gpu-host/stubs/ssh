@@ -2,8 +2,8 @@
 # Stand-in for ssh in tests/gpu-host/run.sh: no host is contacted. The host is the directory
 # $STUB_HOST (ufw state, see remote/ufw). A connection comes from the LAN (192.0.2.0/24) to
 # 192.0.2.20 or over the tailnet to 100.100.0.2, and gets through only when the host's firewall
-# admits it, so a lockout shows as a lockout. Like UFW, the first rule that matches decides; without
-# one the default does.
+# admits it, so a lockout shows as a lockout. Like UFW, the first rule that matches decides, also a
+# rule that was saved while the firewall was off; without one the default does.
 #   STUB_TAILNET  up (default) | down | hang (login waits, as in Tailscale SSH check mode) | other (another host answers)
 #   STUB_TS_DEV   the address of the host's tailscale0 (default 100.100.0.2; empty: no such interface)
 #   STUB_SSHD_RC  exit code of the sshd hardening script (default 0)
@@ -11,28 +11,49 @@
 set -uo pipefail
 cmd="${*: -1}"; target="${*: -2:1}"; addr="${target#*@}"
 S=${STUB_HOST:?}
-admits() { # admits <interface> <source network, as in a rule>: UFW lets SSH in
-  [[ -e "$S/on" ]] || return 0
-  local line rule action what
-  while IFS= read -r line; do
-    rule=${line%% comment *}; rule=${rule#ufw }; action=${rule%% *}; what=${rule#* }; what=${what#in }
-    case "$what" in
-      22|22/tcp|OpenSSH|"on $1"|"on $1 to any port 22 proto tcp"|"from $2"|"from $2 to any port 22 proto tcp")
-        [[ "$action" == allow || "$action" == limit ]]; return ;;
+holds22() { # holds22 <ports>[/<protocol>]
+  local p; [[ "$1" != */udp ]] || return 1
+  for p in $(tr , ' ' <<<"${1%/tcp}"); do [[ "${p%%:*}" -gt 22 || "${p##*:}" -lt 22 ]] || return 0; done
+  return 1
+}
+matches() { # matches <rule without action> <interface> <networks the client is in>: it concerns SSH from there
+  local n; set -- "$1" "$2" "$3" $1
+  local on=$2 nets=$3; shift 3
+  [[ "$1" != out ]] || return 1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      in|log|log-all) shift ;;
+      on) [[ "$2" == "$on" ]] || return 1; shift 2 ;;
+      from) n=$2; [[ " any $nets " == *" $n "* ]] || return 1; shift 2 ;;
+      proto) [[ "$2" == tcp ]] || return 1; shift 2 ;;
+      to) shift 2 ;;
+      port) holds22 "$2" || return 1; shift 2 ;;
+      ssh|OpenSSH|Admin) shift ;; # Admin: a profile of this host, with 22/tcp
+      [0-9]*) holds22 "$1" || return 1; shift ;;
+      *) return 1 ;;
     esac
+  done
+}
+admits() { # admits <interface> <networks the client is in>: UFW lets SSH in
+  [[ -e "$S/on" ]] || return 0
+  local line rule action
+  while IFS= read -r line; do
+    rule=${line%% comment *}; rule=${rule#ufw }; action=${rule%% *}
+    matches "${rule#* }" "$1" "$2" || continue
+    [[ "$action" == allow || "$action" == limit ]]; return
   done <"$S/rules"
   [[ "$(cat "$S/default")" == allow ]]
 }
 machine=this-host
 case "$addr" in
-  192.0.2.20) admits eth0 192.0.2.0/24 || exit 255 ;;
+  192.0.2.20) admits eth0 "192.0.2.0/24 192.0.2.7 128.0.0.0/1" || exit 255 ;;
   100.100.0.2)
     case "${STUB_TAILNET:-up}" in
       down) exit 255 ;;
       hang) exec /bin/sleep 60 ;;
       other) machine=another-host ;;
     esac
-    admits tailscale0 100.64.0.0/10 || exit 255 ;;
+    admits tailscale0 "100.64.0.0/10 100.100.0.7 0.0.0.0/1" || exit 255 ;;
   *) echo "ssh stub: unexpected address $addr" >&2; exit 255 ;;
 esac
 case "$cmd" in

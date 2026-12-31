@@ -184,10 +184,13 @@ in as, and a firewall of its own: SSH over Tailscale only. A new host has 22/tcp
 interface until the script has logged in over Tailscale from your machine; it then deletes that rule.
 Without that login the rule stays, and the script prints how to close it. It also stays when a deny or
 reject rule in front of the `tailscale0` rule can block SSH there (UFW applies the first match): the
-script names that rule. `UFW_ALLOW_SSH_FROM` in the
-worker's env.properties keeps SSH open to more networks, e.g. the LAN (`192.0.2.0/24`, several
+script names that rule. When UFW is off and a saved deny or reject could block the login in use, the
+script changes no rule, leaves UFW off and stops with the name of the rule; delete it, then re-run.
+SSH is reported closed only when no other allow or limit rule could admit 22/tcp; the rules that may
+(for another interface, a source, an application profile) are named and stay. `UFW_ALLOW_SSH_FROM` in
+the worker's env.properties keeps SSH open to more networks, e.g. the LAN (`192.0.2.0/24`, several
 separated by spaces or commas). A re-run uses `VLAN_IP` when `EXTERNAL_IP` no longer answers; it never
-removes a network you take out of `UFW_ALLOW_SSH_FROM`, so delete that rule on the host.
+removes a network you take out of `UFW_ALLOW_SSH_FROM`: it names that rule, delete it on the host.
 Test without a host: `tests/gpu-host/run.sh`.
 
 #### Kubernetes API audit log

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Stand-in for ufw on the fake host: state in $STUB_HOST (on, default, rules), output in ufw 0.36's
 # format. Every change is logged to $STUB_HOST/events. STUB_UFW_REJECT: a rule text it refuses.
+# As ufw 0.36.2 does: an allow for something that has a deny or reject takes the place of that rule,
+# and addresses are rewritten (here: the host bits of an IPv4 /24, a /32, and one IPv6 spelling).
 set -uo pipefail
 S=${STUB_HOST:?}
 case "$*" in
@@ -19,6 +21,12 @@ case "$*" in
   allow\ *)
     if [[ -n "${STUB_UFW_REJECT:-}" && "$*" == *"$STUB_UFW_REJECT"* ]]; then echo "ERROR: Bad source address" >&2; exit 1; fi
     line="ufw $*"; [[ "$line" == *" comment "* ]] && line="${line%% comment *} comment '${line#* comment }'"
+    line=$(sed -E 's#( from [0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+/24 #\1.0/24 #; s#( from [0-9.]+)/32 #\1 #; s# 2001:DB8:0::1/# 2001:db8::1/#' <<<"$line")
+    what=${line#ufw allow }; what=${what%% comment *}
+    if grep -qE -- "^ufw (deny|reject) " "$S/rules" && L=$line W=$what awk '
+      { r = $0; sub(/ comment .*/, "", r) }
+      r == "ufw deny " ENVIRON["W"] || r == "ufw reject " ENVIRON["W"] { print ENVIRON["L"]; hit = 1; next }
+      { print } END { exit !hit }' "$S/rules" > "$S/rules.new"; then mv "$S/rules.new" "$S/rules"; exit 0; fi
     grep -qxF -- "$line" "$S/rules" || printf '%s\n' "$line" >> "$S/rules" ;;
   *) echo "ufw stub: unexpected: $*" >&2; exit 1 ;;
 esac
