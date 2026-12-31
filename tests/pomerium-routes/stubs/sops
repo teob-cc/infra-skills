@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Stand-in for sops in tests/pomerium-routes/run.sh: nothing is decrypted. `sops -d <file>` logs
+# the call to STUB_LOG and prints <file> as it is (the fixtures under secrets.sops are plain YAML
+# with DUMMY values). STUB_FAIL_SOPS=1: fail like a missing age key, with a DUMMY value on stderr.
+# STUB_FAIL_SOPS_AFTER=N: fail from call N+1 of the log on. STUB_WAIT_AT=sops:<name>: the
+# decrypt of that file says it waits (${STUB_LOG}.waiting) until ${STUB_LOG}.go exists.
+set -uo pipefail
+printf 'sops %s\n' "$*" >> "${STUB_LOG:?}"
+if [[ "${STUB_FAIL_SOPS:-0}" == 1 ]] ||
+   (( $(grep -c '^sops ' "$STUB_LOG") > ${STUB_FAIL_SOPS_AFTER:-1000} )); then
+  echo "stub: Failed to get the data key; near DUMMY-UCE-ROUTE-P-sops-0021" >&2; exit 128
+fi
+[[ "${1:-}" == -d && -f "${2:-}" ]] || { echo "stub sops: only 'sops -d <file>'" >&2; exit 2; }
+if [[ "${STUB_WAIT_AT:-}" == "sops:$(basename "$2")" ]]; then
+  : > "${STUB_LOG}.waiting"
+  for ((i = 0; i < 200; i++)); do [[ -e "${STUB_LOG}.go" ]] && break; sleep 0.1; done
+fi
+cat "$2"

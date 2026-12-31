@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Stand-in for docker, helm, git, npm, node, cargo, sbt, curl and sudo: writes its arguments, one quoted line
+# per call, to $CALLS, the folder it runs in to `cwd` beside it, and what it gets on stdin for a login to
+# $STDIN_LOG. Like the real helm, `lint` and `package` fail where there is no chart and `push` where there
+# is no archive; `package` leaves the archive that the next command looks for, and all three may quote
+# the chart's values, on success too. STUB_HELM_FAIL=<command> makes that one fail with exit code 7;
+# REAL_HELM=<path> runs the real helm for `lint` and `package`.
+name="$(basename "$0")"
+{ printf '%s' "$name"; printf ' %q' "$@"; echo; } >> "$CALLS"
+echo "$name $PWD" >> "${CALLS%/*}/cwd"
+case "$name $*" in
+  *--password-stdin*|"curl "*"-H @-"*) { echo "-- $name"; cat; echo; } >> "$STDIN_LOG" ;;
+esac
+case "$name ${1:-}" in
+  "helm lint"|"helm package")
+    [ -f "$2/Chart.yaml" ] || { echo "Error: Chart.yaml file is missing: $PWD/$2" >&2; exit 1; } ;;
+  "helm push") [ -f "$2" ] || { echo "Error: no such file: $2" >&2; exit 1; } ;;
+esac
+case "$name ${1:-}" in
+  "helm lint"|"helm package") [ -z "${REAL_HELM:-}" ] || exec "$REAL_HELM" "$@"; cat "$2/values.yaml"; cat "$2/values.yaml" >&2 ;;
+  "helm push") cat "$2"; cat "$2" >&2 ;;
+esac
+[ "$name ${1:-}" != "helm ${STUB_HELM_FAIL:-}" ] || exit 7
+case "$name ${1:-}" in
+  "helm package") cat "$2/values.yaml" > "${IMAGE_NAME}-${4}.tgz" ;;
+  "node -v"|"npm -v") echo v0 ;;
+  curl*) printf 200 ;;
+esac

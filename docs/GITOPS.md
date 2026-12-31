@@ -463,6 +463,67 @@ kubectl -n argocd apply -f envs/shared/secrets.plain/github-app-credentials.yaml
 kubectl -n actions-runner-system apply -f envs/shared/secrets.plain/github-app-credentials.yaml
 ```
 
+### Secrets in Pomerium route headers
+
+A header value in `envs/<env>/pomerium-routes.yaml` (`set_request_headers` or
+`set_response_headers`) never holds a secret literally. It references one instead:
+
+```yaml
+    - from: https://app.<base_domain>
+      to: http://app.app.svc.cluster.local:8080
+      set_request_headers:
+        x-pomerium-backend-auth: ${secret:app-backend-auth.yaml:pomerium-route}
+        Authorization: "Bearer ${secret:app-backend-auth.yaml:api-token}"
+```
+
+`${secret:<file>:<key>}` is the key `<key>` of the Secret manifest
+`envs/<env>/secrets.sops/<file>`: `stringData`, or `data` base64-decoded. The key must hold one
+non-empty line. The same manifest, applied with `tools/sops/apply.sh <env> <file>`, gives the backend
+its copy, so both sides read one source. `tools/k3s/apply-pomerium-routes.sh`, `identity.sh` and the
+route helpers (`provision::pomerium_routes_add` and the Grafana route step of `observability.sh`)
+resolve the references with `sops -d` when they push the routes, so a run needs the age key as soon as
+the routes file holds a reference. The file in git keeps the reference.
+
+A resolved value moves through pipes and temp files that are unlinked before anything is written
+to them, so nothing stays on disk when a run is killed. It reaches no command line and no `set -x`
+output. Helm quotes values in its errors, so for the Pomerium release Helm's output is withheld: a
+failure shows the exit status and what kind of failure it was, in fixed text.
+
+These cases fail closed: a routes file that does not parse, a missing file or key, a link out of
+`secrets.sops`, an empty or multi-line value, a decrypt failure, a malformed reference, or one
+outside a header value. So does YAML next to a reference that yq and Helm read differently: a merge
+key (`<<`), which can replace a header that is written out, and an unquoted `yes`, `no`, `on`, `off`,
+`y`, `n` or number with a leading zero (`010`). Write the headers out in each route, and quote such a
+value; plain anchors and aliases are fine, and a file without references is not checked for this. The
+run stops before any write to the Pomerium Secret and before any Helm upgrade or restart of Pomerium;
+other steps of the same script (a namespace, an Ingress, Dex) may
+have run before. The error names the file and key, never the value.
+
+`identity.sh` always upgrades and restarts Pomerium. Only `apply-pomerium-routes.sh` and the route
+helpers skip both when nothing changed. They compare the resolved routes with the live ones, so what
+counts is the content, not the text:
+
+- Equal routes are not applied and Pomerium is not restarted, also when a reference was replaced by
+  another one with the same value. `apply-pomerium-routes.sh` also compares the rest of the live
+  `config.yaml`, the rendered release and the image, and it runs again when the rollout of the live
+  Deployment is not complete.
+- A rotated secret is a difference, although the routes file did not change. The next
+  `tools/k3s/apply-pomerium-routes.sh <env>` applies it, and so does the next run of a route helper.
+- After a change, the Secret `pomerium-config` has the annotation `infra-skills/restart-pending` until
+  the rollout of the restart has finished. An identical rerun after a failed or unfinished restart
+  restarts again, also a route helper that has nothing to change. The bundled chart sets the
+  annotation itself, so that an upgrade interrupted half-way still owes the restart. A copy of the
+  chart in the envs repo needs it too; without it, use `--force` after an interrupted upgrade.
+- When `apply-pomerium-routes.sh` cannot compare, because a call to Helm or `kubectl` fails, it stops
+  before any write. `--force` leaves the comparison out.
+
+Without a routes file, `identity.sh` keeps the routes of the Helm release. When it cannot read the
+release or the Secret, or a route of the release holds an unresolved reference, it stops before any
+write to Pomerium.
+
+`tools/k3s/apply-pomerium-routes.sh <env> --force` upgrades and restarts in any case, for example
+after a change to the Deployment by hand.
+
 ## Authentication Flow
 
 ### GitHub OAuth → Dex → Services

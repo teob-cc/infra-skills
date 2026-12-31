@@ -1,7 +1,8 @@
 # gitleaks: reviewed false positives. Every entry is either a shell variable in a curl -u argument
 # (the credential is read from the operator's secrets file at run time, never written here) or the
 # private-key block in docs/EVALUATOR-KEYS.md, a placeholder with '...paste the full downloaded .pem here...'
-# between BEGIN and END. Fingerprints are exact, so a new finding is still reported.
+# between BEGIN and END, or the Secret manifest of tests/pomerium-routes/fixtures/secrets.sops/, whose
+# values are DUMMY test data (INFRA-263). Fingerprints are exact, so a new finding is still reported.
 #
 # history (git mode):
 6622f44ad97d240a269535beaa2d2795669391f0:tools/doctor.sh:curl-auth-user:374
@@ -32,3 +33,4 @@ tools/provision-hetzner-cloud.sh:curl-auth-user:522
 tools/provision-hetzner-cloud.sh:curl-auth-user:593
 tools/provision-hetzner-baremetal.sh:curl-auth-user:441
 tools/provision-hetzner-baremetal.sh:curl-auth-user:542
+tests/pomerium-routes/fixtures/secrets.sops/uce-backend-auth.yaml:kubernetes-secret-yaml:3

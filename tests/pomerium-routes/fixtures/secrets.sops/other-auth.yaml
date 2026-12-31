@@ -1,0 +1,7 @@
+# DUMMY value for tests/pomerium-routes only: a second secrets file.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: other-auth
+stringData:
+  token: DUMMY-UCE-ROUTE-D-not-a-real-secret-0004

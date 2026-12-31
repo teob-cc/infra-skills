@@ -28,6 +28,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")"/../.. && pwd)"
 # shellcheck disable=SC1091
 source "$REPO_ROOT/tools/provision-common.sh"
+# An INT that reaches only this shell while it waits for a command ends the run too (bash ignores it
+# otherwise and goes on): nothing more is applied after it.
+trap 'exit 130' INT
 ENVS_ROOT=$(provision::envs_root)
 
 # --- Argument parsing ---
@@ -592,12 +595,19 @@ provision_pomerium() {
   #
   # Note: To update routes after initial provisioning, use:
   #   tools/k3s/apply-pomerium-routes.sh <env-name>
-  local routes_values_arg=() live_routes_values=""
+  # routes_source: where provision::pomerium_upgrade takes the routes from. It resolves
+  # ${secret:<file>:<key>} in header values (INFRA-263) before anything is written, withholds Helm's
+  # output, which can quote header values, and leaves no file with one behind.
+  local routes_values_arg=() routes_source="" config_secret
   local env_routes_file="${ENVS_ROOT}/${ENV_NAME}/pomerium-routes.yaml"
   if [[ -f "$env_routes_file" ]]; then
     info "Loading Pomerium routes from: ${env_routes_file}"
-    routes_values_arg+=(--values "$env_routes_file")
-  elif ! kubectl -n "$NAMESPACE_SSO" get secret pomerium-config >/dev/null 2>&1; then
+    routes_source="$env_routes_file"
+  elif ! config_secret=$(kubectl -n "$NAMESPACE_SSO" get secret pomerium-config --ignore-not-found -o name 2>/dev/null); then
+    # Not "absent": the bootstrap routes would replace the live ones.
+    err "Cannot read secret ${NAMESPACE_SSO}/pomerium-config - Pomerium not deployed"
+    return 1
+  elif [[ -z "$config_secret" ]]; then
     info "pomerium-config not found and no env routes file - bootstrapping default identity routes"
     routes_values_arg+=(--set-json 'config.routes=[{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","prefix":"/protected","preserve_host_header":true,"pass_identity_headers":true,"allow_any_authenticated_user":true},{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","prefix":"/public","preserve_host_header":true,"allow_public_unauthenticated_access":true,"pass_identity_headers":true},{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","preserve_host_header":true,"allow_public_unauthenticated_access":true,"pass_identity_headers":true}]')
   else
@@ -606,17 +616,10 @@ provision_pomerium() {
     # old --reuse-values in apply-pomerium-routes.sh), but anything not passed
     # is dropped. Without a routes file that used to include the routes themselves
     # (rendered as `routes: []`) and the MCP settings, despite the message. Carry
-    # the live release's route-level values over; they hold no secrets.
+    # the live release's route-level values over. Their header values can be resolved secrets
+    # (INFRA-263), so they go from Helm to Helm without a file that has a name.
     info "Existing pomerium-config secret detected - preserving the live routes"
-    live_routes_values=$(mktemp -t pomerium-live-routes-XXXX.json)
-    if helm get values pomerium -n "$NAMESPACE_SSO" -o json 2>/dev/null | \
-         jq '{config: (.config // {} | {routes, runtimeFlags, mcpAllowedClientIdDomains} | with_entries(select(.value != null)))}' \
-         > "$live_routes_values" && [[ "$(jq '.config | length' "$live_routes_values")" -gt 0 ]]; then
-      routes_values_arg+=(--values "$live_routes_values")
-    else
-      warn "Could not read the live Pomerium routes from the Helm release; the rendered config keeps none."
-      warn "Restore them with: tools/k3s/apply-pomerium-routes.sh ${ENV_NAME} (after adding ${env_routes_file})"
-    fi
+    routes_source=release
   fi
 
   # Build Helm args to avoid unbound array expansion on older bash
@@ -630,7 +633,7 @@ provision_pomerium() {
     --set config.cookieSecret="${cookie_secret}"
     --set config.sharedSecret="${shared_secret}"
   )
-  if (( ${#routes_values_arg[@]:-0} > 0 )); then
+  if (( ${#routes_values_arg[@]} > 0 )); then
     helm_args+=("${routes_values_arg[@]}")
   fi
   helm_args+=(
@@ -641,19 +644,19 @@ provision_pomerium() {
     --set middleware.create="${create_middleware}"
     --wait --timeout=3m
   )
-  if (( ${#middleware_override_arg[@]:-0} > 0 )); then
+  if (( ${#middleware_override_arg[@]} > 0 )); then
     helm_args+=("${middleware_override_arg[@]}")
   fi
-  local helm_rc=0
-  helm "${helm_args[@]}" || helm_rc=$?
-  [[ -n "${live_routes_values:-}" ]] && rm -f "$live_routes_values"
-  (( helm_rc == 0 )) || return "$helm_rc"
+  if ! provision::pomerium_upgrade always "$routes_source" "$NAMESPACE_SSO" "${helm_args[@]}"; then
+    err "The Pomerium upgrade failed or was not started (see above) - Pomerium not restarted"
+    return 1
+  fi
 
   # Force restart to pick up config changes (Pomerium doesn't auto-reload)
   info "Restarting Pomerium to apply configuration changes..."
-  kubectl -n "$NAMESPACE_SSO" rollout restart deployment pomerium-proxy >/dev/null 2>&1 || true
-  kubectl -n "$NAMESPACE_SSO" rollout status deployment pomerium-proxy --timeout=60s >/dev/null 2>&1 || \
-    warn "Pomerium restart timed out - routes may not be active yet"
+  if ! provision::pomerium_restart "$NAMESPACE_SSO"; then
+    warn "Pomerium restart refused, or not known to have finished - routes may not be active yet; rerun this script or apply-pomerium-routes.sh"
+  fi
 
   info "✓ Pomerium proxy deployed"
   info "  Authenticate host: https://${AUTH_HOST}"
@@ -665,7 +668,7 @@ provision_pomerium() {
   
   # Display configured routes count from secret
   local route_count
-  route_count=$(kubectl -n "$NAMESPACE_SSO" get secret pomerium-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | base64 -d 2>/dev/null | grep -c "^  - from:" || true)
+  route_count=$(provision::pomerium_route_count "$NAMESPACE_SSO")
   info "  Routes configured: ${route_count}"
 }
 
