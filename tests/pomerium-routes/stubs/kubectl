@@ -1,28 +1,58 @@
 #!/usr/bin/env bash
 # Stand-in for kubectl in tests/pomerium-routes/run.sh: no cluster is contacted. Every call is
-# logged to STUB_LOG. The secret pomerium-config is kept in ${STUB_LOG}.secret (its config.yaml):
-# a read returns it (or a canned config when there is none yet), `create secret generic
-# --from-file=config.yaml=<file> --dry-run=client` stages <file>, and `apply -f -` makes the staged
-# one live. Failures to inject (1 = fail):
+# logged to STUB_LOG. The secret pomerium-config is kept in ${STUB_LOG}.secret (its config.yaml), and
+# ${STUB_LOG}.pending exists while it has the annotation infra-skills/restart-pending. A read
+# returns it (or a canned config when there is none yet). `apply -f -` of a Secret manifest on stdin
+# makes that one live, or the file staged by an earlier `create secret generic --from-file`; both log
+# "applied secret pomerium-config". Failures to inject (1 = fail):
 #   STUB_FAIL_SECRET_READ  the read of pomerium-config
-#   STUB_FAIL_APPLY        `apply -f -`
+#   STUB_FAIL_APPLY        `apply -f -` of the Secret
 #   STUB_FAIL_ROLLOUT      `rollout restart`
+#   STUB_FAIL_STATUS       `rollout status` (the timeout)
+#   STUB_FAIL_ANNOTATE     `annotate secret pomerium-config` (without such a Secret it always fails)
+#   STUB_FAIL_LIVE_DEPLOY  the read of the Deployment as JSON, for the comparison
+#   STUB_FAIL_IMAGE        the read of the Deployment's image (jsonpath)
+# STUB_DEPLOY_STATUS: a jq filter over the Deployment that `get deploy pomerium-proxy -o json` prints,
+# for a rollout that is not complete.
 #   STUB_FAIL_GET_DEPLOY   `get deploy` (Forbidden, like a missing RBAC verb)
 #   STUB_FAIL_INGRESS_APPLY  `apply -f -` of anything but the Secret (the Ingress)
 # STUB_NO_DEPLOY=1: no Pomerium deployment exists (`get deploy --ignore-not-found` prints nothing).
+# STUB_NO_SECRET=1: there is no pomerium-config until something writes it.
+# STUB_WAIT_AT=apply: the apply of the Secret says it waits (${STUB_LOG}.waiting) until ${STUB_LOG}.go
+# exists.
 set -uo pipefail
 printf '%s\n' "$*" >> "${STUB_LOG:?}"
 secret="${STUB_LOG}.secret"
 args=" $* "
+live() { # a live config.yaml with settings besides the routes when nothing was written yet
+  if [[ -f "$secret" ]]; then cat "$secret"
+  else printf 'authenticate_service_url: https://auth.example.test\nroutes: []\n'; fi
+}
 case "$args" in
   *" get secret pomerium-config "*)
     [[ "${STUB_FAIL_SECRET_READ:-0}" == 1 ]] && { echo "stub: connection refused" >&2; exit 1; }
-    if [[ -f "$secret" ]]; then
-      base64 < "$secret"
-    else
-      # A live config.yaml with settings besides the routes, base64 like the jsonpath read.
-      printf 'authenticate_service_url: https://auth.example.test\nroutes: []\n' | base64
+    if [[ "${STUB_NO_SECRET:-0}" == 1 && ! -f "$secret" ]]; then
+      [[ "$args" == *" --ignore-not-found "* ]] && exit 0
+      echo 'Error from server (NotFound): secrets "pomerium-config" not found' >&2; exit 1
     fi
+    case "$args" in
+      *" -o name "*) echo secret/pomerium-config ;;
+      *restart-pending*) [[ -e "${STUB_LOG}.pending" ]] && printf true ;;
+      *" -o json "*)
+        pending=false; [[ -e "${STUB_LOG}.pending" ]] && pending=true
+        live | jq -Rs --argjson p "$pending" '{kind: "Secret", metadata: {name: "pomerium-config",
+          annotations: (if $p then {"infra-skills/restart-pending": "true"} else {} end)}, data: {"config.yaml": @base64}}' ;;
+      *) live | base64 ;;
+    esac
+    exit 0 ;;
+  *" annotate secret pomerium-config "*)
+    [[ "${STUB_FAIL_ANNOTATE:-0}" == 1 ]] && { echo "stub: annotate refused" >&2; exit 1; }
+    [[ "${STUB_NO_SECRET:-0}" == 1 && ! -f "$secret" ]] &&
+      { echo 'Error from server (NotFound): secrets "pomerium-config" not found' >&2; exit 1; }
+    case "$args" in
+      *" infra-skills/restart-pending=true "*) : > "${STUB_LOG}.pending" ;;
+      *" infra-skills/restart-pending- "*) rm -f "${STUB_LOG}.pending" ;;
+    esac
     exit 0 ;;
   *" create secret generic "*)
     for a in "$@"; do
@@ -30,15 +60,27 @@ case "$args" in
     done
     printf 'apiVersion: v1\nkind: Secret\n'
     exit 0 ;;
-  *" apply -f - "*|*" apply -f -")
-    cat >/dev/null
-    # Only the Secret's apply (the one a staged config.yaml belongs to) is made to fail, not the
-    # Ingress apply of ensure_grafana_pomerium.
-    if [[ -f "${secret}.staged" ]]; then
+  *" apply -f - ")
+    body=$(cat)
+    # Only the Secret's apply is made to fail with STUB_FAIL_APPLY, not the Ingress apply of
+    # ensure_grafana_pomerium.
+    is_secret=0
+    if [[ -f "${secret}.staged" ]]; then is_secret=1
+    elif printf '%s' "$body" | jq -e '.kind == "Secret" and .metadata.name == "pomerium-config"' >/dev/null 2>&1; then
+      is_secret=1
+      printf '%s' "$body" | jq -j '.data["config.yaml"] | @base64d' > "${secret}.staged"
+    fi
+    if [[ $is_secret == 1 ]]; then
       if [[ "${STUB_FAIL_APPLY:-0}" == 1 ]]; then
         rm -f "${secret}.staged"; echo "stub: apply refused" >&2; exit 1
       fi
+      if [[ "${STUB_WAIT_AT:-}" == apply ]]; then
+        : > "${STUB_LOG}.waiting"
+        for ((i = 0; i < 200; i++)); do [[ -e "${STUB_LOG}.go" ]] && break; sleep 0.1; done
+      fi
       mv "${secret}.staged" "$secret"
+      [[ "$body" == *'"infra-skills/restart-pending":"true"'* ]] && : > "${STUB_LOG}.pending"
+      echo "applied secret pomerium-config" >> "$STUB_LOG"
     elif [[ "${STUB_FAIL_INGRESS_APPLY:-0}" == 1 ]]; then
       echo "stub: admission webhook denied the Ingress" >&2; exit 1
     fi
@@ -46,10 +88,25 @@ case "$args" in
   *" rollout restart "*)
     [[ "${STUB_FAIL_ROLLOUT:-0}" == 1 ]] && { echo "stub: rollout refused" >&2; exit 1; }
     exit 0 ;;
+  *" rollout status "*)
+    [[ "${STUB_FAIL_STATUS:-0}" == 1 ]] && { echo "error: timed out waiting for the condition" >&2; exit 1; }
+    exit 0 ;;
   *" get deploy "*)
     [[ "${STUB_FAIL_GET_DEPLOY:-0}" == 1 ]] && { echo 'Error from server (Forbidden): deployments.apps is forbidden' >&2; exit 1; }
     [[ "${STUB_NO_DEPLOY:-0}" == 1 ]] && exit 0
-    [[ "$args" == *" get deploy pomerium-proxy "* ]] && echo deployment.apps/pomerium-proxy
+    if [[ "$args" == *" get deploy pomerium-proxy "* ]]; then
+      image=$(cat "${STUB_LOG}.image" 2>/dev/null) || image=pomerium/pomerium:before
+      if [[ "$args" == *jsonpath* ]]; then
+        [[ "${STUB_FAIL_IMAGE:-0}" == 1 ]] && { echo "stub: connection refused" >&2; exit 1; }
+        printf '%s' "$image"
+      elif [[ "$args" == *" -o json "* ]]; then
+        [[ "${STUB_FAIL_LIVE_DEPLOY:-0}" == 1 ]] && { echo "stub: connection refused" >&2; exit 1; }
+        jq -n --arg i "$image" '{kind: "Deployment", metadata: {name: "pomerium-proxy", generation: 2},
+          spec: {replicas: 1, template: {spec: {containers: [{name: "pomerium", image: $i}]}}},
+          status: {observedGeneration: 2, replicas: 1, updatedReplicas: 1, availableReplicas: 1}}
+          | '"${STUB_DEPLOY_STATUS:-.}"
+      else echo deployment.apps/pomerium-proxy; fi
+    fi
     exit 0 ;;
   # observability.sh checks its context first (provision::check_context)
   *" config current-context "*|*" config get-contexts "*) echo fake; exit 0 ;;
