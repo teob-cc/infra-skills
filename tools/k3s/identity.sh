@@ -1238,47 +1238,28 @@ fi
 # Validation
 # ============================================================================
 
+# Say how many pods of a namespace have all their containers ready. A pod without containerStatuses,
+# still pending, has none that is ready.
+quick_check_pods() { # NAME NAMESPACE
+  local count
+  count=$(kubectl -n "$2" get pods -o json 2>/dev/null | jq -er '"\([.items[] | select((.status.containerStatuses // []) | length > 0 and all(.ready == true))] | length)/\(.items | length)"' 2>/dev/null) || {
+    warn "  ✗ $1 pods: could not read them (kubectl -n $2 get pods)"
+    return 0
+  }
+  if [[ "$count" == 0/0 ]]; then
+    warn "  ✗ No pods found in namespace $2"
+  elif [[ "${count%/*}" == "${count#*/}" ]]; then
+    info "  ✓ $1 pods Ready: ${count}"
+  else
+    warn "  ✗ $1 pods Ready: ${count}"
+  fi
+}
+
 quick_checks() {
   log "=== Quick checks ==="
 
-  # Check pods in cert-manager namespace
-  if [[ "$SKIP_CERT_MANAGER" != "true" ]]; then
-    if kubectl get ns "$NAMESPACE_CERT_MANAGER" >/dev/null 2>&1; then
-      local total ready all_ready
-      total=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | wc -w | tr -d ' ')
-      if [[ "$total" -gt 0 ]]; then
-        # Count pods where all containers are ready
-        ready=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -o json | \
-          jq -r '[.items[] | ( ( .status.containerStatuses // [] ) | all(.ready == true) )] | map(select(.==true)) | length' 2>/dev/null || echo 0)
-        if [[ "$ready" == "$total" ]]; then
-          info "  ✓ cert-manager pods Ready: ${ready}/${total}"
-        else
-          warn "  ✗ cert-manager pods Ready: ${ready}/${total}"
-        fi
-      else
-        warn "  ✗ No pods found in namespace ${NAMESPACE_CERT_MANAGER}"
-      fi
-    fi
-  fi
-
-  # Check pods in sso namespace
-  if [[ "$SKIP_DEX" != "true" || "$SKIP_POMERIUM" != "true" ]]; then
-    if kubectl get ns "$NAMESPACE_SSO" >/dev/null 2>&1; then
-      local total ready
-      total=$(kubectl -n "$NAMESPACE_SSO" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | wc -w | tr -d ' ')
-      if [[ "$total" -gt 0 ]]; then
-        ready=$(kubectl -n "$NAMESPACE_SSO" get pods -o json | \
-          jq -r '[.items[] | ( ( .status.containerStatuses // [] ) | all(.ready == true) )] | map(select(.==true)) | length' 2>/dev/null || echo 0)
-        if [[ "$ready" == "$total" ]]; then
-          info "  ✓ sso pods Ready: ${ready}/${total}"
-        else
-          warn "  ✗ sso pods Ready: ${ready}/${total}"
-        fi
-      else
-        warn "  ✗ No pods found in namespace ${NAMESPACE_SSO}"
-      fi
-    fi
-  fi
+  [[ "$SKIP_CERT_MANAGER" == "true" ]] || quick_check_pods cert-manager "$NAMESPACE_CERT_MANAGER"
+  [[ "$SKIP_DEX" == "true" && "$SKIP_POMERIUM" == "true" ]] || quick_check_pods sso "$NAMESPACE_SSO"
 
   # Dex OIDC config
   if [[ -n "${DEX_HOST:-}" ]]; then

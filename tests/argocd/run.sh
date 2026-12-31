@@ -9,22 +9,26 @@
 #      error; each object is written at most once per attempt; a change by something else in between
 #      is kept, a Kubernetes Secret it replaced too; a secret that a shell variable cannot hold is
 #      refused, and so is a change that YAML anchors would carry to another client, and a configuration
-#      that loses values when it is read (merge keys, a key given twice, a secret that is not text); Dex is restarted
+#      that loses values when it is read or that Helm reads differently (merge keys, a key given twice, a
+#      secret or a key that is not text, a public that is not true or false); Dex is restarted
 #      exactly when it does not run the configuration that is there, also when that changes or is put
 #      back while the script waits for Dex, and then after a run that ended early too; no secret in
 #      arguments, in the xtrace output, in the message about a failed write or in a file left behind;
 #      when kubectl fails, the messages leave open whether the change was made; a change of the GitHub
-#      orgs takes back the note of what Dex runs;
+#      orgs takes back the note of what Dex runs, and without that note a run with nothing to change
+#      restarts Dex;
 #   2. argocd.sh runs end to end while the old pods are still around; a rollout that never finishes,
 #      a server with zero replicas, a rejected write, or an argocd-secret with another client secret
-#      than Dex, to the byte, fails the run; a Dex that is not ready is only a warning, repeated in the last lines
+#      than Dex, to the byte, fails the run, and so does one that cannot be compared, which is not
+#      called another secret; a Dex that is not ready is only a warning, repeated in the last lines
 #      (also by harbor.sh);
 #   3. the Helm values have no key the chart does not know; the repo server keeps its git settings;
 #      secrets with quotes and backslashes reach the values as they are;
 #   4. lint: no script selects Dex pods by a label the Dex chart does not set; no yq call uses `empty`,
 #      which only jq has;
 #   5. identity.sh counts the ready cert-manager pods as one number, also when none is ready, and does
-#      not call a Dex with zero replicas ready; its wait takes no pod without container statuses for ready.
+#      not call a Dex with zero replicas ready; its wait and its quick checks take no pod without container
+#      statuses for ready, and a failed read is no count.
 # Usage: tests/argocd/run.sh   (needs yq, jq; one check of 4 needs the real helm, skipped without it)
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -181,7 +185,7 @@ check "new client: Secret and ConfigMap written once" \
 echo "-- writes that fail"
 quiet() { # the messages hold no secret of an object that was sent, as it is or in base64
   local s; for s in secret-in-dex $(yq -N 'select(.kind == "Secret") | .data.secret' "$STUB_LOG.applied") "$(dex app .secret)"; do
-    [[ -z "$s" ]] || ! grep -qF -e "$s" -e "$(printf %s "$s" | base64 | tr -d '\n')" -e "$(printf %s "$s" | base64 -d 2>/dev/null || echo "$s")" "$WORK/reg.err" || return 1
+    [[ -z "$s" ]] || ! LC_ALL=C grep -qF -e "$s" -e "$(printf %s "$s" | base64 | tr -d '\n')" -e "$(printf %s "$s" | base64 -d 2>/dev/null || echo "$s")" "$WORK/reg.err" || return 1
   done
 }
 for kind in Secret ConfigMap; do
@@ -306,11 +310,28 @@ not text|secret: false|
 not text|secret: 0123|
 not text|secret: *s|shared: &s 0123\n
 not text|secret: !!binary b2YtYXJnb2Nk|
+not text|secret: yes|
+public is not true or false|secret: of-argocd\n    public: yes|
+public is not true or false|public: on|
+public is not true or false|public: No|
+public is not true or false|public: "true"|
+public is not true or false|public: 1|
+public is not true or false|public: !!bool yes|
+public is not true or false|public: *p|p: &p yes\n
+key that is not plain text|!!binary c2VjcmV0: of-argocd|
+key that is not plain text|!foo secret: of-argocd|
+key that is not plain text|secret: of-argocd\n    1: x|
 T
 for v in '"<<"' "'<<: {secret: x}'" '"0123"' 'a<<b'; do
   n=$((n+1)); fresh "lossy$n"; printf 'issuer: https://x\n# <<: *s\nstaticClients:\n  - id: argocd\n    name: "<<"\n    secret: %s\n' "$v" >"$STUB_STATE/dex-config.yaml"
   want=$(dex argocd .secret)
   check "the text $v is no merge key and no number: runs, the secret stays" bash -c '[[ "$1" == "yes $2" ]]' _ "$(register argocd "$NEW" && in_step argocd && echo yes) $(out)" "$want"
+done
+
+for c in 'public: true|bare' 'public: True|bare' 'public: FALSE|bare' 'public:|bare' 'public: ~|bare' '"name": "yes" # yes|bare' 'name: yes|bare'; do
+  n=$((n+1)); fresh "lossy$n"; printf "issuer: https://x # public: yes\nenablePasswordDB: yes\nstaticPasswords:\n  - email: a@fake.example.com\n    hash: '\$2a\$10\$x'\nstaticClients:\n  - id: bare\n    ${c%%|*}\n  - {\"id\": \"argocd\", !!str secret: 'yes'}\n  - id: 'on'\n    \"secret\": \"off\"\n" >"$STUB_STATE/dex-config.yaml"
+  check "an ordinary configuration with '${c%%|*}': runs, the secrets stay" bash -c '[[ "$1" == "yes yes off" ]]' _ \
+    "$(register argocd "$NEW" && in_step argocd && echo yes) $(out) $(dex on .secret)"
 done
 
 echo "-- secrets that a shell variable cannot hold"
@@ -417,6 +438,23 @@ for c in STUB_NOTE_FAIL=1 STUB_READ_FAIL=deploy; do
   check "dex_set_github_orgs, the note cannot be taken back ($c): nothing changed, says so" bash -c \
     '[[ "$1" == "yes $2" ]] && grep -q "orgs were not changed" "$3"' _ "$(untouched && echo yes) $(note)" "$before" "$WORK/reg.err"
 done
+for c in FAIL_AFTER=ConfigMap LATE_KILL=1; do # ended after the write, before the restart or before the end of the wait
+  github "orgs-cut-$c"; check "dex_set_github_orgs, ended early ($c): an error" bash -c '[[ "$1" == yes ]]' _ "$(export "STUB_$c"; norgs && echo yes)"
+  : >"$STUB_LOG"; : >"$STUB_LOG.applied"; keep
+  check "dex_set_github_orgs, ended early ($c): a re-run restarts Dex, writes nothing else, and notes what it runs" bash -c '[[ "$1" == "yes 1 yes" ]]' _ \
+    "$(orgs && loaded && echo yes) $(restarts) $([[ "$(note)" == "$(openssl dgst -sha256 -r <"$STUB_STATE/dex-config.yaml" | cut -d' ' -f1)" && ! -s "$STUB_LOG.applied" ]] && echo yes)"
+  check "dex_set_github_orgs, ended early ($c): the run after that restarts nothing, no warning" bash -c '[[ "$1" == "yes 1" ]] && ! grep -q "Not noted" "$2"' _ "$(orgs && echo yes) $(restarts)" "$WORK/reg.err"
+done
+same() { github "$1"; yq -i '.connectors[0].config.orgs += {"name": "b"}' "$STUB_STATE/dex-config.yaml"; } # the orgs are right, Dex runs the old ones
+for c in READ_FAIL=deploy RESTART_FAIL=1; do
+  same "orgs-behind-$c"; check "dex_set_github_orgs, nothing to change, $c: an error" bash -c '[[ "$1" == yes ]]' _ "$(export "STUB_$c"; norgs && echo yes)"
+done
+for c in NO_REPLICAS=dex NOTE_FAIL=1 LATE_CHANGE=once; do
+  same "orgs-behind-$c"; check "dex_set_github_orgs, nothing to change, $c: one restart, no note, a warning" bash -c \
+    '[[ "$1" == "yes 1 none" ]] && grep -q "Not noted on Deployment" "$2"' _ "$(export "STUB_$c"; orgs && echo yes) $(restarts) $(note)" "$WORK/reg.err"
+done
+same orgs-behind-nodex; STUB_NO_DEX=1 check "dex_set_github_orgs, nothing to change, no Deployment of Dex: runs" orgs
+check "dex_set_github_orgs, nothing to change, no Deployment of Dex: no warning about its note" bash -c '! grep -q "Not noted" "$1"' _ "$WORK/reg.err"
 github orgs-nodex; STUB_NO_DEX=1 check "dex_set_github_orgs, no Deployment of Dex: runs" orgs
 check "dex_set_github_orgs, no Deployment of Dex: the org is there" test "$(yq '.connectors[0].config.orgs[].name' "$STUB_STATE/dex-config.yaml" | xargs)" = "a b"
 fresh nodeploy; STUB_NO_DEX=1 check "no Deployment of Dex: runs" register app "$NEW"
@@ -546,6 +584,15 @@ for c in "other|other" "none|" "newline|secret-in-dex"$'\n'; do
   check "argocd-secret has another secret than Dex (${c%%|*}): exits non-zero" bash -c \
     '[[ "$1" != 0 ]] && ! grep -q "validations passed" "$2"' _ "$(cat "$WORK/$tag.rc")" "$WORK/$tag.out"
 done
+for c in argocd end; do
+  fresh "nocompare-$c"; STUB_READ_FAIL=$c argocd "nocompare-$c"
+  check "the client secret of Argo CD or Dex cannot be read ($c): exits non-zero, says that, and not that it is another" bash -c \
+    '[[ "$1" != 0 ]] && grep -q "Could not compare argocd-secret" "$2" && ! grep -qE "SSO login fails|validations passed" "$2"' _ "$(cat "$WORK/nocompare-$c.rc")" "$WORK/nocompare-$c.out"
+done
+fresh enddrop; STUB_END_DROP=1 argocd enddrop
+check "Dex has no client argocd any more: exits non-zero, says that SSO login fails" bash -c \
+  '[[ "$1" != 0 ]] && grep -q "SSO login fails" "$2" && ! grep -q "Could not compare" "$2"' _ "$(cat "$WORK/enddrop.rc")" "$WORK/enddrop.out"
+check "another secret or none is still called that" bash -c 'grep -q "SSO login fails" "$1" && grep -q "SSO login fails" "$2"' _ "$WORK/oidc-other.out" "$WORK/oidc-none.out"
 fresh xtrace; bash -x "$REPO/tools/k3s/argocd.sh" fake >"$WORK/xtrace.out" 2>&1 </dev/null || true
 check "bash -x: runs to the end, without the client secret in the output" bash -c \
   'grep -q "All validations passed" "$1" && ! grep -qF -e secret-in-dex -e "$2" "$1"' _ "$WORK/xtrace.out" "$(printf secret-in-dex | base64)"
@@ -658,6 +705,26 @@ check "wait_until_ready: all containers ready" waits '[[true], [true, true]]' '[
 for p in '[[true], null]' '[null]' '[[true], []]' '[[true, false]]' '[]'; do
   check "wait_until_ready: cert-manager pods $p are not ready" notyet "$p" '[[true]]'
   check "wait_until_ready: sso pods $p are not ready" notyet '[[true]]' "$p"
+done
+sed -n '/^quick_check_pods() {/,/^}/p; /^quick_checks() {/,/^}/p' "$REPO/tools/k3s/identity.sh" >"$WORK/quick.sh"
+quick() { # quick <sso pods, as for waits> [exit code of kubectl]: what quick_checks says of the sso pods
+  SSO=$1 READ_RC=${2:-0} bash -euo pipefail -c '
+    info() { echo "$*"; }; warn() { echo "$*"; }; log() { :; }
+    kubectl() { case "$*" in
+      "get ns "*) return 0 ;;
+      *metadata.name*) jq -r "map(\"pod\") | join(\" \")" <<<"$SSO" ;;
+      *"-o json") jq "{items: map({status: (if . == null then {phase: \"Pending\"} else {containerStatuses: map({ready: .})} end)})}" <<<"$SSO" ;; esac; return "$READ_RC"; }
+    source "$1"
+    NAMESPACE_SSO=sso SKIP_CERT_MANAGER=true SKIP_DEX=false SKIP_POMERIUM=false DEX_HOST=""
+    quick_checks; echo went-on' _ "$WORK/quick.sh" 2>&1
+}
+for c in '[[true], [true, true]]|✓ sso pods Ready: 2/2' '[[true], null]|✗ sso pods Ready: 1/2' '[null]|✗ sso pods Ready: 0/1' '[[true], []]|✗ sso pods Ready: 1/2' \
+  '[[true, false]]|✗ sso pods Ready: 0/1' '[]|✗ No pods found in namespace sso'; do
+  check "quick_checks: pods ${c%%|*}: '${c#*|}'" test "$(quick "${c%%|*}")" = "  ${c#*|}"$'\n'went-on
+done
+for p in '[[true]]' '[]'; do
+  check "quick_checks: a read that prints $p and then fails: no count, no tick, and the run goes on" bash -c \
+    '[[ "$1" == *"could not read them"*went-on && "$1" != *✓* && "$1" != */* && "$1" != *"No pods"* ]]' _ "$(quick "$p" 1)"
 done
 
 echo

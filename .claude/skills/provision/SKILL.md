@@ -186,6 +186,8 @@ Without that login the rule stays, and the script prints how to close it. It als
 reject rule in front of the `tailscale0` rule can block SSH there (UFW applies the first match): the
 script names that rule. When UFW is off and a saved deny or reject could block the login in use, the
 script changes no rule, leaves UFW off and stops with the name of the rule; delete it, then re-run.
+The rules are all about port 22: when your login reaches the host on another port, or the script cannot
+tell on which one, it stops before any rule is changed (`--skip-ufw` leaves the firewall to you).
 SSH is reported closed only when no other allow or limit rule could admit 22/tcp; the rules that may
 (for another interface, a source, an application profile) are named and stay. `UFW_ALLOW_SSH_FROM` in
 the worker's env.properties keeps SSH open to more networks, e.g. the LAN (`192.0.2.0/24`, several

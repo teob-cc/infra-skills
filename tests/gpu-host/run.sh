@@ -18,7 +18,12 @@
 #      ufw lists that rule behind an allow: it may be one for IPv6 that really comes first, and the
 #      allow of a profile such as OpenSSH may be for another port;
 #   6. --nvidia-driver reaches the script sent to the host; a value that is no driver branch is refused;
-#   7. a tool that fails, here or on the host, is not taken for an answer.
+#   7. a tool that fails, here or on the host, is not taken for an answer;
+#   8. a login that does not come in on port 22 of the host, or not known where, stops the run before
+#      anything is changed, but not with --skip-ufw; Tailscale SSH, which does not say, is known by its
+#      process; a login is over the tailnet when it comes in on the address of tailscale0, whatever the
+#      network; a login that the SSH configuration sends elsewhere proves nothing about Tailscale; the
+#      host's name and addresses come from env.properties only.
 # Usage: tests/gpu-host/run.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -27,7 +32,7 @@ SCRIPT="$REPO/tools/provision-gpu-host.sh"
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/home"
 export HOME="$WORK/home" PATH="$HERE/stubs:$PATH" KUBECONFIG=/dev/null
-unset TAILSCALE_TAG UFW_ALLOW_SSH_FROM VLAN_IP TS_IP
+unset TAILSCALE_TAG UFW_ALLOW_SSH_FROM EXTERNAL_IP VLAN_IP MASTER_VLAN_IP TS_IP
 fails=0
 check() { local name=$1; shift; if "$@" >/dev/null 2>&1; then echo "ok    $name"; else echo "FAIL  $name"; fails=$((fails+1)); fi; }
 hasnt() { ! grep -qE -- "$1" "$2"; }
@@ -300,6 +305,56 @@ for c in "mktemp|" "awk|tailscale0" "cat|$WORK/late/file"; do # here, on the ope
   check "$tool fails after it has printed the right text: no proof of a login, the open rule stays" bash -c \
     '[[ $1 == 0 ]] && grep -qE "$2" "$3" && grep -q "not confirmed" "$4"' _ "$(rc "late-$tool")" "$OPEN" "$STUB_HOST/rules" "$WORK/late-$tool.out"
 done
+
+echo "== 8. which host, port and interface"
+PORT22="Let sshd listen on 22"
+stopped() { # stopped <tag> <text>: the run ended before any change, and says so and what to do
+  [[ "$(rc "$1")" != 0 && ! -s "$STUB_HOST/events" && ! -s "$STUB_HOST/rules" && ! -e "$STUB_HOST/on" ]] &&
+    grep -qF -- "$2" "$WORK/$1.out" && grep -qF "$PORT22" "$WORK/$1.out" && grep -q -- "--skip-ufw" "$WORK/$1.out"
+}
+fresh port; STUB_PORT=2222 run port
+check "the login comes in on port 2222: stops before any change, says which port and what to do" stopped port "on port 2222, not 22"
+fresh portskip; STUB_PORT=2222 run portskip --skip-ufw
+check "port 2222 with --skip-ufw: runs, no ufw call" bash -c '[[ $1 == 0 ]] && ! grep -q "^ufw" "$2"' _ "$(rc portskip)" "$STUB_HOST/events"
+for c in "" "198.51.100.7 50000 192.0.2.20" "198.51.100.7 50000 192.0.2.20 22 x" "198.51.100.7 22 192.0.2.20 022" "22" "a b c 22" "tailscaled 22" \
+  "198.51.100.7 50000 192.0.2.20;id 22" "198.51.100.7 50000 192.0.2.20 22"$'\n'"198.51.100.7 50000 192.0.2.20 22"; do
+  n=$((n+1)); fresh "conn$n"; STUB_CONN=$c run "conn$n"
+  check "SSH_CONNECTION is '${c//$'\n'/ / }': stops before any change" stopped "conn$n" "the firewall"
+done
+fresh connfail; STUB_CONN_FAIL=1 run connfail
+check "the read of SSH_CONNECTION gives the right answer and fails: stops before any change" stopped connfail "Could not tell on which port"
+fresh scope 'EXTERNAL_IP=2001:db8::20'; STUB_CONN='fe80::7%eth0 50000 fe80::20%eth0 22' run scope
+check "a link-local IPv6 login: runs" test "$(rc scope)" = 0
+fresh tsssh; running "$TS"; STUB_TS_SSH=1 run tsssh
+check "closed host behind Tailscale SSH: a re-run works, stays closed" bash -c \
+  '[[ $1 == 0 ]] && ! grep -qE "$2" "$3" && ssh stub@100.100.0.2 true && grep -q "no longer opens" "$4"' _ "$(rc tsssh)" "$OPEN" "$STUB_HOST/rules" "$WORK/tsssh.out"
+fresh tssshnew; STUB_TS_SSH=1 run tssshnew
+check "new host, Tailscale SSH proves the login: closed" bash -c '[[ $1 == 0 ]] && ! grep -qE "$2" "$3"' _ "$(rc tssshnew)" "$OPEN" "$STUB_HOST/rules"
+for r in "ufw deny in on eth0" "ufw deny from 100.64.0.0/10"; do
+  n=$((n+1)); fresh "cgnat$n" 'EXTERNAL_IP=100.80.0.20'; saved "$r"; STUB_LAN=100.80.0.20 run "cgnat$n"
+  check "saved '$r', login over a LAN that uses 100.64.0.0/10: the firewall stays off, the rule is named, still reachable" bash -c \
+    '[[ "$1" == yes ]] && STUB_LAN=100.80.0.20 ssh stub@100.80.0.20 true' _ "$(stays_off "cgnat$n" "$r" && echo yes)"
+done
+n=$((n+1)); fresh "cgnat$n" 'EXTERNAL_IP=100.100.0.2'; saved "ufw deny in on eth0"; STUB_TS_DEV="" run "cgnat$n"
+check "the address of tailscale0 cannot be told: the strict check" stays_off "cgnat$n" "ufw deny in on eth0"
+fresh redirected; STUB_TS_TO=192.0.2.20 run redirected
+check "a login to the Tailscale address ends on the LAN address: no proof, the open rule stays" bash -c \
+  '[[ $1 == 0 ]] && grep -qE "$2" "$3" && grep -q "not confirmed" "$4" && ssh stub@192.0.2.20 true' _ "$(rc redirected)" "$OPEN" "$STUB_HOST/rules" "$WORK/redirected.out"
+fresh tsport; STUB_TS_PORT=2222 run tsport
+check "a login to the Tailscale address comes in on port 2222: no proof, the open rule stays" bash -c \
+  '[[ $1 == 0 ]] && grep -qE "$2" "$3" && grep -q "not confirmed" "$4"' _ "$(rc tsport)" "$OPEN" "$STUB_HOST/rules" "$WORK/tsport.out"
+envfile() { printf '%s\n' "$@" >"$INFRA_ENVS_ROOT/fake/gpu-worker/env.properties"; } # the whole file
+fresh noext; envfile HOSTNAME=gpu-worker.fake.example.com TAILSCALE_TAG=tag:gpu-worker
+EXTERNAL_IP=192.0.2.20 VLAN_IP=100.100.0.2 run noext
+check "EXTERNAL_IP only in the shell: stops, no login, names the file" bash -c \
+  '[[ $1 != 0 && ! -s "$2/events" ]] && grep -q "EXTERNAL_IP is not set in .*gpu-worker/env.properties" "$3"' _ "$(rc noext)" "$STUB_HOST" "$WORK/noext.out"
+fresh novlan; running "$TS"; envfile HOSTNAME=gpu-worker.fake.example.com EXTERNAL_IP=192.0.2.20 TAILSCALE_TAG=tag:gpu-worker
+VLAN_IP=100.100.0.2 run novlan
+check "VLAN_IP only in the shell: not used, no login" bash -c \
+  '[[ $1 != 0 && ! -s "$2/events" ]] && ! grep -q "100.100.0.2" "$3" && grep -q "Cannot SSH to stub@192.0.2.20" "$3"' _ "$(rc novlan)" "$STUB_HOST" "$WORK/novlan.out"
+fresh noname; envfile EXTERNAL_IP=192.0.2.20 TAILSCALE_TAG=tag:gpu-worker; HOSTNAME=operator.example.com run noname
+check "HOSTNAME only in the shell: stops, names the file" bash -c \
+  '[[ $1 != 0 && ! -s "$2/events" ]] && grep -q "HOSTNAME is not set in .*gpu-worker/env.properties" "$3"' _ "$(rc noname)" "$STUB_HOST" "$WORK/noname.out"
 
 echo
 if (( fails )); then echo "$fails check(s) failed" >&2; exit 1; fi

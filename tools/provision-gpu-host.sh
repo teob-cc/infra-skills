@@ -9,7 +9,7 @@ set -euo pipefail
 #   e.g.: provision-gpu-host.sh <env> gpu-worker --ssh-user <user>
 #
 # Reads env.properties from envs/<env>/<worker-name>/env.properties
-# Expects: EXTERNAL_IP (reachable SSH address before Tailscale is up)
+# Expects: HOSTNAME, EXTERNAL_IP (reachable SSH address before Tailscale is up)
 # Optional: VLAN_IP (the Tailscale address; used for SSH when EXTERNAL_IP does not answer)
 #           UFW_ALLOW_SSH_FROM (networks that may reach 22/tcp besides the tailnet, e.g. the LAN:
 #           "192.0.2.0/24", several separated by spaces or commas; default: none)
@@ -17,6 +17,8 @@ set -euo pipefail
 # SSH access: in the end 22/tcp is open on tailscale0 only, plus UFW_ALLOW_SSH_FROM. A host that is
 # reached for the first time has it open on every interface until this machine has logged in over
 # Tailscale; without that proof the open rule stays and the script prints how to close it.
+# All rules here are about port 22: when the login did not come in on it, the script stops before it
+# changes anything (--skip-ufw goes on without the firewall).
 # A UFW that is off with a saved rule that could block this login is not switched on: the script
 # stops and names the rule. A rule of the operator's own that may still open SSH is named, not deleted.
 # sshd takes keys only (provision::sshd_hardening_script).
@@ -61,6 +63,7 @@ Flags:
   --skip-nvidia         Skip NVIDIA driver + CUDA installation
   --skip-docker         Skip Docker CE installation
   --skip-ufw            Skip UFW firewall setup (SSH stays reachable as it is)
+                        Needed when SSH does not reach the host on its port 22
   --skip-tailscale      Skip Tailscale installation
   --debug               Enable debug output
   -h, --help            Show this help
@@ -117,11 +120,17 @@ if [[ ! -f "$ENV_FILE" ]]; then
   err "Environment file not found: ${ENV_FILE}"
   exit 1
 fi
-# The tailnet tag and the SSH networks come from this file only, never from the operator's shell;
-# the Tailscale address comes from the host.
-unset TAILSCALE_TAG UFW_ALLOW_SSH_FROM TS_IP
+# The host, the tailnet tag and the SSH networks come from this file only, never from the operator's
+# shell, where bash itself sets HOSTNAME; the Tailscale address comes from the host.
+unset HOSTNAME EXTERNAL_IP VLAN_IP MASTER_VLAN_IP TAILSCALE_TAG UFW_ALLOW_SSH_FROM TS_IP
 # shellcheck disable=SC1090
 source "$ENV_FILE"
+for name in HOSTNAME EXTERNAL_IP; do
+  if [[ -z "${!name:-}" ]]; then
+    err "${name} is not set in ${ENV_FILE}"
+    exit 1
+  fi
+done
 ENV_NAME="$ENV_ARG"
 export ENV_NAME
 
@@ -199,6 +208,59 @@ if ! ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "true" 2>/dev/null; then
   exit 1
 fi
 ok "SSH connectivity verified"
+
+# --- How the login reaches the host ---
+# Run on the host as the login user (sudo can drop the variable), prints SSH_CONNECTION: "<client
+# address> <port> <own address> <port>". Tailscale SSH runs a command through `su -l`, which drops the
+# variable; such a login, which is to port 22 of the tailnet address, has tailscaled among its parent
+# processes and prints "tailscaled". Prints nothing when neither is there.
+# shellcheck disable=SC2016  # expanded on the host
+LOGIN_PATH_CMD='sh -c '\''if [ -n "$SSH_CONNECTION" ]; then echo "$SSH_CONNECTION"; exit; fi
+p=$$
+while [ "${p:-0}" -gt 1 ]; do
+  name=""; parent=""
+  while read -r k v; do case $k in Name:) name=$v ;; PPid:) parent=$v ;; esac; done <"/proc/$p/status"
+  if [ "$name" = tailscaled ]; then echo tailscaled; exit; fi
+  p=$parent
+done'\'''
+
+# login_port_22 <output of LOGIN_PATH_CMD>: the login came in on port 22. Sets login_addr to the host's
+# own address of this login, empty when that is not known (Tailscale SSH). Any other text fails.
+login_port_22() {
+  login_addr=""
+  [[ "$1" != tailscaled ]] || return 0
+  [[ "$1" =~ ^[0-9a-fA-F.:]+(%[^\ ]+)?\ [0-9]+\ ([0-9a-fA-F.:]+)(%[^\ ]+)?\ 22$ ]] || return 1
+  login_addr="${BASH_REMATCH[2]}"
+}
+
+# The IPv4 address of the host's own tailscale0 interface; fails when there is none, or more than one.
+tailscale0_ip() {
+  local out ip
+  out=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "ip -4 -o addr show dev tailscale0 2>/dev/null") || return 1
+  ip=$(awk '$2 == "tailscale0" && $3 == "inet" {sub("/.*", "", $4); print $4}' <<<"$out") || return 1
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  printf '%s\n' "$ip"
+}
+
+# The firewall rules below are about port 22, so a login that comes in elsewhere would be shut out.
+over_tailnet=false
+if ! $SKIP_UFW; then
+  # shellcheck disable=SC2029  # one text, expanded on the host
+  login_path=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "$LOGIN_PATH_CMD" 2>/dev/null) || login_path=""
+  if ! login_port_22 "$login_path"; then
+    if [[ "$login_path" =~ ^[^\ ]+\ [0-9]+\ [^\ ]+\ ([0-9]+)$ ]]; then
+      err "This login reaches the host on port ${BASH_REMATCH[1]}, not 22: the firewall would shut it out. Nothing was changed."
+    else
+      err "Could not tell on which port of the host this login comes in, so the firewall could shut it out. Nothing was changed."
+    fi
+    err "  Let sshd listen on 22 and log in there (check Port for this host: ssh -G ${SSH_TARGET}),"
+    err "  or leave the firewall alone with --skip-ufw. Then re-run."
+    exit 1
+  fi
+  # Over the tailnet: the host's address of this login is the one on tailscale0. An address in
+  # 100.64.0.0/10 alone does not say so, other networks use that range too. Not known: not over it.
+  if [[ -n "$login_addr" ]] && ts_addr=$(tailscale0_ip) && [[ "$login_addr" == "$ts_addr" ]]; then over_tailnet=true; fi
+fi
 
 # --- Step 1: NVIDIA driver + CUDA ---
 if ! $SKIP_NVIDIA; then
@@ -350,11 +412,6 @@ SCRIPT
 #
 # Prints the script; fails when a part of it could not be printed.
 ufw_script() {
-  local over_tailnet=false
-  # A login to a tailnet address (100.64.0.0/10) comes in on tailscale0; any other can come from anywhere.
-  if [[ "$SSH_HOST" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+$ ]]; then
-    over_tailnet=true
-  fi
   printf "ssh_from='%s'\nover_tailnet=%s\n" "${SSH_FROM[*]:-}" "$over_tailnet" && ufw_rule_functions && cat <<'SCRIPT'
 set -euo pipefail
 export LC_ALL=C
@@ -505,14 +562,15 @@ else
   warn "sshd still accepts what it accepted before (see the message above); fix that and re-run"
 fi
 
-# Log in over Tailscale from this machine, as the operator would, and print the host's machine id.
+# Log in over Tailscale from this machine, as the operator would, and print how that login reached the
+# host (LOGIN_PATH_CMD) and, on the next line, its machine id.
 # Bounded: Tailscale SSH in check mode waits for a browser login, and macOS has no timeout(1).
 # A connection of its own (no multiplexing), so an open session cannot stand in for it.
 ssh_over_tailscale() {
   local out pid waited=0 rc=0
   out=$(mktemp) || return 1
   ssh "${SSH_OPTS[@]}" -o ControlMaster=no -o ControlPath=none "${SSH_USER}@${TS_IP}" \
-    "sudo -n cat /etc/machine-id" </dev/null >"$out" 2>/dev/null &
+    "${LOGIN_PATH_CMD}; sudo -n cat /etc/machine-id" </dev/null >"$out" 2>/dev/null &
   pid=$!
   while kill -0 "$pid" 2>/dev/null; do
     if (( waited >= 20 )); then kill "$pid" 2>/dev/null || true; break; fi
@@ -524,24 +582,18 @@ ssh_over_tailscale() {
   return "$rc"
 }
 
-# The IPv4 address of the host's own tailscale0 interface; fails when there is none, or more than one.
-tailscale0_ip() {
-  local out ip
-  out=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "ip -4 -o addr show dev tailscale0 2>/dev/null") || return 1
-  ip=$(awk '$2 == "tailscale0" && $3 == "inet" {sub("/.*", "", $4); print $4}' <<<"$out") || return 1
-  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
-  printf '%s\n' "$ip"
-}
-
 # The host behind TS_IP must be this one: compare its machine id with the one seen on the
-# connection used so far. Three tries, a tailnet path can take a moment after the join.
+# connection used so far. The operator's SSH configuration can send a login to TS_IP elsewhere, to the
+# LAN address of the same host for one, so it must have come in on port 22 of TS_IP. Three tries, a
+# tailnet path can take a moment after the join.
 tailscale_ssh_works() {
-  local want got _
+  local want got login_addr _
   [[ -n "$TS_IP" ]] || return 1
   want=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo -n cat /etc/machine-id" 2>/dev/null) || return 1
   [[ -n "$want" ]] || return 1
   for _ in 1 2 3; do
-    if got=$(ssh_over_tailscale) && [[ "$got" == "$want" ]]; then return 0; fi
+    if got=$(ssh_over_tailscale) && [[ "${got#*$'\n'}" == "$want" ]] && login_port_22 "${got%%$'\n'*}" &&
+      [[ -z "$login_addr" || "$login_addr" == "$TS_IP" ]]; then return 0; fi
     sleep 3
   done
   return 1

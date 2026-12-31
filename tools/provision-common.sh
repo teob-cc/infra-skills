@@ -946,13 +946,15 @@ provision::dex_register_client() {
 }
 
 # Print the secret that the live Dex configuration holds for a client, in base64: $( ) would drop a
-# trailing newline of the value itself. Fails when there is none. The caller keeps xtrace off.
+# trailing newline of the value itself. Returns 4 when the configuration was read and has none, 1 when
+# it could not be read. The caller keeps xtrace off.
 # Usage: provision::dex_client_secret_b64 CLIENT_ID [NAMESPACE_SSO]
 provision::dex_client_secret_b64() { provision::without_xtrace provision::_dex_client_secret_b64 "$1" "${2:-sso}"; }
 provision::_dex_client_secret_b64() {
   local doc
-  doc=$(provision::_dex_config "$2") || return 1
-  printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_client "$1" | jq -er 'select(length == 1) | .[0].secret // "" | select(. != "") | tostring | @base64'
+  doc=$(provision::_dex_config "$2") && doc=$(printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_client "$1") || return 1
+  # jq -e: 4 when nothing came out.
+  printf '%s\n' "$doc" | jq -er 'select(length == 1) | .[0].secret // "" | select(. != "") | tostring | @base64'
 }
 
 # stdin: a Dex configuration. True when it is one: a single map with an issuer, and staticClients,
@@ -964,14 +966,19 @@ provision::_dex_config_valid() {
 }
 
 # stdin: a Dex configuration. Counts what it would lose or change unseen when it is read as JSON, as
-# "<merge keys> <maps with a key twice> <client ids and secrets that are not text>": yq leaves out what
-# a merge key (<<) brings in, of a key given twice only the last value counts, and 0123 without quotes
-# becomes 123. An alias (*name) of a value is read as that value.
+# "<merge keys> <maps with a key twice> <client ids and secrets that are not text> <public values that
+# are not true or false> <keys that are not text>": yq leaves out what a merge key (<<) brings in, of a
+# key given twice only the last value counts, and 0123 without quotes becomes 123. Dex and Helm read
+# YAML 1.1, where yes, no, on, off, y and n without quotes are booleans; for yq they are text. A key
+# with a tag (!!binary c2VjcmV0 is "secret") is not seen under its name. An alias (*name) of a value is
+# read as that value.
 provision::_dex_config_lossy() {
-  yq eval '[
+  yq eval '"^([yY]|yes|Yes|YES|on|On|ON|[nN]|no|No|NO|off|Off|OFF)$" as $bool11 | [
     ([.. | select(kind == "map") | keys | .[] | select(. == "<<")] | length),
     ([.. | select(kind == "map") | keys | select(length != (unique | length))] | length),
-    ([explode(.) | .staticClients[] | (.id, .secret) | select(tag != "!!str" and tag != "!!null")] | length)
+    ([explode(.) | .staticClients[] | (.id, .secret) | select((tag != "!!str" and tag != "!!null") or (style == "" and (tostring | test($bool11))))] | length),
+    ([explode(.) | .staticClients[] | .public | select(tag != "!!null" and (tag != "!!bool" or (tostring | test("^(true|True|TRUE|false|False|FALSE)$") | not)))] | length),
+    ([.. | select(kind == "map") | keys | .[] | select(tag != "!!str")] | length)
   ] | join(" ")' - 2>/dev/null
 }
 
@@ -1030,15 +1037,17 @@ provision::_dex_config() {
   case "$lossy" in
     [1-9]*) why="a YAML merge key (<<)" ;;
     "0 "[1-9]*) why="a map with the same key twice" ;;
-    "0 0 "[1-9]*) why="a client whose id or secret is not text, such as a number without quotes" ;;
+    "0 0 "[1-9]*) why="a client whose id or secret is not text, such as a number or yes without quotes" ;;
+    "0 0 0 "[1-9]*) why="a client whose public is not true or false" ;;
+    "0 0 0 0 "[1-9]*) why="a key that is not plain text, such as a number or one with a tag (!!binary)" ;;
   esac
   if [[ -n "$why" ]]; then
     provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' has ${why}: a client secret could get lost, so this stops here"
-    provision::error "  Write the values out where they are used, each key once, an id or a secret in quotes:"
+    provision::error "  Write the values out where they are used, each key once, an id or a secret in quotes, public as true or false:"
     provision::error "    kubectl -n ${namespace_sso} edit configmap dex-config"
     return 1
   fi
-  if [[ "$lossy" != "0 0 0" ]] || ! printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_config_valid; then
+  if [[ "$lossy" != "0 0 0 0 0" ]] || ! printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_config_valid; then
     provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' holds no usable Dex configuration"
     provision::error "  (config.yaml must be a map with an issuer; staticClients, if set, a list)"
     provision::error "  Look at it:  kubectl -n ${namespace_sso} get configmap dex-config -o yaml"
@@ -1361,6 +1370,24 @@ provision::_dex_load() { # NAMESPACE_SSO HASH_OF_THE_CONFIGURATION HASH_DEX_RUNS
   fi
 }
 
+# Restart Dex when its note does not say that it runs the configuration that is there now, and note it.
+# The caller keeps xtrace off.
+provision::_dex_catch_up() { # NAMESPACE_SSO
+  local loaded hash dex_started=false # dex_started: set by _dex_load
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends the function
+  loaded=$(provision::_dex_loaded_hash "$1") && hash=$(provision::_dex_config_now_hash "$1") || return 1
+  [[ "$loaded" != "$hash" && "$loaded" != no-deployment ]] || return 0
+  provision::_dex_load "$1" "$hash" "$loaded" || return 1
+  # Without a note, also when something else changed the configuration during the wait, the next run restarts Dex.
+  if ! { [[ "$dex_started" == true && "$(provision::_dex_config_now_hash "$1")" == "$hash" ]] && provision::_dex_note_hash "$1" "$hash"; }; then
+    provision::warn "Not noted on Deployment 'dex' which configuration it runs; the next run restarts Dex once more"
+  fi
+}
+provision::_dex_config_now_hash() { # NAMESPACE_SSO
+  local doc
+  doc=$(provision::_dex_config "$1") && printf '%s\n' "$doc" | provision::_dex_config_hash
+}
+
 # For the last lines of a script that registered a client and found Dex not ready at its end.
 # Usage: provision::warn_dex_not_ready [NAMESPACE_SSO]
 provision::warn_dex_not_ready() {
@@ -1373,8 +1400,11 @@ provision::warn_dex_not_ready() {
 # groups for Pomerium policies): the environment's own org plus DEX_GITHUB_EXTRA_ORGS, e.g. when
 # another org's apps move into this environment and keep their group policies. Adds missing orgs
 # AND removes ones no longer listed, so dropping an org from env.properties takes effect on the
-# next identity.sh run. Restarts Dex only on a change. The ConfigMap is edited in place because
-# identity.sh never reinstalls an existing Dex (the static clients live only there).
+# next identity.sh run. Restarts Dex on a change. Without one, restarts it only when its note does not
+# say that it runs the configuration that is there: a run that ended between the write and the restart
+# leaves that, and so does every change here, because it takes the note back and writes no new one. The
+# ConfigMap is edited in place because identity.sh never reinstalls an existing Dex (the static clients
+# live only there).
 # Usage: provision::dex_set_github_orgs NAMESPACE_SSO ORG [ORG...]   (the first ORG is the own org)
 provision::dex_set_github_orgs() {
   local namespace_sso="$1"; shift
@@ -1387,7 +1417,8 @@ provision::dex_set_github_orgs() {
   if [[ "$(printf '%s' "$cfg" | yq eval -o=json -I=0 '[.connectors[] | select(.type == "github") | .config.orgs[].name] | sort' -)" == \
         "$(printf '%s' "$new" | yq eval -o=json -I=0 '[.connectors[] | select(.type == "github") | .config.orgs[].name] | sort' -)" ]]; then
     provision::info "Dex GitHub orgs already exactly: $*"
-    return 0
+    provision::without_xtrace provision::_dex_catch_up "$namespace_sso"
+    return
   fi
   # Dex is about to run something else, so the note of what it runs goes first.
   loaded=$(provision::_dex_loaded_hash "$namespace_sso") || { provision::error "  The Dex GitHub orgs were not changed"; return 1; }

@@ -758,12 +758,13 @@ configure_argocd_resources
 # ============================================================================
 
 # The client secret Argo CD logs in with is the one the live Dex configuration has, compared in base64
-# to the byte. Call it through provision::without_xtrace.
+# to the byte. Returns 1 when it is not, 2 when one of them could not be read. Call it through
+# provision::without_xtrace.
 # shellcheck disable=SC2329  # invoked through provision::without_xtrace
 oidc_secret_matches_dex() {
   local ours dex
-  ours=$(kubectl -n "$NAMESPACE_ARGOCD" get secret argocd-secret -o jsonpath='{.data.oidc\.default\.clientSecret}' 2>/dev/null) || return 1
-  dex=$(provision::dex_client_secret_b64 argocd "$NAMESPACE_SSO") || return 1
+  ours=$(kubectl -n "$NAMESPACE_ARGOCD" get secret argocd-secret --ignore-not-found -o jsonpath='{.data.oidc\.default\.clientSecret}') || return 2
+  dex=$(provision::dex_client_secret_b64 argocd "$NAMESPACE_SSO") || { [[ $? == 4 ]] && return 1; return 2; }
   [[ -n "$ours" && "$ours" == "$dex" ]]
 }
 
@@ -804,12 +805,14 @@ validate_deployment() {
   # Check OIDC configuration
   info "Validating OIDC configuration..."
   
-  if provision::without_xtrace oidc_secret_matches_dex; then
-    info "  ✓ OIDC client secret configured, the same as in Dex"
-  else
-    warn "  ✗ argocd-secret (oidc.default.clientSecret) does not hold the secret of Dex's client 'argocd': SSO login fails"
-    validation_failed=true
-  fi
+  local oidc_rc=0
+  provision::without_xtrace oidc_secret_matches_dex || oidc_rc=$?
+  case "$oidc_rc" in
+    0) info "  ✓ OIDC client secret configured, the same as in Dex" ;;
+    1) warn "  ✗ argocd-secret (oidc.default.clientSecret) does not hold the secret of Dex's client 'argocd': SSO login fails" ;;
+    *) warn "  ✗ Could not compare argocd-secret (oidc.default.clientSecret) with the secret of Dex's client 'argocd' (see the message above); re-run" ;;
+  esac
+  [[ "$oidc_rc" == 0 ]] || validation_failed=true
   
   # Test Argo CD endpoint
   if [[ -n "${ARGOCD_HOST:-}" ]]; then

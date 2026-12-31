@@ -11,7 +11,9 @@
 #   STUB_ROLLOUT_FAIL  a Deployment whose rollout never finishes
 #   STUB_NO_REPLICAS   a Deployment scaled to zero: its rollout is finished, no pod is available
 #   STUB_READ_FAIL     config | secret | deploy: reading Dex's ConfigMap, a dex-client Secret or
-#                      Dex's Deployment fails; late: the ConfigMap, once the script has waited for Dex
+#                      Dex's Deployment fails; late: the ConfigMap, once the script has waited for Dex;
+#                      argocd: argocd-secret, after it has printed the right answer; end: Dex's ConfigMap,
+#                      once the script has read Argo CD's client secret
 #   STUB_APPLY_FAIL    Secret | ConfigMap: the API server rejects a write of this kind, and its message
 #                      quotes the object, as the real one can; late: the ConfigMap, once the script has
 #                      waited for Dex
@@ -30,6 +32,7 @@
 #   STUB_LATE_RESTORE  once | always: at that moment something else puts the configuration from before
 #                      this script's last write back, and Dex loads that one
 #   STUB_LATE_KILL     1: the caller is killed while it waits for Dex, after such a change
+#   STUB_END_DROP      1: Dex loses its client argocd once argocd-secret's clientSecret was asked
 #   STUB_LATE_SECRET   <client id>=<value>: at that moment this client's Kubernetes Secret gets another
 #                      value; without a value it is deleted
 #   STUB_RESTART_FAIL  1: Dex cannot be restarted
@@ -121,7 +124,7 @@ case "$*" in
     if [[ "$6" == name ]]; then echo deployment.apps/dex; else cat "$S/dex.json"; fi ;;
   "get pods "*) printf 'True False' ;;
   "get configmap dex-config"*)
-    [[ "${STUB_READ_FAIL:-}" != config && ! ( "${STUB_READ_FAIL:-}" == late && "$(cat "$STUB_LOG")" == *"rollout status"* ) ]] || { echo "Unable to connect to the server" >&2; exit 1; }
+    [[ "${STUB_READ_FAIL:-}" != config && ! ( "${STUB_READ_FAIL:-}" == late && "$(cat "$STUB_LOG")" == *"rollout status"* ) && ! ( "${STUB_READ_FAIL:-}" == end && "$(cat "$STUB_LOG")" == *"get secret argocd-secret "*clientSecret* ) ]] || { echo "Unable to connect to the server" >&2; exit 1; }
     [[ -e "$S/dex-config.yaml" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
     doc=$(jq --rawfile c "$S/dex-config.yaml" --arg v "$(version)" \
       '.data."config.yaml" = $c | .metadata.resourceVersion = $v' "$S/config-map.json")
@@ -133,7 +136,8 @@ case "$*" in
   "get secret harbor-node-pull "*) exit 1 ;;
   "get secret argocd-secret "*clientSecret*)
     v=${STUB_ARGOCD_OIDC-$(yq '.configs.secret.extra."oidc.default.clientSecret"' "$S/values.yaml")}
-    printf %s "$v" | base64 ;;
+    [[ -z "${STUB_END_DROP:-}" ]] || { yq -i 'del(.staticClients[] | select(.id == "argocd"))' "$S/dex-config.yaml"; bump; }
+    printf %s "$v" | base64; [[ "${STUB_READ_FAIL:-}" != argocd ]] || { echo "Unable to connect to the server" >&2; exit 1; } ;;
   "get secret argocd-secret "*) printf %s "${STUB_WEBHOOK:-stub-value}" | base64 ;;
   "get certificate "*jsonpath*) printf True ;;
   get\ *) ;;

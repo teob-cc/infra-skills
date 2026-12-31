@@ -7,11 +7,18 @@
 #   STUB_TAILNET  up (default) | down | hang (login waits, as in Tailscale SSH check mode) | other (another host answers)
 #   STUB_TS_DEV   the address of the host's tailscale0 (default 100.100.0.2; empty: no such interface)
 #   STUB_OPENSSH  the port of the host's application profile OpenSSH (default 22)
+#   STUB_LAN      one more address of the host's eth0 (the LAN can use 100.64.0.0/10 as well)
+#   STUB_TS_TO    where the operator's SSH configuration sends a login to 100.100.0.2 (default: there)
+#   STUB_PORT     the port of the host that a login comes in on (default 22); STUB_TS_PORT: a login to 100.100.0.2
+#   STUB_CONN     the whole SSH_CONNECTION of a login; empty: not set
+#   STUB_CONN_FAIL  1: asking for it gives the right answer and then fails
+#   STUB_TS_SSH   1: Tailscale SSH serves the logins over the tailnet: no SSH_CONNECTION, tailscaled is a parent
 #   STUB_SSHD_RC  exit code of the sshd hardening script (default 0)
 # The host has no NVIDIA driver; the script that would install one is kept in $STUB_HOST/nvidia.sh.
 set -uo pipefail
 cmd="${*: -1}"; target="${*: -2:1}"; addr="${target#*@}"
 S=${STUB_HOST:?}
+[[ "$addr" != 100.100.0.2 || -z "${STUB_TS_TO:-}" ]] || addr=$STUB_TS_TO
 holds22() { # holds22 <ports>[/<protocol>]
   local p; [[ "$1" != */udp ]] || return 1
   for p in $(tr , ' ' <<<"${1%/tcp}"); do [[ "${p%%:*}" -gt 22 || "${p##*:}" -lt 22 ]] || return 0; done
@@ -50,6 +57,7 @@ admits() { # admits <interface> <networks the client is in>: UFW lets SSH in
 }
 machine=this-host
 case "$addr" in
+  "${STUB_LAN:-none}") admits eth0 "100.64.0.0/10" || exit 255 ;;
   192.0.2.20) admits eth0 "192.0.2.0/24 192.0.2.7 128.0.0.0/1" || exit 255 ;;
   2001:db8::20) admits eth0 "2001:db8::/32 2001:db8::7 ::/0" || exit 255 ;;
   100.100.0.2)
@@ -61,7 +69,24 @@ case "$addr" in
     admits tailscale0 "100.64.0.0/10 100.100.0.7 0.0.0.0/1" || exit 255 ;;
   *) echo "ssh stub: unexpected address $addr" >&2; exit 255 ;;
 esac
+# The question how this login reaches the host runs as it is, in a process tree that looks like the
+# host's: 40 is its own shell, 30 the login, 20 the server.
+login_path() {
+  local server=sshd p port=${STUB_PORT:-22}
+  [[ "$addr" != 100.100.0.2 ]] || port=${STUB_TS_PORT:-$port}
+  export SSH_CONNECTION="${STUB_CONN-198.51.100.7 50000 $addr $port}"
+  if [[ -n "${STUB_TS_SSH:-}" && "$addr" == 100.100.0.2 ]]; then SSH_CONNECTION="" server=tailscaled; fi
+  for p in 40:30:sh 30:20:su 20:1:$server; do
+    mkdir -p "$S/proc/${p%%:*}"; printf 'Name:\t%s\nPPid:\t%s\n' "${p##*:}" "$(cut -d: -f2 <<<"$p")" >"$S/proc/${p%%:*}/status"
+  done
+  # shellcheck disable=SC2016  # the text of the question
+  p=${1//'$$'/40}; p=${p//\/proc\//$S/proc/}
+  bash -c "$p"
+  [[ -z "${STUB_CONN_FAIL:-}" ]]
+}
 case "$cmd" in
+  *SSH_CONNECTION*"; sudo -n cat /etc/machine-id") login_path "${cmd%; sudo*}"; echo "login $target" >> "$S/events"; echo "$machine" ;;
+  *SSH_CONNECTION*) login_path "$cmd" ;;
   *nvidia-smi*) exit 127 ;;
   *BackendState*) echo "${STUB_TS_STATE-Running}" ;;
   *"tailscale status --peers=false --json"*) echo '{"Self":{"Tags":["tag:gpu-worker"]}}' ;;
