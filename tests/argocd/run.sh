@@ -394,6 +394,11 @@ for c in "five attempts|STUB_LATE_RESTORE=always" "the second write fails|STUB_L
   check "the old configuration is put back, ${c%%|*}: a re-run makes Dex load the new one" bash -c '[[ "$1" == yes ]]' _ \
     "$(register app "$NEW" && loaded && in_step app && echo yes)"
 done
+fresh undone; annotated; printf secret-in-dex >"$STUB_STATE/secrets/dex-client-argocd"; keep
+check "killed while Dex starts with the new configuration: an error" env_refused STUB_LATE_KILL=1
+cp "$STUB_STATE/before.yaml" "$STUB_STATE/dex-config.yaml" # and then someone undoes the change
+check "killed while Dex starts, then the change is undone: a run with nothing to write restarts Dex" bash -c '[[ "$1" == yes ]]' _ \
+  "$(register argocd "$URI" && loaded && echo yes)"
 fresh notready; STUB_NO_REPLICAS=dex register app "$NEW" || true
 check "Dex was not ready after its restart: a re-run restarts it, the one after that does not" test "$(restarts)$(register app "$NEW" && restarts)$(register app "$NEW" && restarts)" = 122
 for c in "app=replaced|$NEW" "app=|$NEW" "argocd=replaced|$URI"; do

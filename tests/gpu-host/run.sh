@@ -283,9 +283,9 @@ check "the closing script cannot be built: the open rule stays, SSH is not calle
   '[[ $1 == 0 ]] && grep -qE "$2" "$3" && ! grep -q "no longer opens" "$4" && grep -q "Could not close 22/tcp" "$4"' _ "$(rc buildclose)" "$OPEN" "$STUB_HOST/rules" "$WORK/buildclose.out"
 for c in "mktemp|" "awk|tailscale0" "cat|$WORK/late/file"; do # here, on the operator's side: the right output and then a failure
   tool=${c%%|*}; mkdir -p "$WORK/late"; rm -f "$WORK/late"/*
-  # shellcheck disable=SC2016  # the text of the stand-ins
   # mktemp gives one fixed name, by which the stand-in for cat knows the file with the login's answer
   printf '#!/bin/bash\n: >%q; echo %q\n' "$WORK/late/file" "$WORK/late/file" >"$WORK/late/mktemp"
+  # shellcheck disable=SC2016  # the text of the stand-in
   [[ "$tool" == mktemp ]] || printf '#!/bin/bash\n%q "$@"; rc=$?\n[[ "$*" != *%q* ]] || exit 5\nexit $rc\n' "$(command -v "$tool")" "${c#*|}" >"$WORK/late/$tool"
   [[ "$tool" != mktemp ]] || echo 'exit 5' >>"$WORK/late/mktemp"
   chmod +x "$WORK/late/mktemp" "$WORK/late/$tool"
