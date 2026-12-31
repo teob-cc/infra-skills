@@ -446,11 +446,11 @@ EOF
     bash -c '[[ "$1" == *"bundle.yml"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
   if [[ -n "$age_recipient" ]]; then
     for regex in '' '^(metadata|data|stringData)$' '^(data|stringData)$'; do
-      for c in "one Secret|$mine" "a List|$list"; do
-        fresh_envs; v="$WORK/envs/fake/secrets.sops/bundle.yml"; printf '%s\n' "${c#*|}" > "$WORK/clear.yaml"
+      for doc in "one Secret|$mine" "a List|$list"; do
+        fresh_envs; v="$WORK/envs/fake/secrets.sops/bundle.yml"; printf '%s\n' "${doc#*|}" > "$WORK/clear.yaml"
         command sops --encrypt --age "$age_recipient" ${regex:+--encrypted-regex "$regex"} "$WORK/clear.yaml" > "$v"
         out="$(COND=1 SECRET=absent SOPS=real pg x x "$f")"
-        check "$f: real sops, encrypted_regex '$regex', ${c%%|*} -> only that Secret is applied, none generated" \
+        check "$f: real sops, encrypted_regex '$regex', ${doc%%|*} -> only that Secret is applied, none generated" \
           bash -c '[[ "$1" == *rc=0 && "$2" == "Secret/$3 " && "$4" == saved-value ]] && ! grep -q "^openssl" "$5"' _ "$out" "$(applied_objects)" "$name" "$(field "$WORK/applied")" "$CALLS"
         out="$(COND=1 SECRET=absent SOPS=real SOPS_AGE_KEY_FILE=/dev/null pg x x "$f")"
         check "$f: ... without the age key -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
