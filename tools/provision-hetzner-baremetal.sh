@@ -663,7 +663,8 @@ function tailscale::get_device_id(){
 
 # Get Tailscale IP address by hostname
 # Returns the first IPv4 address from the device's addresses list
-function tailscale::get_device_ip(){
+function tailscale::get_device_ip(){ tailscale::get_device_ips "$1" | head -1; }
+function tailscale::get_device_ips(){ # one per device with this name
   local hostname="$1"
   local tailnet
   tailnet=$(tailscale::get_tailnet)
@@ -676,7 +677,7 @@ function tailscale::get_device_ip(){
   if [[ -n "$out" ]] && command -v jq >/dev/null 2>&1; then
     # Extract first IPv4 address from addresses array (Tailscale IPs start with 100.x.x.x)
     # Simplified jq filter: find device by hostname, get first IPv4 address starting with 100
-    printf '%s' "$out" | jq -r ".devices[] | select(.hostname == \"$hostname\") | .addresses[] | select(startswith(\"100.\")) | select(contains(\":\") | not)" 2>/dev/null | head -1
+    printf '%s' "$out" | jq -r ".devices[] | select(.hostname == \"$hostname\") | .addresses[] | select(startswith(\"100.\")) | select(contains(\":\") | not)" 2>/dev/null
   fi
 }
 
@@ -1538,10 +1539,10 @@ fi
 
 # Step 11: Bring up Tailscale with auth key
 # A server that lost its login since that step (its device was deleted, or the login failed) logs in anew, when there
-# is a key for it. Step 13 then writes its new address into the k3s config.
+# is a key for it.
 if is_step_done "11-tailscale-up" && [[ -n "@TAILSCALE_AUTHKEY@" ]] && ! tailscale status --peers=false >/dev/null 2>&1; then
   echo "[postinstall] Tailscale is not logged in, although an earlier run did that step: doing it again."
-  rm -f "$MARKER_DIR/11-tailscale-up" "$MARKER_DIR/12-tailscale-validate" "$MARKER_DIR/13-k3s-config"
+  rm -f "$MARKER_DIR/11-tailscale-up"
 fi
 if skip_if_done "11-tailscale-up" "Tailscale authentication"; then
   :
@@ -1579,6 +1580,18 @@ else
 fi
 
 # Step 12: Validate Tailscale and get IP for k3s config
+# Step 13 writes the server's Tailscale address into the k3s config. When the current address is not a tls-san entry
+# there (a login by hand since then, a new device), step 13 runs again. It gets the address from step 12, which so runs
+# again whenever step 13 still has to.
+if [[ "@WORKER_MODE@" != "true" ]] && is_step_done "13-k3s-config" && tailscale status --peers=false >/dev/null 2>&1; then
+  TS_NOW=$(tailscale ip -4 2>/dev/null | head -1 || true)
+  if [[ -n "$TS_NOW" ]] && ! awk -v ip="$TS_NOW" '/^[^ #-]/ { on = /^tls-san:/; next }
+    on { sub(/^ *- */, ""); gsub(/["\047 ]/, ""); if ($0 == ip) found = 1 } END { exit !found }' /etc/rancher/k3s/config.yaml; then
+    echo "[postinstall] The k3s config does not have this server's Tailscale address ${TS_NOW}: writing it again."
+    rm -f "$MARKER_DIR/13-k3s-config"
+  fi
+fi
+is_step_done "13-k3s-config" || rm -f "$MARKER_DIR/12-tailscale-validate"
 if skip_if_done "12-tailscale-validate" "Tailscale validation and IP detection"; then
   :
 else
@@ -1735,11 +1748,16 @@ TRAEFIK_EOF
 
     # Kubernetes API audit log, opt-in (env.properties K3S_AUDIT_LOG). The text comes from
     # provision::k3s_audit_files_script; step 14b checks that k3s starts with it.
+    # What step 14b took out, because k3s did not start with it, stays out.
     if [[ "@K3S_AUDIT_LOG@" == "true" ]]; then
+      if [[ -e /etc/rancher/k3s/20-infra-audit.yaml.failed ]]; then
+        echo "[postinstall] The API audit log stays off: k3s did not start with it (/etc/rancher/k3s/20-infra-audit.yaml.failed)"
+      else
       (
 @K3S_AUDIT_FILES@
       )
       echo "[postinstall] Wrote the API audit policy and its k3s drop-in (config.yaml.d/20-infra-audit.yaml)"
+      fi
     fi
 
     # If k3s already exists, request certificate rotation to pick up new SANs (will be applied after restart)
@@ -1899,12 +1917,21 @@ if skip_if_done "15-ufw-enable" "UFW enablement after Tailscale"; then
 else
   echo "[postinstall] Checking if Tailscale is ready before enabling UFW..."
   TS_CONFIGURED=false
+  # A server that was in the tailnet before this run (no auth key): UFW closes the public SSH, so it goes on only when
+  # the provisioner could log in at this address. UFW that is on already stays on.
+  TS_LOGIN=true
+  if [[ -z "@TAILSCALE_AUTHKEY@" ]] && ! LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+    [[ -n "@TAILSCALE_LOGIN_IP@" && "@TAILSCALE_LOGIN_IP@" == "$(tailscale ip -4 2>/dev/null | head -1)" ]] || TS_LOGIN=false
+  fi
   # Check if Tailscale is configured
   if tailscale status --peers=false >/dev/null 2>&1; then
     TS_CONFIGURED=true
   fi
   
-  if [[ "$TS_CONFIGURED" == "true" ]]; then
+  if [[ "$TS_CONFIGURED" == "true" && "$TS_LOGIN" != "true" ]]; then
+    echo "[postinstall] WARNING: the computer that runs the provisioner could not log in to this server over Tailscale."
+    echo "[postinstall] NOT enabling UFW: it closes the public SSH, and that would lock you out."
+  elif [[ "$TS_CONFIGURED" == "true" ]]; then
     # Wait up to 60 seconds for Tailscale interface to be ready
     TS_INTERFACE_UP=false
     for i in {1..60}; do
@@ -2109,7 +2136,12 @@ function detect_tailscale_ip(){
   
   dbg "Attempting to detect Tailscale IP for ${hostname}..."
   local tailscale_ip
-  tailscale_ip=$(tailscale::get_device_ip "${hostname}" || true)
+  tailscale_ip=$(tailscale::get_device_ips "${hostname}" || true)
+  if [[ "$tailscale_ip" == *$'\n'* ]]; then
+    warn "Several tailnet devices are named ${hostname} (${tailscale_ip//$'\n'/, }): none is taken for this server."
+    warn "Remove those of servers that are gone in the Tailscale admin console."
+    tailscale_ip=""
+  fi
   
   if [[ -z "$tailscale_ip" ]]; then
     dbg "Could not retrieve Tailscale IP for ${hostname} from API"
@@ -2929,6 +2961,7 @@ if $RUN_FOLLOWUP; then
       TAILSCALE_AUTHKEY=$(tailscale::server_authkey "${HOSTNAME}") || exit 1
       if [[ -n "$TAILSCALE_AUTHKEY" ]]; then ok "Created Tailscale single-use auth key via API"; fi
     fi
+    provision::tailscale_login ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" "${PROVISION_USER}@${PROVISION_HOST}"
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@VLAN_IP@/${VLAN_IP}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@PUBLIC_HOSTNAME@/${HOSTNAME}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@EXTERNAL_IP@/${EXTERNAL_IP}}
@@ -2938,6 +2971,7 @@ if $RUN_FOLLOWUP; then
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_VERSION@/${K3S_VERSION:-}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_AUTHKEY@/${TAILSCALE_AUTHKEY}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_TAG@/${TAILSCALE_TAG}}
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_LOGIN_IP@/${PROVISION_TAILSCALE_LOGIN}}
     TRAEFIK_CONFIG_YAML=$(provision::k3s_traefik_config) || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TRAEFIK_CONFIG_YAML@/${TRAEFIK_CONFIG_YAML}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@UFW_ALLOW_MINECRAFT@/${UFW_ALLOW_MINECRAFT}}
@@ -2990,10 +3024,14 @@ if $RUN_FOLLOWUP; then
       sleep 2
     done
     
-    # After reboot, detect Tailscale IP from API (machine should now be in Tailscale)
+    # After reboot, detect Tailscale IP from API (machine should now be in Tailscale). A server that was in the tailnet
+    # before this run: only the address that this run logged in to, other devices can have the same name.
     info "Detecting Tailscale IP after reboot..."
     TAILSCALE_IP_AFTER_REBOOT=""
-    if detect_tailscale_ip "${HOSTNAME}"; then
+    if ! $PROVISION_NEEDS_AUTHKEY; then
+      TAILSCALE_IP="${PROVISION_TAILSCALE_LOGIN}"
+      TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
+    elif detect_tailscale_ip "${HOSTNAME}"; then
       TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
       ok "Detected Tailscale IP after reboot: ${TAILSCALE_IP_AFTER_REBOOT}"
     else
@@ -3296,5 +3334,5 @@ fi
 
 ok "Provisioning steps completed for ${ENV_NAME} (${EXTERNAL_IP})"
 if $RUN_FOLLOWUP; then
-  provision::firewall_notice "${HOSTNAME}" "${TAILSCALE_TAG}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
+  provision::firewall_notice "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
 fi

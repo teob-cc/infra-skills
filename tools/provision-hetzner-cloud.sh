@@ -538,7 +538,8 @@ else
   # postinstall passes --advertise-tags, so a re-provision keeps the tag. Unset: untagged, with a
   # warning. Devices are matched by hostname alone, so a re-provision also removes the old device of
   # the same name, tagged or not.
-  if $SKIP_TAILSCALE; then TAILSCALE_TAG=""; else TAILSCALE_TAG=$(provision::tailscale_tag "${ENV_FILE}") || exit 1; fi
+  # --skip-tailscale keeps it too, for the `tailscale up` command that the run prints.
+  TAILSCALE_TAG=$(provision::tailscale_tag "${ENV_FILE}") || exit 1
   TS_DEVICE_TAG=""
   K3S_AUDIT_LOG=$(provision::host_switch K3S_AUDIT_LOG "${ENV_FILE}") || exit 1
 
@@ -2035,10 +2036,10 @@ fi
 
 # Step 11: Bring up Tailscale with auth key
 # A server that lost its login since that step (its device was deleted, or the login failed) logs in anew, when there
-# is a key for it. Step 13 then writes its new address into the k3s config.
+# is a key for it.
 if is_step_done "11-tailscale-up" && [[ -n "@TAILSCALE_AUTHKEY@" ]] && ! tailscale status --peers=false >/dev/null 2>&1; then
   echo "[postinstall] Tailscale is not logged in, although an earlier run did that step: doing it again."
-  rm -f "$MARKER_DIR/11-tailscale-up" "$MARKER_DIR/12-tailscale-validate" "$MARKER_DIR/13-k3s-config"
+  rm -f "$MARKER_DIR/11-tailscale-up"
 fi
 if skip_if_done "11-tailscale-up" "Tailscale authentication"; then
   :
@@ -2074,6 +2075,18 @@ else
 fi
 
 # Step 12: Validate Tailscale and get IP
+# Step 13 writes the server's Tailscale address into the k3s config. When the current address is not a tls-san entry
+# there (a login by hand since then, a new device), step 13 runs again. It gets the address from step 12, which so runs
+# again whenever step 13 still has to.
+if [[ "@WORKER_MODE@" != "true" ]] && is_step_done "13-k3s-config" && tailscale status --peers=false >/dev/null 2>&1; then
+  TS_NOW=$(tailscale ip -4 2>/dev/null | head -1 || true)
+  if [[ -n "$TS_NOW" ]] && ! awk -v ip="$TS_NOW" '/^[^ #-]/ { on = /^tls-san:/; next }
+    on { sub(/^ *- */, ""); gsub(/["\047 ]/, ""); if ($0 == ip) found = 1 } END { exit !found }' /etc/rancher/k3s/config.yaml; then
+    echo "[postinstall] The k3s config does not have this server's Tailscale address ${TS_NOW}: writing it again."
+    rm -f "$MARKER_DIR/13-k3s-config"
+  fi
+fi
+is_step_done "13-k3s-config" || rm -f "$MARKER_DIR/12-tailscale-validate"
 if skip_if_done "12-tailscale-validate" "Tailscale validation and IP detection"; then
   :
 else
@@ -2190,11 +2203,16 @@ TRAEFIK_EOF
 
     # Kubernetes API audit log, opt-in (env.properties K3S_AUDIT_LOG). The text comes from
     # provision::k3s_audit_files_script; step 14b checks that k3s starts with it.
+    # What step 14b took out, because k3s did not start with it, stays out.
     if [[ "@K3S_AUDIT_LOG@" == "true" ]]; then
+      if [[ -e /etc/rancher/k3s/20-infra-audit.yaml.failed ]]; then
+        echo "[postinstall] The API audit log stays off: k3s did not start with it (/etc/rancher/k3s/20-infra-audit.yaml.failed)"
+      else
       (
 @K3S_AUDIT_FILES@
       )
       echo "[postinstall] Wrote the API audit policy and its k3s drop-in (config.yaml.d/20-infra-audit.yaml)"
+      fi
     fi
   else
     echo "[postinstall] Worker mode detected; skipping k3s server config"
@@ -2294,11 +2312,20 @@ if skip_if_done "15-ufw-enable" "UFW enablement after Tailscale"; then
 else
   echo "[postinstall] Checking Tailscale before enabling UFW..."
   TS_CONFIGURED=false
+  # A server that was in the tailnet before this run (no auth key): UFW closes the public SSH, so it goes on only when
+  # the provisioner could log in at this address. UFW that is on already stays on.
+  TS_LOGIN=true
+  if [[ -z "@TAILSCALE_AUTHKEY@" ]] && ! LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+    [[ -n "@TAILSCALE_LOGIN_IP@" && "@TAILSCALE_LOGIN_IP@" == "$(tailscale ip -4 2>/dev/null | head -1)" ]] || TS_LOGIN=false
+  fi
   if tailscale status --peers=false >/dev/null 2>&1; then
     TS_CONFIGURED=true
   fi
 
-  if [[ "$TS_CONFIGURED" == "true" ]]; then
+  if [[ "$TS_CONFIGURED" == "true" && "$TS_LOGIN" != "true" ]]; then
+    echo "[postinstall] WARNING: the computer that runs the provisioner could not log in to this server over Tailscale."
+    echo "[postinstall] NOT enabling UFW: it closes the public SSH, and that would lock you out."
+  elif [[ "$TS_CONFIGURED" == "true" ]]; then
     TS_INTERFACE_UP=false
     for i in {1..60}; do
       if ip link show tailscale0 >/dev/null 2>&1; then
@@ -2778,6 +2805,8 @@ function tenant::provision(){
     content=${content//@K3S_VERSION@/}
     content=${content//@TAILSCALE_AUTHKEY@/}
     content=${content//@TAILSCALE_TAG@/${TAILSCALE_TAG}}
+    # The postinstall itself is uploaded over this address.
+    content=${content//@TAILSCALE_LOGIN_IP@/${TAILSCALE_IP}}
     content=${content//@TRAEFIK_CONFIG_YAML@/}
     # An agent has no API server, so no audit log; `:` keeps the unused branch valid shell.
     content=${content//@K3S_AUDIT_LOG@/false}
@@ -3634,6 +3663,7 @@ if $PROVISION_SERVER; then
     if $PROVISION_NEEDS_AUTHKEY; then
       TAILSCALE_AUTHKEY=$(tailscale::server_authkey "${HOSTNAME}") || exit 1
     fi
+    provision::tailscale_login ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}"
 
     # Template substitutions
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@PRIVATE_IP_ADDR@/${PRIVATE_IP_ADDR}}
@@ -3645,6 +3675,7 @@ if $PROVISION_SERVER; then
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_VERSION@/${K3S_VERSION:-}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_AUTHKEY@/${TAILSCALE_AUTHKEY}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_TAG@/${TAILSCALE_TAG}}
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_LOGIN_IP@/${PROVISION_TAILSCALE_LOGIN}}
     TRAEFIK_CONFIG_YAML=$(provision::k3s_traefik_config) || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TRAEFIK_CONFIG_YAML@/${TRAEFIK_CONFIG_YAML}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_AUDIT_LOG@/${K3S_AUDIT_LOG}}
@@ -3677,6 +3708,12 @@ if $PROVISION_SERVER; then
       fi
       sleep 2
     done
+
+    # The address that this run logged in to, also with --skip-tailscale: UFW may have closed the public one.
+    if [[ -n "$PROVISION_TAILSCALE_LOGIN" ]]; then
+      TAILSCALE_IP="$PROVISION_TAILSCALE_LOGIN"
+      SSH_HOST="$PROVISION_TAILSCALE_LOGIN"
+    fi
   fi
 
   # After reboot, detect Tailscale IP
@@ -3826,5 +3863,5 @@ info "  kubectl get nodes                        # Verify K3s is running"
 info "  tools/k3s/identity.sh ${ENV_NAME}        # Set up Dex + Pomerium"
 info "  tools/k3s/argocd.sh ${ENV_NAME}          # Set up ArgoCD"
 if $PROVISION_SERVER; then
-  provision::firewall_notice "${HOSTNAME}" "${TAILSCALE_TAG}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
+  provision::firewall_notice "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
 fi

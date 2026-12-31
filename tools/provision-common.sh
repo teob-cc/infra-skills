@@ -3071,15 +3071,16 @@ provision::tailscale_state() {
   if [[ "$out" == absent || "$out" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$out"; else echo unknown; fi
 }
 
-# Before the postinstall runs, also again on an unfinished server: deletes the tailnet devices that earlier servers
-# with this name left, and never the device of the server itself. Sets PROVISION_NEEDS_AUTHKEY: true when the server
-# has to log in, false when it is in the tailnet already. Returns 1, with the reason and the next step, when nobody
-# can tell which device is the server's own; nothing is deleted then.
+# Before the postinstall runs, also again on an unfinished server. A server that is not logged in: deletes the tailnet
+# devices with its name, which earlier servers left. A server that is in the tailnet already: deletes nothing, and names
+# the other devices with its name, because one of them can be a server that is alive. Sets PROVISION_NEEDS_AUTHKEY: true
+# when the server has to log in, false when it is in the tailnet already. Returns 1, with the reason and the next step,
+# when nobody can tell which device is the server's own; nothing is deleted then.
 # Uses the tailscale:: functions of the provisioner that calls it; they hold the API key, so call it with xtrace off.
 # Usage: provision::tailscale_cleanup <hostname> <ssh command, options and user@host...>
 # shellcheck disable=SC2034  # PROVISION_NEEDS_AUTHKEY is read by the caller
 provision::tailscale_cleanup() {
-  local hostname="$1" own tries=0 tailnet devices id; shift
+  local hostname="$1" own tries=0 tailnet devices other; shift
   local again="run the provisioner again, without --wipe and --confirm-server-name."
   PROVISION_NEEDS_AUTHKEY=true
   while :; do
@@ -3111,29 +3112,60 @@ provision::tailscale_cleanup() {
     provision::error "Then $again It logs the server in anew."
     return 1
   fi
-  for id in $(jq -r --arg own "$own" --arg h "$hostname" \
-    '.devices[] | select(.hostname == $h) | select((.addresses // []) | index($own) | not) | .id' <<<"$devices"); do
-    tailscale::delete_device "$id" || true
-  done
+  while IFS= read -r other; do
+    [[ -n "$other" ]] || continue
+    provision::warn "Another tailnet device is named $hostname too: $other. It was not deleted."
+    provision::warn "If it belongs to a server that is gone, remove it in the Tailscale admin console."
+  done <<<"$(jq -r --arg own "$own" --arg h "$hostname" '.devices[] | select(.hostname == $h)
+    | select((.addresses // []) | index($own) | not) | "\(.id) (\((.addresses // []) | join(", ")))"' <<<"$devices")"
   provision::info "$hostname is in the tailnet already, as $own: that device stays, and no auth key is needed."
 }
 
-# The last lines of a provisioning run: silent when the server's firewall is on. The postinstall leaves UFW off when
-# the server is not in the tailnet, because UFW lets SSH in over Tailscale only.
-# Usage: provision::firewall_notice <hostname> <tailscale tag or ""> <ssh command, options and admin@host...>
+# Whether this computer can log in over Tailscale to a server that is in the tailnet already. Sets
+# PROVISION_TAILSCALE_LOGIN to the server's own Tailscale address when admin (root, while there is no admin yet) can log
+# in there and reaches this very server: the same boot id as over the connection that is given. Otherwise it is empty,
+# and the postinstall does not switch UFW on. Never fails.
+# Usage: provision::tailscale_login <ssh command, options and user@host...>
+# shellcheck disable=SC2034  # PROVISION_TAILSCALE_LOGIN is read by the caller
+provision::tailscale_login() {
+  local own here there user try
+  local ask='id -u admin >/dev/null 2>&1 && u=admin || u=root; echo "$u $(cat /proc/sys/kernel/random/boot_id)"'
+  PROVISION_TAILSCALE_LOGIN=""
+  own="$(provision::tailscale_state "$@")"
+  [[ "$own" == 100.* ]] || return 0
+  here="$("$@" "$ask" 2>/dev/null </dev/null)" || here=""
+  user="${here%% *}"
+  if [[ "$here" == *" "?* ]]; then
+    for try in 1 2 3; do
+      there="$("${@:1:$#-1}" "$user@$own" "$ask" 2>/dev/null </dev/null)" || there=""
+      if [[ "$there" == "$here" ]]; then PROVISION_TAILSCALE_LOGIN="$own"; return 0; fi
+      [[ $try == 3 ]] || sleep 5
+    done
+  fi
+  provision::warn "This computer cannot log in to the server over Tailscale (${user:-admin}@$own), so its firewall is not switched on."
+}
+
+# The last lines of a provisioning run: silent when the server's firewall is on. UFW lets SSH in over Tailscale only, so
+# the postinstall leaves it off when the server is not in the tailnet, or when this computer cannot log in there.
+# Usage: provision::firewall_notice <hostname> <tailscale tag or ""> <worker mode: true|false> <ssh command, options and admin@host...>
 provision::firewall_notice() {
-  local hostname="$1" tag="$2" out; shift 2
+  local hostname="$1" tag="$2" worker="$3" out; shift 3
   out="$("$@" 'sudo env LC_ALL=C ufw status' 2>/dev/null </dev/null)" || out=""
   case "$out" in
     *"Status: active"*) return 0 ;;
     *"Status: inactive"*)
       provision::warn "NOT FINISHED: the firewall (UFW) of $hostname is OFF. SSH, the Kubernetes API and whatever else listens there"
-      provision::warn "can be reached from the Internet. It stays off without Tailscale, because it would lock you out. Next:"
+      provision::warn "can be reached from the Internet. It stays off until you can log in over Tailscale, because it would lock you out. Next:"
       provision::warn "  1. On the server, unless 'tailscale status' shows that it is logged in:"
       provision::warn "     sudo tailscale up --ssh --hostname $hostname --accept-routes${tag:+ --advertise-tags=$tag}"
       provision::warn "  2. On this computer, check that this login works: ssh admin@<the address that 'tailscale ip -4' prints there>"
       provision::warn "  3. Only then, on the server: sudo ufw --force enable && sudo systemctl enable ufw"
-      provision::warn "The Kubernetes API then answers over Tailscale only: see \"Firewall off\" in .claude/skills/provision/SKILL.md." ;;
+      if [[ "$worker" != true ]]; then
+        provision::warn "  4. The Kubernetes API then answers over Tailscale only. On the server, add that address under tls-san: in"
+        provision::warn "     /etc/rancher/k3s/config.yaml, then: sudo systemctl restart k3s. Then run the provisioner again for a new kubeconfig."
+      fi
+      provision::warn "The next run goes without --wipe, --confirm-server-name and --skip-tailscale. It needs a readable Tailscale API token"
+      provision::warn "(envs/shared/secrets.plain/tailscale-api-key.txt): see \"Firewall off\" in .claude/skills/provision/SKILL.md." ;;
     *)
       provision::warn "NOT CHECKED: nobody can tell whether the firewall (UFW) of $hostname is on."
       provision::warn "Look on the server: sudo ufw status. When it is inactive, see \"Firewall off\" in .claude/skills/provision/SKILL.md." ;;
