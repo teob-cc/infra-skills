@@ -273,10 +273,13 @@ jobs:
             exit 1
           fi
 
-          # Run cargo test before packaging
-          echo "Running cargo test in /test directory"
-          cd "$CONTEXT"
-          cargo test --color=always --package "$IMAGE_NAME" --test "*" --profile test --no-fail-fast -- --format=json --exact -Z unstable-options --show-output
+          # Run cargo test before packaging. In a subshell: the chart path counts from the
+          # repository root, so helm must not run in the build context.
+          echo "Running cargo test in $CONTEXT"
+          (
+            cd "$CONTEXT"
+            cargo test --color=always --package "$IMAGE_NAME" --test "*" --profile test --no-fail-fast -- --format=json --exact -Z unstable-options --show-output
+          )
           helm package "$CHART_SRC" \
             --version "$CHART_VERSION" \
             --app-version "$CHART_VERSION"
