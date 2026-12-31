@@ -247,7 +247,8 @@ secret_manifest() {
 }
 
 # Helper: apply Secret NAME in NAMESPACE_MYSQL from KEY VALUE pairs. The manifest goes to kubectl
-# on stdin (--from-literal would put each value on kubectl's argv).
+# on stdin (--from-literal would put each value on kubectl's argv). kubectl's error stays hidden: when
+# the API server refuses an update, it prints the patch with the values.
 #   apply_mysql_secret NAME KEY VALUE [KEY VALUE ...]
 apply_mysql_secret() {
   local manifest
@@ -255,7 +256,10 @@ apply_mysql_secret() {
     err "Could not build Secret ${NAMESPACE_MYSQL}/$1 (a value is empty or could not be encoded); it was not written"
     return 1
   }
-  printf '%s\n' "$manifest" | kubectl apply -f -
+  printf '%s\n' "$manifest" | kubectl apply -f - 2>/dev/null || {
+    err "Could not write Secret ${NAMESPACE_MYSQL}/$1 (kubectl's error is not shown, it can hold the values)"
+    return 1
+  }
 }
 
 # read_live <what> <kubectl get args...>: one object as kubectl prints it. Empty output means the
@@ -605,8 +609,9 @@ provision_credentials() {
   # Generate app credentials. No xtrace until they are in the cluster: it prints the password.
   provision::xtrace_off
   local app_username="${app_id}"
-  local app_password
+  local app_password first_password
   app_password=$(openssl rand -base64 24 | tr -d '\n')
+  first_password=$(openssl rand -base64 24 | tr -d '\n')
   local app_database="${app_id}"
   # MySQL usernames are limited to 32 characters
   if [[ ${#app_username} -gt 32 ]]; then
@@ -635,10 +640,12 @@ provision_credentials() {
   }
 
   # Create the user, grant, and set the password last: when the grant fails, the password that an
-  # existing application uses is still the old one.
-  # The new password is in the SQL, so the SQL goes in on stdin.
-  printf '%s\n' "CREATE USER IF NOT EXISTS '${app_username}'@'%' IDENTIFIED BY '${app_password}'; GRANT ALL PRIVILEGES ON \`${app_database}\`.* TO '${app_username}'@'%'; FLUSH PRIVILEGES; ALTER USER '${app_username}'@'%' IDENTIFIED BY '${app_password}';" | mysql_root "$mysql_pod" || {
-    err "Failed to create the database user, to grant its privileges or to set its password"
+  # existing application uses is still the old one. A new user starts with a throwaway password: a
+  # password history policy refuses ALTER USER with the one that CREATE USER has just set.
+  # The new password is in the SQL, so the SQL goes in on stdin and mysql's error, which can quote it,
+  # is hidden.
+  printf '%s\n' "CREATE USER IF NOT EXISTS '${app_username}'@'%' IDENTIFIED BY '${first_password}'; GRANT ALL PRIVILEGES ON \`${app_database}\`.* TO '${app_username}'@'%'; FLUSH PRIVILEGES; ALTER USER '${app_username}'@'%' IDENTIFIED BY '${app_password}';" | mysql_root "$mysql_pod" 2>/dev/null || {
+    err "Failed to create the database user, to grant its privileges or to set its password (mysql's error is not shown, it can quote the password)"
     exit 1
   }
 
@@ -684,8 +691,9 @@ YAML
 
   # Apply to kubectl
   info "Applying secret to Kubernetes..."
-  kubectl apply -f "$secret_file" || {
-    err "Failed to apply secret to Kubernetes"
+  # kubectl's error can hold the password: a refused update prints the patch.
+  kubectl apply -f "$secret_file" 2>/dev/null || {
+    err "Failed to apply secret ${app_namespace}/${app_id}-db to Kubernetes (kubectl's error is not shown, it can hold the password)"
     exit 1
   }
 
@@ -1104,8 +1112,10 @@ exporter_login() {
     *'ERROR 1203 '*|*'ERROR 1226 '*) return 0 ;;   # its connections are used up: checked after the password
   esac
   [[ "$out" =~ ERROR\ [0-9]+ ]] && out="mysql: ${BASH_REMATCH[0]}" || out="no answer from mysql"
-  err "Could not find out whether the MySQL user 'exporter' has the password of its Secret (${out}); nothing was changed."
-  err "Re-run when MySQL answers. If it does answer, delete Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials to get a new password, and re-run."
+  err "Could not find out whether the MySQL user 'exporter' has the password of its Secret (${out})."
+  err "ERROR 3118: the account is locked; unlock it (ALTER USER 'exporter'@'%' ACCOUNT UNLOCK) and re-run."
+  err "ERROR 1862: its password has expired; delete Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials to get a new one, and re-run."
+  err "Otherwise re-run when MySQL answers."
   return 2
 }
 
@@ -1166,7 +1176,7 @@ deploy_mysql_exporter() {
     fi
     login=0
     printf '%s\n' "$exporter_pass" | exporter_login "$mysql_pod" || login=$?
-    [[ "$login" == 0 || "$login" == 1 ]] || exit 1
+    [[ "$login" == 0 || "$login" == 1 ]] || { err "Nothing was changed."; exit 1; }
   else
     # 16 bytes in base64. openssl or tr can fail after a part of it, or give nothing.
     exporter_pass=$(openssl rand -base64 16 | tr -d '\n') && [[ "$exporter_pass" =~ ^[A-Za-z0-9+/]{22}==$ ]] || {
@@ -1175,13 +1185,45 @@ deploy_mysql_exporter() {
     }
   fi
 
-  # CREATE USER IF NOT EXISTS keeps the password of a user that is already there; ALTER USER makes
-  # it the Secret's. Not when the user has it: a password history policy refuses the same one again.
+  # The Secret (.my.cnf format for mysqld-exporter v0.16+) is built before any SQL, so a failure here
+  # changes nothing.
+  local my_cnf manifest
+  my_cnf=$(cat <<EOF
+[client]
+user=exporter
+password=${exporter_pass}
+host=${mysql_host}
+port=3306
+EOF
+)
+  manifest=$(secret_manifest "$NAMESPACE_MYSQL" mysql-exporter-credentials .my.cnf "$my_cnf" MYSQL_PASSWORD "$exporter_pass") || {
+    err "Could not build Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials (a value could not be encoded); nothing was changed"
+    exit 1
+  }
+  # The exporter reads .my.cnf only at start: this checksum in the pod template restarts it when
+  # the password (or host) changed, and only then. openssl reads the value on stdin.
+  my_cnf_checksum=$(printf '%s' "$my_cnf" | openssl dgst -sha256 -r | cut -d' ' -f1)
+
+  # CREATE USER IF NOT EXISTS keeps the password of a user that is already there; then, and only then,
+  # the login is refused again and ALTER USER makes it the Secret's. Never for a user that has it: a
+  # password history policy refuses the same one again.
   # mysql's own error stays hidden: it can quote the SQL, which has the password.
-  [[ "$login" == 0 ]] || sql="CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; ALTER USER 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; "
   info "Creating mysqld-exporter user..."
-  printf '%s\n' \
-    "${sql}GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" 2>/dev/null || {
+  local user_ok=true
+  if [[ "$login" == 1 ]]; then
+    printf '%s\n' "CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3;" \
+      | mysql_root "$mysql_pod" 2>/dev/null || user_ok=false
+    if [[ "$user_ok" == true ]]; then
+      login=0; printf '%s\n' "$exporter_pass" | exporter_login "$mysql_pod" || login=$?
+      case "$login" in
+        0) ;;
+        1) sql="ALTER USER 'exporter'@'%' IDENTIFIED BY '${exporter_pass}' WITH MAX_USER_CONNECTIONS 3; " ;;
+        *) user_ok=false ;;
+      esac
+    fi
+  fi
+  if [[ "$user_ok" != true ]] || ! printf '%s\n' \
+    "${sql}GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" 2>/dev/null; then
     if [[ -z "$live_exporter" && "${MYSQL_READY:-false}" != "true" ]]; then
       # First install, MySQL still starting (create_mysql_instance lets the run go on to Adminer).
       warn "MySQL is not ready yet, so the exporter user could not be created - skipping mysqld-exporter deployment"
@@ -1192,25 +1234,13 @@ deploy_mysql_exporter() {
     err "Could not create or update the MySQL user 'exporter' in pod ${NAMESPACE_MYSQL}/${mysql_pod}"
     err "(mysql's error is not shown, it can quote the password). Its Secret and Deployment were not touched; re-run when MySQL answers."
     exit 1
-  }
+  fi
 
-  # Create secret for mysqld-exporter connection (.my.cnf format for v0.16+)
-  local my_cnf
-  my_cnf=$(cat <<EOF
-[client]
-user=exporter
-password=${exporter_pass}
-host=${mysql_host}
-port=3306
-EOF
-)
-  apply_mysql_secret mysql-exporter-credentials .my.cnf "$my_cnf" MYSQL_PASSWORD "$exporter_pass" || {
-    err "Could not write Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials; the exporter was not deployed. Re-run: the user and the Secret then get the same password."
+  printf '%s\n' "$manifest" | kubectl apply -f - 2>/dev/null || {
+    err "Could not write Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials (kubectl's error is not shown, it can hold the password);"
+    err "the exporter was not deployed. Re-run: the user and the Secret then get the same password."
     exit 1
   }
-  # The exporter reads .my.cnf only at start: this checksum in the pod template restarts it when
-  # the password (or host) changed, and only then. openssl reads the value on stdin.
-  my_cnf_checksum=$(printf '%s' "$my_cnf" | openssl dgst -sha256 -r | cut -d' ' -f1)
   provision::xtrace_restore
 
   # Deploy mysqld-exporter
