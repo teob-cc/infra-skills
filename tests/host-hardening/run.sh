@@ -632,7 +632,7 @@ completes() { # <rendered file>
     routes "default via 192.0.2.1 dev eth0" "default via fe80::1 dev eth1"; on_host "$g/postinstall.sh"; check "$r, completed, then IPv6 on eth1: a further run fails" says "wanted: eth0 eth1"
     routes "default via 192.0.2.1 dev eth0"; in_host systemctl disable infra-nodeport-guard; on_host "$g/postinstall.sh"
     check "$r, completed, then the unit disabled: a further run fails" says "does not hold"
-    rm "${g:?}/${CHECK:?}"; on_host "$g/postinstall.sh"; check "$r, completed, then the check removed: a further run fails" [ "$rc" != 0 ]
+    rm -f "${g:?}/${CHECK:?}"; on_host "$g/postinstall.sh"; check "$r, completed, then the check removed: a further run fails" [ "$rc" != 0 ]
     host "o-$r"; echo 'VERSION_CODENAME=noble' > "$g/etc/os-release"; mkdir -p "$g/etc/infra-postinstall.d"; touch "$g/etc/infra-postinstall.done"
     completion "$WORK/$r.sh"; on_host "$g/postinstall.sh"
     check "$r, completed before there was a guard: a warning, and nothing changes" \

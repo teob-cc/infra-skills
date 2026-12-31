@@ -61,7 +61,7 @@ fi
 case "$unit" in infra-nodeport-guard|k3s|k3s-agent) ;; *) exit 0 ;; esac
 known "$unit" || { echo "Unit $unit.service not found." >&2; exit 5; }
 case "$verb" in
-  enable) [[ "$unit" != infra-nodeport-guard || "$(lines "$unit" WantedBy)" == multi-user.target ]] && : > "$s/enabled.$unit" ;;
+  enable) [[ "$unit" != infra-nodeport-guard || "$(lines "$unit" WantedBy)" =~ ^(multi-user|sysinit)\.target$ ]] && : > "$s/enabled.$unit" ;;
   disable) command -p rm -f "$s/enabled.$unit"; [[ "$*" != *--now* ]] || stop "$unit" ;;
   is-enabled) [[ -e "$s/enabled.$unit" ]] ;;
   is-active) [[ -e "$s/active.$unit" ]] ;;
