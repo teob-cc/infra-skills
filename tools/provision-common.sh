@@ -915,14 +915,16 @@ provision::deployment_ready() {
 #
 # The ConfigMap is replaced with the resourceVersion that was read, so a change that something else
 # made in between is a conflict and not lost: the run starts again from what is there now, with the
-# secret it had chosen. A secret that a shell variable cannot hold unchanged (a trailing newline, a
-# NUL byte) is refused.
+# secret it had chosen; it stops when something else has replaced the Kubernetes Secret meanwhile. A
+# secret that a shell variable cannot hold unchanged (a trailing newline, a NUL byte) is refused, and
+# so is a change that would reach other clients (values shared through YAML anchors).
 #
 # Dex reads its configuration at start only. The pod template of its Deployment carries the hash of
 # the configuration it was started for; when that is not the hash of the ConfigMap, Dex is restarted,
 # also when this run had nothing to write. A Deployment without the annotation (installed by Helm, or
 # last restarted by an older version of this script) does not say what it runs: it is restarted once,
-# which sets the annotation.
+# which sets the annotation. A change of the ConfigMap while the script waits for Dex counts as a
+# conflict too: Dex can have read the configuration before it.
 #
 # The function runs with xtrace off. Secrets travel through pipes and through yq's environment,
 # never in arguments or temporary files, so nothing is left to clean up after a failure or a signal
@@ -938,14 +940,14 @@ provision::dex_register_client() {
   provision::without_xtrace provision::_dex_register_client "$1" "$2" "$3" "${4:-sso}"
 }
 
-# Print the secret that the live Dex configuration holds for a client; fails when it has none.
-# The caller keeps xtrace off around the value.
-# Usage: provision::dex_client_secret CLIENT_ID [NAMESPACE_SSO]
-provision::dex_client_secret() { provision::without_xtrace provision::_dex_client_secret "$1" "${2:-sso}"; }
-provision::_dex_client_secret() {
+# Print the secret that the live Dex configuration holds for a client, in base64: $( ) would drop a
+# trailing newline of the value itself. Fails when there is none. The caller keeps xtrace off.
+# Usage: provision::dex_client_secret_b64 CLIENT_ID [NAMESPACE_SSO]
+provision::dex_client_secret_b64() { provision::without_xtrace provision::_dex_client_secret_b64 "$1" "${2:-sso}"; }
+provision::_dex_client_secret_b64() {
   local doc
   doc=$(provision::_dex_config "$2") || return 1
-  printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_client "$1" | jq -er 'select(length == 1) | .[0].secret // "" | select(. != "")'
+  printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_client "$1" | jq -er 'select(length == 1) | .[0].secret // "" | select(. != "") | tostring | @base64'
 }
 
 # stdin: a Dex configuration. True when it is one: a single map with an issuer, and staticClients,
@@ -959,6 +961,17 @@ provision::_dex_config_valid() {
 # stdin: a Dex configuration. Prints its clients with this id as a JSON array.
 provision::_dex_client() {
   yq eval -o=json -I=0 '.' - | jq -c --arg id "$1" '[(.staticClients // [])[] | select(.id == $id)]'
+}
+
+# stdin: a Dex configuration. Prints all of it but the clients with this id, as JSON to compare.
+provision::_dex_config_without() {
+  yq eval -o=json -I=0 '.' - | jq -ceS --arg id "$1" '.staticClients = [(.staticClients // [])[] | select(.id != $id)]'
+}
+
+# stdin: the output of _dex_client. Prints which of these comma-separated redirect URIs the client
+# lacks, as a JSON array.
+provision::_dex_missing_uris() {
+  jq -ce --arg uris "$1" '($uris | split(",") | map(select(length > 0))) - (.[0].redirectURIs // []) | unique'
 }
 
 # stdin: the ConfigMap dex-config as JSON. Prints its config.yaml to the byte; for a pipe, since $( )
@@ -1045,8 +1058,8 @@ provision::_dex_decode() { # BASE64 WHERE
   printf '%s' "$value"
 }
 
-# A conflict (exit code 75 of an attempt) starts again from a fresh read. client_secret belongs to
-# this function: a secret that one attempt chose is the one of the next.
+# A conflict, or a change while Dex restarted (exit code 75 of an attempt), starts again from a fresh
+# read. client_secret belongs to this function: a secret that one attempt chose is the one of the next.
 provision::_dex_register_client() {
   local client_secret="" attempt rc
   for attempt in 1 2 3 4 5; do
@@ -1054,12 +1067,13 @@ provision::_dex_register_client() {
     [[ "$rc" == 75 ]] || return "$rc"
     provision::warn "Something else changed ConfigMap 'dex-config' in the meantime (attempt ${attempt} of 5)"
   done
-  provision::error "ConfigMap 'dex-config' kept changing; Dex client '$1' is not registered as asked. Find out what writes it, then re-run"
+  provision::error "ConfigMap 'dex-config' kept changing; Dex client '$1' may not be registered as asked, and Dex may run an older configuration. Find out what writes it, then re-run"
   return 1
 }
 
 provision::_dex_register_attempt() {
   local client_id="$1" client_name="$2" redirect_uris="$3" namespace_sso="$4"
+  local chosen_before="$client_secret" # by an earlier attempt, which has written it to the Kubernetes Secret
 
   # --- Read and check everything first ---
   local config_map version client client_count no_secret dex_b64 dex_secret stored_b64 stored_secret missing_uris loaded
@@ -1071,8 +1085,7 @@ provision::_dex_register_attempt() {
     no_secret=$(printf '%s\n' "$client" | jq '.[0] | .public == true or (.secretEnv // "") != ""') &&
     [[ "$no_secret" == true || "$no_secret" == false ]] &&
     dex_b64=$(printf '%s\n' "$client" | jq -r '.[0].secret // "" | tostring | @base64') &&
-    missing_uris=$(printf '%s\n' "$client" | jq -c --arg uris "$redirect_uris" \
-      '($uris | split(",") | map(select(length > 0))) - (.[0].redirectURIs // []) | unique') && [[ -n "$missing_uris" ]] || {
+    missing_uris=$(printf '%s\n' "$client" | provision::_dex_missing_uris "$redirect_uris") || {
     provision::error "Could not read the clients or the resourceVersion of ConfigMap 'dex-config'"
     return 1
   }
@@ -1127,6 +1140,12 @@ provision::_dex_register_attempt() {
     fi
   fi
 
+  if [[ -n "$chosen_before" && -n "$stored_secret" && "$stored_secret" != "$chosen_before" && "$stored_secret" != "$client_secret" ]]; then
+    provision::error "Something else replaced Secret 'dex-client-${client_id}' in namespace '${namespace_sso}' while this ran; it was left as it is"
+    provision::error "  Find out what writes it, then re-run: Dex client '${client_id}' may not be registered as asked"
+    return 1
+  fi
+
   # --- The new configuration, when it has to change ---
   local new_config="" change="" # new_config: config.yaml as a JSON string
   # shellcheck disable=SC2016  # a yq expression
@@ -1146,6 +1165,18 @@ provision::_dex_register_attempt() {
       provision::error "Could not build the new Dex configuration; it was not changed"
       return 1
     fi
+    # A value shared through a YAML anchor changes for other clients as well, or not at all.
+    local others others_new still_missing
+    # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+    others=$(printf '%s\n' "$config_map" | provision::_dex_config_yaml | provision::_dex_config_without "$client_id") &&
+      others_new=$(printf '%s\n' "$new_config" | jq -j . | provision::_dex_config_without "$client_id") &&
+      still_missing=$(printf '%s\n' "$new_config" | jq -j . | provision::_dex_client "$client_id" | provision::_dex_missing_uris "$redirect_uris") &&
+      [[ "$others" == "$others_new" && "$still_missing" == "[]" ]] || {
+      provision::error "Could not change Dex client '${client_id}' and nothing else in the Dex configuration; it was not changed"
+      provision::error "  Clients that share values through YAML anchors (&name, *name) cause this. Write the values out for each client:"
+      provision::error "    kubectl -n ${namespace_sso} edit configmap dex-config"
+      return 1
+    }
   fi
 
   # --- Write, each object at most once. The Secret goes first: when the next step fails, a re-run
@@ -1183,14 +1214,16 @@ provision::_dex_register_attempt() {
     wrote=true
   fi
 
-  # --- What was written must be there: the same secret on both sides, and the whole configuration ---
+  # --- What was written must be there: the same secret on both sides, the redirect URIs, and the
+  # whole configuration when it was written ---
   if [[ "$wrote" == true ]]; then
-    local final_dex final_b64 final_config
+    local final_client final_dex final_b64 final_config final_missing
     # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
     config_map=$(provision::_dex_config "$namespace_sso") &&
       final_config=$(printf '%s\n' "$config_map" | jq -c '.data."config.yaml"') &&
-      final_dex=$(printf '%s\n' "$config_map" | provision::_dex_config_yaml | provision::_dex_client "$client_id" |
-        jq -r 'if length == 1 then .[0].secret // "" | tostring | @base64 else "" end') &&
+      final_client=$(printf '%s\n' "$config_map" | provision::_dex_config_yaml | provision::_dex_client "$client_id") &&
+      final_dex=$(printf '%s\n' "$final_client" | jq -r 'if length == 1 then .[0].secret // "" | tostring | @base64 else "" end') &&
+      final_missing=$(printf '%s\n' "$final_client" | provision::_dex_missing_uris "$redirect_uris") &&
       final_b64=$(provision::_dex_client_k8s_secret "$client_id" "$namespace_sso") || {
       provision::error "Could not check what was written for Dex client '${client_id}'; re-run"
       return 1
@@ -1199,15 +1232,26 @@ provision::_dex_register_attempt() {
       provision::error "After the update, the secret of Dex client '${client_id}' is not the same in ConfigMap 'dex-config' and in Secret 'dex-client-${client_id}'; re-run"
       return 1
     fi
+    if [[ "$final_missing" != "[]" ]]; then
+      provision::error "After the update, Dex client '${client_id}' lacks redirect URIs in ConfigMap 'dex-config': ${final_missing}; re-run"
+      return 1
+    fi
     if [[ -n "$new_config" && "$final_config" != "$new_config" ]]; then
       provision::error "After the update, ConfigMap 'dex-config' does not hold the configuration that was written for Dex client '${client_id}'; re-run"
       return 1
     fi
   fi
 
-  local hash
+  local hash hash_now
   hash=$(printf '%s\n' "$config_map" | provision::_dex_config_hash) || return 1
   provision::_dex_load "$namespace_sso" "$hash" "$loaded" || return 1
+  # Dex may have read its configuration before a change that was made during the wait.
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+  config_map=$(provision::_dex_config "$namespace_sso") && hash_now=$(printf '%s\n' "$config_map" | provision::_dex_config_hash) || {
+    provision::error "Could not check that Dex runs the configuration that is there now; re-run"
+    return 1
+  }
+  [[ "$hash_now" == "$hash" ]] || return 75
   [[ -z "$new_config" ]] || provision::info "✓ Dex client '${client_id}' registered successfully"
   printf '%s\n' "$client_secret"
 }

@@ -385,6 +385,17 @@ provision_argocd() {
   # the one an earlier run stored, and an old image would run under the new chart.
   local image_ref="$ARGOCD_IMAGE_TAG"
   [[ -n "$ARGOCD_IMAGE_TAG" && -n "$ARGOCD_IMAGE_DIGEST" ]] && image_ref+="@${ARGOCD_IMAGE_DIGEST}"
+  # The two secrets as JSON strings, which YAML reads as they are. jq takes them from the environment,
+  # so they are in no argument; bash -x would print the assignments. Not inside the text below: a
+  # substitution that fails there does not stop the run.
+  local webhook_json client_json
+  provision::xtrace_off
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+  webhook_json=$(jq -n 'env.ARGOCD_WEBHOOK_SECRET') && client_json=$(jq -n 'env.DEX_CLIENT_SECRET') || {
+    err "Could not encode the client secret and the webhook secret for the Helm values; Argo CD was not touched"
+    exit 1
+  }
+  provision::xtrace_restore
   {
     # NetworkPolicies (INFRA-214). Chart 10.x turns global.networkPolicy.create on by default,
     # and its argocd-server policy is always `ingress: [{}]`: it admits every source, past the
@@ -394,9 +405,6 @@ provision_argocd() {
     # component except the server gets its own policy back (ARGOCD_NETWORK_POLICIES), and
     # argocd-server is left to network-policies.sh (same namespace, Traefik, Pomerium,
     # Prometheus). The same keys exist in chart 9.x, where all of them default to off.
-    #
-    # The two secrets are written as JSON strings, which YAML reads as they are. jq takes them from
-    # the environment, so they are in no argument and in no bash -x output.
     cat <<YAML
 global:
   domain: ${ARGOCD_HOST}
@@ -409,9 +417,9 @@ configs:
   params:
     server.insecure: true
   secret:
-    githubSecret: $(jq -n 'env.ARGOCD_WEBHOOK_SECRET')
+    githubSecret: ${webhook_json}
     extra:
-      oidc.default.clientSecret: $(jq -n 'env.DEX_CLIENT_SECRET')
+      oidc.default.clientSecret: ${client_json}
   cm:
     url: https://${ARGOCD_HOST}
     admin.enabled: "${ARGOCD_ADMIN_ENABLED}"
@@ -511,7 +519,6 @@ server:
     enabled: false
 YAML
   } > "$values_file"
-  # A substitution that fails inside the text above does not stop the run by itself.
   if ! yq -e '(.configs.secret.githubSecret == strenv(ARGOCD_WEBHOOK_SECRET)) and
       (.configs.secret.extra."oidc.default.clientSecret" == strenv(DEX_CLIENT_SECRET))' "$values_file" >/dev/null 2>&1; then
     err "The Helm values do not hold the client secret and the webhook secret as they are; Argo CD was not touched"
@@ -750,13 +757,13 @@ configure_argocd_resources
 # Phase 6: Validation
 # ============================================================================
 
-# The client secret Argo CD logs in with is the one the live Dex configuration has. Call it through
-# provision::without_xtrace.
+# The client secret Argo CD logs in with is the one the live Dex configuration has, compared in base64
+# to the byte. Call it through provision::without_xtrace.
 # shellcheck disable=SC2329  # invoked through provision::without_xtrace
 oidc_secret_matches_dex() {
   local ours dex
-  ours=$(kubectl -n "$NAMESPACE_ARGOCD" get secret argocd-secret -o jsonpath='{.data.oidc\.default\.clientSecret}' 2>/dev/null | base64 -d 2>/dev/null) || return 1
-  dex=$(provision::dex_client_secret argocd "$NAMESPACE_SSO") || return 1
+  ours=$(kubectl -n "$NAMESPACE_ARGOCD" get secret argocd-secret -o jsonpath='{.data.oidc\.default\.clientSecret}' 2>/dev/null) || return 1
+  dex=$(provision::dex_client_secret_b64 argocd "$NAMESPACE_SSO") || return 1
   [[ -n "$ours" && "$ours" == "$dex" ]]
 }
 

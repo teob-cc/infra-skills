@@ -11,14 +11,19 @@
 #   STUB_ROLLOUT_FAIL  a Deployment whose rollout never finishes
 #   STUB_NO_REPLICAS   a Deployment scaled to zero: its rollout is finished, no pod is available
 #   STUB_READ_FAIL     config | secret | deploy: reading Dex's ConfigMap, a dex-client Secret or
-#                      Dex's Deployment fails
+#                      Dex's Deployment fails; late: the ConfigMap, once the script has waited for Dex
 #   STUB_APPLY_FAIL    Secret | ConfigMap: the API server rejects a write of this kind
 #   STUB_APPLY_LOST    Secret | ConfigMap: the write succeeds, but the object keeps its old value;
 #                      uris: the ConfigMap is written without the newest redirect URI of argocd
+#   STUB_SECRET_DROPS  1: with the write of a dex-client Secret, argocd loses its newest redirect URI
 #   STUB_APPLY_HANG    Secret | ConfigMap: the write takes a second ($STUB_STATE/hanging exists then)
 #   STUB_CHANGE        once | always: something else adds a client to Dex's ConfigMap just before
 #                      this script's first write, or before each
 #   STUB_CHANGE_DROP   a client id: that change deletes the Kubernetes Secret of this client as well
+#   STUB_CHANGE_SECRET a client id: that change gives this client's Kubernetes Secret the value "replaced"
+#   STUB_CHANGE_CLIENT a client id: that change adds this client, with the secret "replaced"
+#   STUB_LATE_CHANGE   once | always: something else adds a client to Dex's ConfigMap after Dex has
+#                      started and before its rollout is reported, the first time or each time
 #   STUB_RESTART_FAIL  1: Dex cannot be restarted
 #   STUB_NO_DEX        1: there is no Deployment of Dex
 #   STUB_ARGOCD_OIDC   the client secret in argocd-secret (default: the one in the Helm values)
@@ -44,6 +49,8 @@ write() { # write <apply|replace> <file>
     touch "$S/changed"
     N="other$(version)" yq -i '.staticClients += [{"id": strenv(N), "secret": "of-" + strenv(N)}]' "$S/dex-config.yaml"; bump
     [[ -z "${STUB_CHANGE_DROP:-}" ]] || rm -f "$S/secrets/dex-client-$STUB_CHANGE_DROP"
+    [[ -z "${STUB_CHANGE_SECRET:-}" ]] || printf replaced > "$S/secrets/dex-client-$STUB_CHANGE_SECRET"
+    [[ -z "${STUB_CHANGE_CLIENT:-}" ]] || yq -i '.staticClients += [{"id": strenv(STUB_CHANGE_CLIENT), "secret": "replaced"}]' "$S/dex-config.yaml"
   fi
   [[ "$kind" != "${STUB_APPLY_FAIL:-}" ]] || { echo "Error from server (Forbidden): $kind $name" >&2; exit 1; }
   [[ "$kind" != "${STUB_APPLY_HANG:-}" ]] || { touch "$S/hanging"; exec /bin/sleep 1; }
@@ -51,7 +58,8 @@ write() { # write <apply|replace> <file>
   case "$kind/$name" in
     Secret/dex-client-*)
       mkdir -p "$S/secrets"
-      yq -o=json . <<<"$doc" | jq -j '.stringData.secret // (.data.secret | @base64d)' > "$S/secrets/$name" ;;
+      yq -o=json . <<<"$doc" | jq -j '.stringData.secret // (.data.secret | @base64d)' > "$S/secrets/$name"
+      [[ -z "${STUB_SECRET_DROPS:-}" ]] || { yq -i 'del(.staticClients[0].redirectURIs[-1])' "$S/dex-config.yaml"; bump; } ;;
     ConfigMap/dex-config)
       doc=$(yq -o=json . <<<"$doc")
       if [[ "$1" == replace ]]; then
@@ -71,7 +79,11 @@ case "$*" in
   "config current-context") echo stub-fake ;;
   "rollout status "*)
     [[ "$*" == *--timeout=* ]] || { echo "kubectl stub: rollout status without --timeout" >&2; exit 1; }
-    [[ -z "${STUB_ROLLOUT_FAIL:-}" || "$*" != *"/${STUB_ROLLOUT_FAIL} "* ]] || { echo "error: timed out waiting for the condition" >&2; exit 1; } ;;
+    [[ -z "${STUB_ROLLOUT_FAIL:-}" || "$*" != *"/${STUB_ROLLOUT_FAIL} "* ]] || { echo "error: timed out waiting for the condition" >&2; exit 1; }
+    if [[ "$*" == *"/dex "* && -n "${STUB_LATE_CHANGE:-}" && ! ( "$STUB_LATE_CHANGE" == once && -e "$S/changed-late" ) ]]; then
+      touch "$S/changed-late"
+      N="late$(version)" yq -i '.staticClients += [{"id": strenv(N), "secret": "of-" + strenv(N)}]' "$S/dex-config.yaml"; bump
+    fi ;;
   "rollout restart deployment/dex"|"rollout restart deploy/dex"|"rollout restart deployment dex") restart_dex ;;
   "rollout restart "*) ;;
   "patch deployment dex --type=merge -p "*)
@@ -84,7 +96,7 @@ case "$*" in
     if [[ "$6" == name ]]; then echo deployment.apps/dex; else cat "$S/dex.json"; fi ;;
   "get pods "*) printf 'True False' ;;
   "get configmap dex-config"*)
-    [[ "${STUB_READ_FAIL:-}" != config ]] || { echo "Unable to connect to the server" >&2; exit 1; }
+    [[ "${STUB_READ_FAIL:-}" != config && ! ( "${STUB_READ_FAIL:-}" == late && "$(cat "$STUB_LOG")" == *"rollout status"* ) ]] || { echo "Unable to connect to the server" >&2; exit 1; }
     [[ -e "$S/dex-config.yaml" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
     doc=$(jq --rawfile c "$S/dex-config.yaml" --arg v "$(version)" \
       '.data."config.yaml" = $c | .metadata.resourceVersion = $v' "$S/config-map.json")
