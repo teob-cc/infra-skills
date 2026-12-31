@@ -2594,6 +2594,130 @@ read_live() {
   printf '%s' "$out"
 }
 
+# live_primary_pod: the primary instance of postgres-cluster, empty when the API server says that
+# there is none. Returns 1 when the pods cannot be read.
+live_primary_pod() {
+  local pods
+  # {.items[*]} and not {.items[0]}: the latter is an error on an empty list.
+  pods=$(read_live "the primary pod of postgres-cluster" -n "$NAMESPACE_POSTGRES" get pods \
+    -l cnpg.io/cluster=postgres-cluster,cnpg.io/instanceRole=primary \
+    -o jsonpath='{.items[*].metadata.name}') || return 1
+  printf '%s' "${pods%% *}"
+}
+
+# secret_in_file <file> <namespace> <name>: true when the YAML file (plain or SOPS, which leaves
+# kind and metadata readable) holds that Secret. Returns 1 when it does not, 2 when yq cannot tell.
+secret_in_file() {
+  local found
+  found=$(NS="$2" NAME="$3" yq eval 'select(.kind == "Secret" and .metadata.name == strenv(NAME) and .metadata.namespace == strenv(NS)) | .metadata.name' "$1") || return 2
+  [[ -n "$found" ]]
+}
+
+# ensure_generated_secret <label> <name> <file> <key> <manifest function>: a Secret in
+# NAMESPACE_POSTGRES whose value this script makes up once. Kept when the cluster has it; applied
+# from the envs repo's SOPS copy when there is one; otherwise generated, applied, and encrypted into
+# secrets.sops/<file> (the plaintext is removed). The value is never printed.
+#   <key> is the field that must be encrypted before the plaintext goes; <manifest function> prints
+#   the manifest with a new value.
+# Returns 1 on every failure. Callers use it before ||, where set -e is off, so each step that
+# writes says so itself. Call it through provision::without_xtrace.
+ensure_generated_secret() {
+  local label="$1" secret="$2" file="$3" key="$4" manifest_fn="$5"
+  local ns="$NAMESPACE_POSTGRES" dir="${ENVS_ROOT}/${ENV_NAME}" live f rc sops_copy="" manifest
+  local plain="${dir}/secrets.plain/${file}"
+
+  live=$(read_live "Secret ${ns}/${secret}" -n "$ns" get secret "$secret" -o name) || return 1
+  if [[ -n "$live" ]]; then
+    info "${label}: keeping the existing secret ${ns}/${secret}"
+    if [[ -f "$plain" ]]; then
+      warn "  a plaintext file is still at ${plain#"${ENVS_ROOT}/"}; if it is this secret:"
+      warn "  tools/sops/encrypt.sh ${ENV_NAME} ${file}, then delete the plaintext"
+    fi
+    return 0
+  fi
+
+  for f in "${dir}/secrets.sops/"*.yaml; do
+    [[ -f "$f" ]] || continue
+    rc=0; secret_in_file "$f" "$ns" "$secret" || rc=$?
+    case "$rc" in
+      0) sops_copy="$f"; break ;;
+      1) ;;
+      *) err "Could not read ${f#"${ENVS_ROOT}/"}, which may be the saved copy of secret ${ns}/${secret}; not generating a new one"
+         return 1 ;;
+    esac
+  done
+  if [[ -n "$sops_copy" ]]; then
+    info "${label}: applying ${secret} from ${sops_copy#"${ENVS_ROOT}/"}"
+    if ! command -v sops >/dev/null 2>&1 || ! manifest=$(sops -d "$sops_copy") || [[ -z "$manifest" ]]; then
+      err "Could not decrypt ${sops_copy#"${ENVS_ROOT}/"} (sops and the age key are needed);"
+      err "apply the env's secrets first: tools/sops/apply.sh ${ENV_NAME}"
+      return 1
+    fi
+    printf '%s\n' "$manifest" | kubectl apply -f - >/dev/null || {
+      err "Could not apply secret ${ns}/${secret} from ${sops_copy#"${ENVS_ROOT}/"} (kubectl's error is above)"
+      return 1
+    }
+    return 0
+  fi
+  if [[ -e "${dir}/secrets.sops/${file}" ]]; then
+    err "${ENV_NAME}/secrets.sops/${file} is there but does not hold secret ${ns}/${secret}; not overwriting it with a new one"
+    return 1
+  fi
+
+  provision::assert_plaintext_ignored "$plain" || return 1
+  if [[ -e "$plain" ]]; then
+    # An earlier run wrote it and then could not apply it. A second value would disagree with it.
+    secret_in_file "$plain" "$ns" "$secret" || {
+      err "${plain#"${ENVS_ROOT}/"} is there but does not hold secret ${ns}/${secret}; not overwriting it with a new one"
+      return 1
+    }
+    info "${label}: using the value that an earlier run left in ${plain#"${ENVS_ROOT}/"}"
+  else
+    manifest=$("$manifest_fn") || { err "Could not generate secret ${ns}/${secret}"; return 1; }
+    # Written beside it and renamed: a half-written file must not pass for the value.
+    ( umask 077
+      mkdir -p "${plain%/*}" && printf '%s\n' "$manifest" > "${plain}.tmp" && mv -f "${plain}.tmp" "$plain"
+    ) || { rm -f "${plain}.tmp"; err "Could not write ${plain#"${ENVS_ROOT}/"}"; return 1; }
+    info "${label}: generated a value for secret ${ns}/${secret}"
+  fi
+  unset manifest
+  kubectl apply -f "$plain" >/dev/null || {
+    err "Could not apply secret ${ns}/${secret} (kubectl's error is above)."
+    err "Its value stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}; the next run applies that one and generates none."
+    return 1
+  }
+  if command -v sops >/dev/null 2>&1 && \
+     "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$file" >/dev/null && \
+     grep -q "${key}: ENC\\[" "${dir}/secrets.sops/${file}"; then
+    rm -f "$plain"
+    info "  encrypted to ${ENV_NAME}/secrets.sops/${file} - commit it in the envs repo"
+  else
+    warn "  could not SOPS-encrypt it; the plaintext stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}:"
+    warn "  tools/sops/encrypt.sh ${ENV_NAME} ${file}, then delete the plaintext"
+  fi
+}
+
+# ensure_cluster_login_secret <name> <user> [<key> <value>...]: a login Secret of postgres-cluster.
+# The operator makes these but sometimes does not; then one with a new password, made only when the
+# API server says that there is none. create, not apply: the operator's own Secret, should it appear
+# meanwhile, wins. The password goes to kubectl on stdin; the arguments here are no secrets.
+# Returns 1 on every failure. Call it through provision::without_xtrace.
+ensure_cluster_login_secret() {
+  local name="$1" user="$2" ns="$NAMESPACE_POSTGRES" live pw; shift 2
+  live=$(read_live "Secret ${ns}/${name}" -n "$ns" get secret "$name" -o name) || return 1
+  [[ -z "$live" ]] || return 0
+  warn "Secret ${ns}/${name} missing - creating it manually"
+  pw=$(openssl rand -base64 24 | tr -d '\n') && [[ -n "$pw" ]] || { err "Could not generate a password for ${ns}/${name}"; return 1; }
+  {
+    printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\ntype: Opaque\ndata:\n' "$name" "$ns"
+    set -- username "$user" password "$pw" "$@"
+    while [[ $# -ge 2 ]]; do
+      printf '  %s: %s\n' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
+      shift 2
+    done
+  } | kubectl create -f - || { err "Could not create Secret ${ns}/${name} (kubectl's error is above)"; return 1; }
+}
+
 # ============================================================================
 # Phase 1: Install CloudNativePG Operator
 # ============================================================================
@@ -2757,66 +2881,29 @@ install_barman_plugin() {
   info "✓ Barman Cloud plugin installed"
 }
 
-# The plugin's S3 key. Kept when the cluster has it; applied from the envs repo's SOPS copy
-# when there is one (a rebuilt node, whose MinIO data came back from the NAS with this very
-# key in it); otherwise generated, applied, and encrypted into envs/<env>/secrets.sops.
-# The secret key is never printed.
-ensure_backup_s3_secret() {
-  local ns="$NAMESPACE_POSTGRES" secret="$PG_BACKUP_S3_SECRET" f sops_copy="" live
-  live=$(read_live "Secret ${ns}/${secret}" -n "$ns" get secret "$secret" -o name) || return 1
-  if [[ -n "$live" ]]; then
-    info "Backup S3 key: keeping the existing secret ${ns}/${secret}"
-    return 0
-  fi
-  for f in "${ENVS_ROOT}/${ENV_NAME}/secrets.sops/"*.yaml; do
-    [[ -f "$f" ]] || continue
-    if [[ -n "$(NS="$ns" NAME="$secret" yq eval 'select(.kind == "Secret" and .metadata.name == strenv(NAME) and .metadata.namespace == strenv(NS)) | .metadata.name' "$f" 2>/dev/null)" ]]; then
-      sops_copy="$f"
-      break
-    fi
-  done
-  if [[ -n "$sops_copy" ]]; then
-    info "Backup S3 key: applying ${secret} from ${sops_copy#"${ENVS_ROOT}/"}"
-    if ! command -v sops >/dev/null 2>&1 || ! sops -d "$sops_copy" | kubectl apply -f - >/dev/null; then
-      err "Could not decrypt ${sops_copy#"${ENVS_ROOT}/"} (sops and the age key are needed);"
-      err "apply the env's secrets first: tools/sops/apply.sh ${ENV_NAME}"
-      return 1
-    fi
-    return 0
-  fi
-
-  local plain="${ENVS_ROOT}/${ENV_NAME}/secrets.plain/${PG_BACKUP_SOPS_FILE}" key
-  provision::assert_plaintext_ignored "$plain" || return 1
-  key="$(openssl rand -base64 48 | tr -d '/+=\n' | cut -c1-40)"
-  ( umask 077
-    mkdir -p "$(dirname "$plain")"
-    cat > "$plain" <<YAML
+# The plugin's S3 key (ensure_generated_secret). On a rebuilt node the SOPS copy matters: its MinIO
+# data came back from the NAS with this very key in it.
+pg_backup_s3_manifest() {
+  local key
+  key=$(openssl rand -base64 48 | tr -d '/+=\n' | cut -c1-40) && [[ -n "$key" ]] || return 1
+  cat <<YAML
 # The MinIO access key of the Barman Cloud plugin (WAL archive and base backups of
-# postgres-cluster in ${ns}); its MinIO policy reaches bucket ${PG_BACKUP_BUCKET} only.
+# postgres-cluster in ${NAMESPACE_POSTGRES}); its MinIO policy reaches bucket ${PG_BACKUP_BUCKET} only.
 # Written by infra-skills tools/k3s/postgres.sh; never commit.
 apiVersion: v1
 kind: Secret
 metadata:
-  name: ${secret}
-  namespace: ${ns}
+  name: ${PG_BACKUP_S3_SECRET}
+  namespace: ${NAMESPACE_POSTGRES}
 type: Opaque
 stringData:
   ACCESS_KEY_ID: ${PG_BACKUP_S3_USER}
   ACCESS_SECRET_KEY: "${key}"
 YAML
-  )
-  unset key
-  kubectl apply -f "$plain" >/dev/null
-  info "Backup S3 key: generated a key into secret ${ns}/${secret}"
-  if command -v sops >/dev/null 2>&1 && \
-     "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$PG_BACKUP_SOPS_FILE" >/dev/null && \
-     grep -q 'ACCESS_SECRET_KEY: ENC\[' "${ENVS_ROOT}/${ENV_NAME}/secrets.sops/${PG_BACKUP_SOPS_FILE}"; then
-    rm -f "$plain"
-    info "  encrypted to ${ENV_NAME}/secrets.sops/${PG_BACKUP_SOPS_FILE} - commit it in the envs repo"
-  else
-    warn "  could not SOPS-encrypt it; the plaintext stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}:"
-    warn "  tools/sops/encrypt.sh ${ENV_NAME} ${PG_BACKUP_SOPS_FILE}, then delete the plaintext"
-  fi
+}
+ensure_backup_s3_secret() {
+  provision::without_xtrace ensure_generated_secret "Backup S3 key" "$PG_BACKUP_S3_SECRET" \
+    "$PG_BACKUP_SOPS_FILE" ACCESS_SECRET_KEY pg_backup_s3_manifest
 }
 
 # Bucket, bucket-scoped policy and the plugin's user, made with the mc that ships in the
@@ -2887,7 +2974,7 @@ ensure_backup_object_store() {
 
   kubectl get ns "$NAMESPACE_POSTGRES" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_POSTGRES"
   ensure_backup_s3_secret || { err "No S3 key for the plugin; continuous backup not set up"; exit 1; }
-  ensure_minio_bucket_and_user || exit 1
+  provision::without_xtrace ensure_minio_bucket_and_user || exit 1
 
   # The ObjectStore is the plugin's own CR, not the Cluster spec: applying it on a re-run
   # only carries PG_BACKUP_RETENTION and the endpoint over. An instanceSidecarConfiguration
@@ -2938,49 +3025,27 @@ barman_plugin_json() {
 # Enable pgvector extension in PostgreSQL databases
 # ============================================================================
 enable_pgvector_extension() {
-  local namespace="$NAMESPACE_POSTGRES"
-  
+  local pg_pod db
+
   # Wait a bit for the database to be fully ready
   sleep 5
-  
-  # Find a PostgreSQL pod
-  local pg_pod
-  pg_pod=$(kubectl -n "$namespace" get pods -l cnpg.io/cluster=postgres-cluster -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
-  
+
+  pg_pod=$(live_primary_pod) || exit 1
   if [[ -z "$pg_pod" ]]; then
     warn "No PostgreSQL pod found - skipping pgvector extension enablement"
     return 0
   fi
-  
-  # Get superuser credentials
-  if ! kubectl -n "$namespace" get secret postgres-cluster-superuser >/dev/null 2>&1; then
-    warn "PostgreSQL superuser secret not found - skipping pgvector extension enablement"
-    return 0
-  fi
-  
-  local superuser superpass
-  superuser=$(kubectl -n "$namespace" get secret postgres-cluster-superuser -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "postgres")
-  superpass=$(kubectl -n "$namespace" get secret postgres-cluster-superuser -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
-  
-  if [[ -z "$superpass" ]]; then
-    warn "Failed to retrieve superuser password - skipping pgvector extension enablement"
-    return 0
-  fi
-  
-  # Enable extension in postgres database (template database)
+
+  # As postgres over the pod's socket, as everywhere in this script: no password on a command line.
   info "Enabling pgvector extension in PostgreSQL..."
-  if kubectl -n "$namespace" exec "$pg_pod" -- env PGPASSWORD="$superpass" psql -U "$superuser" -d postgres -c "CREATE EXTENSION IF NOT EXISTS vector;" >/dev/null 2>&1; then
-    info "✓ pgvector extension enabled in postgres database"
-  else
-    warn "⚠ Failed to enable pgvector extension in postgres database (may already be enabled or image may not include pgvector)"
-  fi
-  
-  # Enable extension in app database
-  if kubectl -n "$namespace" exec "$pg_pod" -- env PGPASSWORD="$superpass" psql -U "$superuser" -d app -c "CREATE EXTENSION IF NOT EXISTS vector;" >/dev/null 2>&1; then
-    info "✓ pgvector extension enabled in app database"
-  else
-    warn "⚠ Failed to enable pgvector extension in app database (may already be enabled or image may not include pgvector)"
-  fi
+  for db in postgres app; do
+    if kubectl -n "$NAMESPACE_POSTGRES" exec "$pg_pod" -c postgres -- \
+         psql -U postgres -d "$db" -c "CREATE EXTENSION IF NOT EXISTS vector;" >/dev/null 2>&1; then
+      info "✓ pgvector extension enabled in ${db} database"
+    else
+      warn "⚠ Failed to enable pgvector extension in ${db} database (may already be enabled or image may not include pgvector)"
+    fi
+  done
 }
 
 # ============================================================================
@@ -3003,47 +3068,19 @@ pg_readonly_role_json() {
   }'
 }
 
-# The password Secret. Kept when the cluster has it; applied from the envs repo's
-# SOPS copy when there is one; otherwise generated, applied, and encrypted into
-# envs/<env>/secrets.sops (the plaintext is removed). The value is never printed.
-ensure_pg_readonly_secret() {
-  local ns="$NAMESPACE_POSTGRES" secret="$PG_READONLY_SECRET" f sops_copy="" live
-  live=$(read_live "Secret ${ns}/${secret}" -n "$ns" get secret "$secret" -o name) || return 1
-  if [[ -n "$live" ]]; then
-    info "Read-only login: keeping the existing secret ${ns}/${secret}"
-    return 0
-  fi
-  for f in "${ENVS_ROOT}/${ENV_NAME}/secrets.sops/"*.yaml; do
-    [[ -f "$f" ]] || continue
-    if [[ -n "$(NS="$ns" NAME="$secret" yq eval 'select(.kind == "Secret" and .metadata.name == strenv(NAME) and .metadata.namespace == strenv(NS)) | .metadata.name' "$f" 2>/dev/null)" ]]; then
-      sops_copy="$f"
-      break
-    fi
-  done
-  if [[ -n "$sops_copy" ]]; then
-    info "Read-only login: applying ${secret} from ${sops_copy#"${ENVS_ROOT}/"}"
-    if ! command -v sops >/dev/null 2>&1 || ! sops -d "$sops_copy" | kubectl apply -f - >/dev/null; then
-      err "Could not decrypt ${sops_copy#"${ENVS_ROOT}/"} (sops and the age key are needed);"
-      err "apply the env's secrets first: tools/sops/apply.sh ${ENV_NAME}"
-      return 1
-    fi
-    return 0
-  fi
-
-  local plain="${ENVS_ROOT}/${ENV_NAME}/secrets.plain/${PG_READONLY_SOPS_FILE}" pw
-  provision::assert_plaintext_ignored "$plain" || return 1
-  pw="$(openssl rand -base64 36 | tr -d '/+=\n' | cut -c1-40)"
-  ( umask 077
-    mkdir -p "$(dirname "$plain")"
-    cat > "$plain" <<YAML
+# The password Secret (ensure_generated_secret).
+pg_readonly_manifest() {
+  local pw
+  pw=$(openssl rand -base64 36 | tr -d '/+=\n' | cut -c1-40) && [[ -n "$pw" ]] || return 1
+  cat <<YAML
 # The password of the read-only Postgres role ${PG_READONLY_ROLE} (pg_read_all_data) of the CNPG cluster
-# postgres-cluster in ${ns}, read by CNPG (spec.managed.roles passwordSecret).
+# postgres-cluster in ${NAMESPACE_POSTGRES}, read by CNPG (spec.managed.roles passwordSecret).
 # Written by infra-skills tools/k3s/postgres.sh; never commit.
 apiVersion: v1
 kind: Secret
 metadata:
-  name: ${secret}
-  namespace: ${ns}
+  name: ${PG_READONLY_SECRET}
+  namespace: ${NAMESPACE_POSTGRES}
   labels:
     cnpg.io/reload: "true"
 type: kubernetes.io/basic-auth
@@ -3051,31 +3088,24 @@ stringData:
   username: ${PG_READONLY_ROLE}
   password: "${pw}"
 YAML
-  )
-  unset pw
-  kubectl apply -f "$plain" >/dev/null
-  info "Read-only login: generated a password into secret ${ns}/${secret}"
-  if command -v sops >/dev/null 2>&1 && \
-     "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$PG_READONLY_SOPS_FILE" >/dev/null && \
-     grep -q 'password: ENC\[' "${ENVS_ROOT}/${ENV_NAME}/secrets.sops/${PG_READONLY_SOPS_FILE}"; then
-    rm -f "$plain"
-    info "  encrypted to ${ENV_NAME}/secrets.sops/${PG_READONLY_SOPS_FILE} - commit it in the envs repo"
-  else
-    warn "  could not SOPS-encrypt it; the plaintext stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}:"
-    warn "  tools/sops/encrypt.sh ${ENV_NAME} ${PG_READONLY_SOPS_FILE}, then delete the plaintext"
-  fi
+}
+ensure_pg_readonly_secret() {
+  provision::without_xtrace ensure_generated_secret "Read-only login" "$PG_READONLY_SECRET" \
+    "$PG_READONLY_SOPS_FILE" password pg_readonly_manifest
 }
 
 # The managed role on an existing cluster (a new cluster gets it from its manifest),
-# then the session settings once CNPG reports the role.
+# then the session settings once CNPG reports the role. An empty PG_READONLY_ROLE means "not
+# configured" and is a skip; a Secret, cluster or pod that cannot be read or written fails the run.
 ensure_pg_readonly_role() {
   [[ -n "$PG_READONLY_ROLE" ]] || return 0
   log "=== Read-only login: ${PG_READONLY_ROLE} ==="
   local ns="$NAMESPACE_POSTGRES" role="$PG_READONLY_ROLE" cluster_json patch role_json
 
-  ensure_pg_readonly_secret || { warn "Read-only login skipped (no password secret)"; return 0; }
+  ensure_pg_readonly_secret || { err "Read-only login: no password secret, so the role ${role} was not set up"; exit 1; }
 
-  if ! cluster_json=$(kubectl -n "$ns" get cluster postgres-cluster -o json 2>/dev/null); then
+  cluster_json=$(read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o json) || exit 1
+  if [[ -z "$cluster_json" ]]; then
     warn "No CNPG cluster postgres-cluster in ${ns} - read-only login skipped"
     return 0
   fi
@@ -3106,14 +3136,15 @@ ensure_pg_readonly_role() {
     sleep 5
   done
   if [[ "$reconciled" != "true" ]]; then
+    # The loop takes a failed read for "not yet".
+    read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o name >/dev/null || exit 1
     warn "CNPG has not reconciled ${role} within 2 minutes (kubectl -n ${ns} get cluster postgres-cluster"
     warn "  -o jsonpath='{.status.managedRolesStatus}'); re-run this script to set its session settings."
     return 0
   fi
 
   local pg_pod
-  pg_pod=$(kubectl -n "$ns" get pod -l cnpg.io/cluster=postgres-cluster,cnpg.io/instanceRole=primary \
-             -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+  pg_pod=$(live_primary_pod) || exit 1
   if [[ -z "$pg_pod" ]]; then
     warn "No primary Postgres pod found - session settings of ${role} not checked"
     return 0
@@ -3141,7 +3172,8 @@ SQL
   then
     info "✓ ${role}: default_transaction_read_only=on, statement_timeout=30s, idle_in_transaction_session_timeout=60s"
   else
-    warn "Could not set the session settings of ${role} on ${ns}/${pg_pod}"
+    err "Could not set the session settings of ${role} on ${ns}/${pg_pod}: it may still write where it has the rights"
+    exit 1
   fi
 }
 
@@ -3150,9 +3182,11 @@ SQL
 # reloaded, not restarted, but a role whose stored password is still an MD5 hash can no
 # longer log in afterwards: check first (docs/POSTGRES-BACKUP.md, "md5 to SCRAM").
 warn_pg_hba_md5() {
-  local hba
-  hba=$(kubectl -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o json 2>/dev/null | \
-          jq -c '.spec.postgresql.pg_hba // []') || return 0
+  local cluster_json hba
+  cluster_json=$(read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
+    -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o json) || exit 1
+  [[ -n "$cluster_json" ]] || return 0
+  hba=$(jq -c '.spec.postgresql.pg_hba // []' <<< "$cluster_json")
   jq -e 'any(.[]; test("\\smd5\\s*$"))' <<< "$hba" >/dev/null || return 0
   local patch
   patch=$(jq -c '{spec: {postgresql: {pg_hba: map(sub("\\smd5\\s*$"; " scram-sha-256"))}}}' <<< "$hba")
@@ -3168,7 +3202,8 @@ warn_pg_hba_md5() {
 # is not patched; the patch is printed, as for image drift.
 ensure_cluster_backup() {
   local ns="$NAMESPACE_POSTGRES" cluster_json
-  cluster_json=$(kubectl -n "$ns" get cluster postgres-cluster -o json 2>/dev/null) || return 0
+  cluster_json=$(read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o json) || exit 1
+  [[ -n "$cluster_json" ]] || return 0
 
   if ! wal_archive_enabled; then
     if jq -e --arg p "$BARMAN_PLUGIN_NAME" '.spec.plugins[]? | select(.name == $p)' <<< "$cluster_json" >/dev/null; then
@@ -3302,21 +3337,9 @@ create_postgres_cluster() {
       warn "PG_RECOVER_FROM=${PG_RECOVER_FROM} ignored: postgres-cluster exists (it only bootstraps a new cluster); remove it from env.properties"
 
     # Ensure required secrets exist (CloudNativePG operator should create them but sometimes doesn't)
-    if ! kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-superuser >/dev/null 2>&1; then
-      warn "PostgreSQL superuser secret missing - creating it manually"
-      kubectl -n "$NAMESPACE_POSTGRES" create secret generic postgres-cluster-superuser \
-        --from-literal=username="postgres" \
-        --from-literal=password="$(openssl rand -base64 24)"
-    fi
-    if ! kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app >/dev/null 2>&1; then
-      warn "PostgreSQL app secret missing - creating it manually"
-      kubectl -n "$NAMESPACE_POSTGRES" create secret generic postgres-cluster-app \
-        --from-literal=username="app" \
-        --from-literal=password="$(openssl rand -base64 24)" \
-        --from-literal=host="postgres-cluster-rw.${NAMESPACE_POSTGRES}.svc.cluster.local" \
-        --from-literal=port="5432" \
-        --from-literal=dbname="app"
-    fi
+    provision::without_xtrace ensure_cluster_login_secret postgres-cluster-superuser postgres || exit 1
+    provision::without_xtrace ensure_cluster_login_secret postgres-cluster-app app \
+      host "postgres-cluster-rw.${NAMESPACE_POSTGRES}.svc.cluster.local" port 5432 dbname app || exit 1
 
     if [[ "$phase" == "Cluster in healthy state" ]]; then
       info "✓ PostgreSQL cluster is healthy"
@@ -3334,7 +3357,7 @@ create_postgres_cluster() {
     # ensure_pg_readonly_role. Unset PG_READONLY_ROLE renders the manifest exactly as before.
     local managed_block=""
     if [[ -n "$PG_READONLY_ROLE" ]]; then
-      ensure_pg_readonly_secret || warn "Read-only login: no password secret yet; CNPG will retry once it exists"
+      ensure_pg_readonly_secret || { err "Read-only login: no password secret, so postgres-cluster was not created"; exit 1; }
       managed_block="
   # Read-only login (PG_READONLY_ROLE); session settings: ensure_pg_readonly_role
   managed:
@@ -3476,6 +3499,11 @@ YAML
   done
 
   if [[ "$ready" != "true" ]]; then
+    # The loop shows a failed read as "Unknown". Not ready yet may go on to pgweb; a cluster that
+    # cannot be read, or is gone, may not.
+    live_cluster=$(read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
+      -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o name) || exit 1
+    [[ -n "$live_cluster" ]] || { err "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster is not there after it was applied"; exit 1; }
     warn "PostgreSQL cluster did not become ready in time (15 minutes)"
     warn "Check status with: kubectl -n $NAMESPACE_POSTGRES get cluster postgres-cluster"
     warn ""
@@ -3514,7 +3542,10 @@ deploy_postgres_exporter() {
   log "=== Phase 3: PostgreSQL Exporter Deployment ==="
 
   # Wait for cluster to be ready and get credentials
-  if ! kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app >/dev/null 2>&1; then
+  local app_secret
+  app_secret=$(read_live "Secret ${NAMESPACE_POSTGRES}/postgres-cluster-app" \
+    -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o name) || exit 1
+  if [[ -z "$app_secret" ]]; then
     warn "PostgreSQL app credentials not found - skipping postgres_exporter deployment"
     warn "Run provisioning again after cluster is ready"
     return 0
