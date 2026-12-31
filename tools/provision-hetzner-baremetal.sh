@@ -2945,9 +2945,9 @@ if $RUN_FOLLOWUP; then
     fi
     # No final marker: it stopped on the way, and there is no reboot to wait for. Anything else is judged after it.
     if [[ $POSTINSTALL_RC -ne 0 ]]; then
-      POSTINSTALL_STATE=$(provision::postinstall_state "${PROVISION_HOST}" ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}")
+      POSTINSTALL_STATE=$(provision::postinstall_state "${PROVISION_HOST}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}")
       if [[ "$POSTINSTALL_STATE" == incomplete ]]; then
-        provision::require_postinstall "${PROVISION_HOST}" ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" || exit 1
+        provision::require_postinstall "${PROVISION_HOST}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
       fi
     fi
 
@@ -3010,7 +3010,7 @@ if $RUN_FOLLOWUP; then
   fi
 
   # Nothing below may count the server as provisioned before its own marker and the NodePort guard say so.
-  provision::require_postinstall "${SSH_HOST_AFTER_REBOOT}" ssh -p ${SSH_PORT_FINAL} "${SSH_OPTS[@]}" || exit 1
+  provision::require_postinstall "${SSH_HOST_AFTER_REBOOT}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" || exit 1
 fi
 
 # Post-provisioning: Configure Tailscale device via API if available (runs for both new and existing installs)

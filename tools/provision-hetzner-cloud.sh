@@ -3602,9 +3602,9 @@ if $PROVISION_SERVER; then
     ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "cat >/root/postinstall.sh && chmod +x /root/postinstall.sh" <<< "$POSTINSTALL_CONTENT"
     # No final marker: it stopped on the way, and there is no reboot to wait for. Anything else is judged after it.
     if ! ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "export TERM=xterm; /bin/bash /root/postinstall.sh"; then
-      POSTINSTALL_STATE=$(provision::postinstall_state "${EXTERNAL_IP}" ssh -p ${SSH_PORT} "${SSH_OPTS[@]}")
+      POSTINSTALL_STATE=$(provision::postinstall_state "${EXTERNAL_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}")
       if [[ "$POSTINSTALL_STATE" == incomplete ]]; then
-        provision::require_postinstall "${EXTERNAL_IP}" ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" || exit 1
+        provision::require_postinstall "${EXTERNAL_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
       fi
     fi
 
@@ -3645,7 +3645,7 @@ if $PROVISION_SERVER; then
     ok "admin SSH is available"
 
     # Nothing below may count the server as provisioned before its own marker and the NodePort guard say so.
-    provision::require_postinstall "${SSH_HOST}" ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" || exit 1
+    provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
 
     if $WORKER_MODE; then
       # Worker node provisioning
@@ -3741,7 +3741,7 @@ AGENT
   else
     warn "admin SSH not available on ${SSH_HOST}:${SSH_PORT}"
     # No admin login: the postinstall may still have stopped before step 4, or finished and be out of reach.
-    provision::require_postinstall "${SSH_HOST}" ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" || exit 1
+    provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
   fi
 
   # Configure Tailscale device via API
