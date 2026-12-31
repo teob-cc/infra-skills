@@ -33,6 +33,8 @@
 #   STUB_LATE_SECRET   <client id>=<value>: at that moment this client's Kubernetes Secret gets another
 #                      value; without a value it is deleted
 #   STUB_RESTART_FAIL  1: Dex cannot be restarted
+#   STUB_NOTE_FAIL     1: the annotations of Dex's Deployment cannot be changed on their own
+#   STUB_FAIL_AFTER    ConfigMap | restart | note: this change is made, and then kubectl fails all the same
 #   STUB_NO_DEX        1: there is no Deployment of Dex
 #   STUB_ARGOCD_OIDC   the client secret in argocd-secret (default: the one in the Helm values)
 #   STUB_WEBHOOK       the webhook secret in argocd-secret (default: stub-value)
@@ -82,9 +84,10 @@ write() { # write <apply|replace> <file>
       cp "$S/dex-config.yaml" "$S/previous.yaml"
       jq -j '.data."config.yaml"' <<<"$doc" > "$S/dex-config.yaml"
       [[ "${STUB_APPLY_LOST:-}" != uris ]] || yq -i 'del(.staticClients[0].redirectURIs[-1])' "$S/dex-config.yaml"
-      bump ;;
+      bump; fail_after ConfigMap ;;
   esac
 }
+fail_after() { [[ "${STUB_FAIL_AFTER:-}" != "$1" ]] || { echo "Unable to connect to the server: EOF" >&2; exit 1; }; }
 [[ "${1:-}" == -n ]] && shift 2
 case "$*" in
   "config current-context") echo stub-fake ;;
@@ -106,8 +109,11 @@ case "$*" in
   "rollout restart deployment/dex"|"rollout restart deploy/dex"|"rollout restart deployment dex") restart_dex ;;
   "rollout restart "*) ;;
   "patch deployment dex --type=merge -p "*)
-    ! jq -e '.spec.template' <<<"$6" >/dev/null || restart_dex # only a new pod template restarts it
-    jq --argjson p "$6" '. * $p | del(.. | nulls)' "$S/dex.json" > "$S/dex.new" && mv "$S/dex.new" "$S/dex.json" ;;
+    [[ -z "${STUB_NO_DEX:-}" ]] || { echo 'Error from server (NotFound): deployments.apps "dex" not found' >&2; exit 1; }
+    what=note; ! jq -e '.spec.template' <<<"$6" >/dev/null || { what=restart; restart_dex; } # only a new pod template restarts it
+    [[ "$what" != note || -z "${STUB_NOTE_FAIL:-}" ]] || { echo "error: forbidden" >&2; exit 1; }
+    jq --argjson p "$6" '. * $p | del(.. | nulls)' "$S/dex.json" > "$S/dex.new" && mv "$S/dex.new" "$S/dex.json"
+    fail_after "$what" ;;
   "get deploy "*availableReplicas*) [[ "$3" == "${STUB_NO_REPLICAS:-}" ]] || printf 1 ;;
   "get deploy dex --ignore-not-found -o "*)
     [[ "${STUB_READ_FAIL:-}" != deploy ]] || { echo "Unable to connect to the server" >&2; exit 1; }

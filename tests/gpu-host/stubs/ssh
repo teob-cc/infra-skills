@@ -6,6 +6,7 @@
 # rule that was saved while the firewall was off; without one the default does.
 #   STUB_TAILNET  up (default) | down | hang (login waits, as in Tailscale SSH check mode) | other (another host answers)
 #   STUB_TS_DEV   the address of the host's tailscale0 (default 100.100.0.2; empty: no such interface)
+#   STUB_OPENSSH  the port of the host's application profile OpenSSH (default 22)
 #   STUB_SSHD_RC  exit code of the sshd hardening script (default 0)
 # The host has no NVIDIA driver; the script that would install one is kept in $STUB_HOST/nvidia.sh.
 set -uo pipefail
@@ -30,7 +31,8 @@ matches() { # matches <rule without action> <interface> <networks the client is 
       proto) [[ "$2" == tcp ]] || return 1; shift 2 ;;
       to) [[ "$2" == any || "$2" == "$addr" ]] || return 1; shift 2 ;;
       port) holds22 "$2" || return 1; shift 2 ;;
-      ssh|OpenSSH|Admin) shift ;; # Admin: a profile of this host, with 22/tcp
+      OpenSSH) holds22 "${STUB_OPENSSH:-22}" || return 1; shift ;;
+      ssh|Admin) shift ;; # Admin: a profile of this host, with 22/tcp
       [0-9]*) holds22 "$1" || return 1; shift ;;
       *) return 1 ;;
     esac

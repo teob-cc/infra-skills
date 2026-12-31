@@ -8,10 +8,13 @@
 #      tool that failed, or over a configuration that is not Dex's; a rejected or lost write is an
 #      error; each object is written at most once per attempt; a change by something else in between
 #      is kept, a Kubernetes Secret it replaced too; a secret that a shell variable cannot hold is
-#      refused, and so is a change that YAML anchors would carry to another client; Dex is restarted
+#      refused, and so is a change that YAML anchors would carry to another client, and a configuration
+#      that loses values when it is read (merge keys, a key given twice, a secret that is not text); Dex is restarted
 #      exactly when it does not run the configuration that is there, also when that changes or is put
 #      back while the script waits for Dex, and then after a run that ended early too; no secret in
 #      arguments, in the xtrace output, in the message about a failed write or in a file left behind;
+#      when kubectl fails, the messages leave open whether the change was made; a change of the GitHub
+#      orgs takes back the note of what Dex runs;
 #   2. argocd.sh runs end to end while the old pods are still around; a rollout that never finishes,
 #      a server with zero replicas, a rejected write, or an argocd-secret with another client secret
 #      than Dex, to the byte, fails the run; a Dex that is not ready is only a warning, repeated in the last lines
@@ -21,7 +24,7 @@
 #   4. lint: no script selects Dex pods by a label the Dex chart does not set; no yq call uses `empty`,
 #      which only jq has;
 #   5. identity.sh counts the ready cert-manager pods as one number, also when none is ready, and does
-#      not call a Dex with zero replicas ready.
+#      not call a Dex with zero replicas ready; its wait takes no pod without container statuses for ready.
 # Usage: tests/argocd/run.sh   (needs yq, jq; one check of 4 needs the real helm, skipped without it)
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -262,23 +265,52 @@ check "a ConfigMap that cannot be read is not called absent" bash -c \
   'grep -q "Could not read ConfigMap" "$1" && ! grep -q "not been provisioned" "$1"' _ "$WORK/reg.err"
 
 echo "-- values shared through YAML anchors"
-anchors() { # anchors <list|merge>: argocd and bare share the redirect list, or everything but the id
-  if [[ "$1" == list ]]; then
-    printf 'issuer: https://x\nstaticClients:\n  - id: argocd\n    secret: secret-in-dex\n    redirectURIs: &u [%s]\n  - id: bare\n    secret: of-bare\n    redirectURIs: *u\n' "$URI"
-  else
-    printf 'issuer: https://x\nshared: &s {secret: secret-in-dex, redirectURIs: [%s]}\nstaticClients:\n  - id: argocd\n    <<: *s\n  - id: bare\n    <<: *s\n' "$URI"
-  fi >"$STUB_STATE/dex-config.yaml"
+anchors() { # argocd and bare share the redirect list, argocd takes its secret through an alias
+  printf 'issuer: https://x\ns: &s secret-in-dex\nstaticClients:\n  - id: argocd\n    secret: *s\n    redirectURIs: &u [%s]\n  - id: bare\n    secret: of-bare\n    redirectURIs: *u\n' "$URI" >"$STUB_STATE/dex-config.yaml"
 }
-for how in list merge; do
-  for id in argocd bare; do
-    fresh "anchor-$how-$id"; anchors "$how"; keep
-    check "shared $how, a new URI for $id: an error" refused "$id" "$NEW"
-    check "shared $how, a new URI for $id: nothing written, says why" bash -c '[[ "$1" == yes ]] && grep -q "YAML anchors" "$2"' _ "$(untouched && echo yes)" "$WORK/reg.err"
+for id in argocd bare; do
+  fresh "anchor-$id"; anchors; keep
+  check "shared list, a new URI for $id: an error" refused "$id" "$NEW"
+  check "shared list, a new URI for $id: nothing written, says why" bash -c '[[ "$1" == yes ]] && grep -q "YAML anchors" "$2"' _ "$(untouched && echo yes)" "$WORK/reg.err"
+done
+fresh anchor-app; anchors
+check "shared list, another client: runs" register app "$NEW"
+check "shared list, another client: added, the two still share" bash -c '[[ "$1" == yes ]] && grep -q "redirectURIs: \*" "$2"' _ "$(in_step app && echo yes)" "$STUB_STATE/dex-config.yaml"
+fresh anchor-same; anchors; check "shared list, nothing to add: runs" register argocd "$URI"
+check "shared list, nothing to add: the secret behind the alias is returned" test "$(out)" = secret-in-dex
+
+echo "-- YAML that loses values when it is read"
+secret_b64() { bash -euo pipefail -c 'source "$1/tools/provision-common.sh"; provision::dex_client_secret_b64 "$2"' _ "$REPO" "$1" >"$WORK/reg.out" 2>"$WORK/reg.err"; }
+nosecret() { ! secret_b64 "$1"; }
+n=0
+while IFS='|' read -r why client more; do # the configuration: a client argocd with these lines, and what else is there
+  for id in argocd app; do
+    n=$((n+1)); fresh "lossy$n"; printf stored-in-k8s >"$STUB_STATE/secrets/dex-client-argocd"
+    printf "issuer: https://x\n${more}staticClients:\n  - id: argocd\n    redirectURIs: [%s]\n    ${client}\n" "$URI" >"$STUB_STATE/dex-config.yaml"; keep
+    check "'$client$more', client $id: an error" refused "$id" "$NEW"
+    check "'$client$more', client $id: nothing written, the Kubernetes Secret as it was, says '$why'" bash -c \
+      '[[ "$1" == yes/stored-in-k8s ]] && grep -qF -- "$2" "$3" && grep -q "Write the values out" "$3"' _ "$(untouched && echo yes)/$(k8s argocd)" "$why" "$WORK/reg.err"
+    check "'$client$more', client $id: no secret in the message" bash -c '! grep -qE "of-argocd|0123" "$1"' _ "$WORK/reg.err"
   done
-  fresh "anchor-$how-app"; anchors "$how"
-  check "shared $how, another client: runs" register app "$NEW"
-  check "shared $how, another client: added, the two still share" bash -c '[[ "$1" == yes ]] && grep -qE "(redirectURIs|<<): \*" "$2"' _ "$(in_step app && echo yes)" "$STUB_STATE/dex-config.yaml"
-  fresh "anchor-$how-same"; anchors "$how"; check "shared $how, nothing to add: runs" register argocd "$URI"
+  check "'$client$more': dex_client_secret_b64 refuses it too, and says why" bash -c '[[ "$1" == yes ]] && grep -qF -- "$2" "$3"' _ \
+    "$(nosecret argocd && [[ -z "$(out)" ]] && echo yes)" "$why" "$WORK/reg.err"
+done <<'T'
+merge key (<<)|<<: {secret: of-argocd}|
+merge key (<<)|<<: *s|shared: &s {secret: of-argocd}\n
+merge key (<<)|!!merge <<: {secret: of-argocd}|
+merge key (<<)|<<: [*s]|shared: &s {secret: of-argocd}\n
+merge key (<<)|secret: of-argocd|connectors: [{config: {<<: {a: b}}}]\n
+same key twice|secret: of-argocd\n    secret:|
+same key twice|secret: of-argocd|staticClients: [{id: app, secret: first}]\n
+not text|secret: false|
+not text|secret: 0123|
+not text|secret: *s|shared: &s 0123\n
+not text|secret: !!binary b2YtYXJnb2Nk|
+T
+for v in '"<<"' "'<<: {secret: x}'" '"0123"' 'a<<b'; do
+  n=$((n+1)); fresh "lossy$n"; printf 'issuer: https://x\n# <<: *s\nstaticClients:\n  - id: argocd\n    name: "<<"\n    secret: %s\n' "$v" >"$STUB_STATE/dex-config.yaml"
+  want=$(dex argocd .secret)
+  check "the text $v is no merge key and no number: runs, the secret stays" bash -c '[[ "$1" == "yes $2" ]]' _ "$(register argocd "$NEW" && in_step argocd && echo yes) $(out)" "$want"
 done
 
 echo "-- secrets that a shell variable cannot hold"
@@ -328,6 +360,7 @@ jq|-Rsc .
 jq|annotations[$a]
 base64|-d
 yq|with(.staticClients
+yq|explode(.)
 T
 fresh broken-secret; keep; broken jq '{apiVersion: "v1"'
 PATH="$WORK/shims:$PATH" check "the new Secret cannot be built: an error" refused argocd "$URI"
@@ -358,6 +391,34 @@ check "a Deployment that does not say what it runs: the next run leaves it alone
 printf '# by hand\n' >>"$STUB_STATE/dex-config.yaml"; register argocd "$URI" || true
 check "a configuration changed by something else: Dex is restarted to load it" bash -c '[[ "$1 $2" == "2 yes" ]]' _ "$(restarts)" "$(loaded && echo yes)"
 check "the patch keeps the rest of the pod template" test "$(jq -r .spec.template.metadata.labels.app "$STUB_STATE/dex.json")" = dex
+for what in ConfigMap restart note; do # kubectl fails, and the change was made all the same
+  fresh "after-$what"; rc=0; STUB_FAIL_AFTER=$what register app "$NEW" || rc=$?
+  check "$what changed, and then kubectl fails: an error, only a warning for the note" test "$rc" = "$([[ "$what" == note ]] && echo 0 || echo 1)"
+  check "$what changed, and then kubectl fails: the message leaves open what happened" bash -c \
+    'grep -qE "may (have been made|still run its previous|restart Dex once more)" "$1" && ! grep -qE "is not registered as asked|it still runs|the next run restarts|re-run tries again" "$1"' _ "$WORK/reg.err"
+  check "$what changed, and then kubectl fails: after a re-run Dex runs the client" bash -c '[[ "$1" == yes ]]' _ "$(register app "$NEW" && loaded && in_step app && echo yes)"
+done
+
+note() { jq -r '.metadata.annotations["infra-skills/dex-config-sha256"] // "none"' "$STUB_STATE/dex.json"; }
+github() { # github <name>: as fresh, with the org a; Dex runs that, and its Deployment says so
+  fresh "$1"; yq -i '.connectors = [{"type": "github", "config": {"orgs": [{"name": "a"}]}}]' "$STUB_STATE/dex-config.yaml"
+  annotated; printf secret-in-dex >"$STUB_STATE/secrets/dex-client-argocd"; keep
+}
+github orgs-note; check "dex_set_github_orgs, a new org: runs" orgs
+check "dex_set_github_orgs, a new org: Dex runs it, the note of the old configuration is gone" bash -c '[[ "$1" == "yes none" ]]' _ "$(loaded && echo yes) $(note)"
+cp "$STUB_STATE/before.yaml" "$STUB_STATE/dex-config.yaml" # and then someone undoes the change
+check "dex_set_github_orgs, then the change is undone: a registration restarts Dex" bash -c '[[ "$1" == yes ]]' _ "$(register argocd "$URI" && loaded && echo yes)"
+github orgs-same; yq -i '.connectors[0].config.orgs += {"name": "b"}' "$STUB_STATE/dex-config.yaml"; annotated; keep; before=$(note)
+check "dex_set_github_orgs, nothing to change: runs" orgs
+check "dex_set_github_orgs, nothing to change: nothing written, the note stays" bash -c '[[ "$1" == "yes $2" ]]' _ "$(untouched && echo yes) $(note)" "$before"
+for c in STUB_NOTE_FAIL=1 STUB_READ_FAIL=deploy; do
+  github "orgs-$c"; before=$(note)
+  check "dex_set_github_orgs, the note cannot be taken back ($c): an error" bash -c '[[ "$1" == yes ]]' _ "$(export "${c?}"; norgs && echo yes)"
+  check "dex_set_github_orgs, the note cannot be taken back ($c): nothing changed, says so" bash -c \
+    '[[ "$1" == "yes $2" ]] && grep -q "orgs were not changed" "$3"' _ "$(untouched && echo yes) $(note)" "$before" "$WORK/reg.err"
+done
+github orgs-nodex; STUB_NO_DEX=1 check "dex_set_github_orgs, no Deployment of Dex: runs" orgs
+check "dex_set_github_orgs, no Deployment of Dex: the org is there" test "$(yq '.connectors[0].config.orgs[].name' "$STUB_STATE/dex-config.yaml" | xargs)" = "a b"
 fresh nodeploy; STUB_NO_DEX=1 check "no Deployment of Dex: runs" register app "$NEW"
 check "no Deployment of Dex: a warning, no restart" bash -c '[[ "$1" == 0 ]] && grep -q "No Deployment" "$2"' _ "$(restarts)" "$WORK/reg.err"
 fresh slow; annotated; printf secret-in-dex >"$STUB_STATE/secrets/dex-client-argocd"
@@ -580,6 +641,24 @@ dexready() { # dexready <available replicas> [rollout exit code]: what validate_
 check "Dex with one replica: ready" grep -q "✓ Dex is ready" <<<"$(dexready 1)"
 for n in "" 0; do check "Dex with zero replicas ('$n'): not ready" grep -q "✗ Dex not ready" <<<"$(dexready "$n")"; done
 check "Dex in a rollout that does not finish: not ready" grep -q "✗ Dex not ready" <<<"$(dexready 1 1)"
+sed -n '/^wait_until_ready() {/,/^}/p' "$REPO/tools/k3s/identity.sh" >"$WORK/wait.sh"
+waits() { # waits <cert-manager pods> <sso pods>: wait_until_ready, one look; a pod is a list of its containers' ready values, or null
+  CM=$1 SSO=$2 bash -euo pipefail -c '
+    info() { :; }; warn() { :; }; sleep() { exit 9; }
+    kubectl() { local p=$CM; [[ "$2" != sso ]] || p=$SSO; case "$*" in
+      "get ns "*) ;;
+      *metadata.name*) jq -r "map(\"pod\") | join(\" \")" <<<"$p" ;;
+      *"-o json") jq "{items: map({status: (if . == null then {phase: \"Pending\"} else {containerStatuses: map({ready: .})} end)})}" <<<"$p" ;; esac; }
+    source "$1"
+    NAMESPACE_CERT_MANAGER=cert-manager NAMESPACE_SSO=sso SKIP_CERT_MANAGER=false SKIP_DEX=false SKIP_POMERIUM=false DEX_HOST=""
+    wait_until_ready 0' _ "$WORK/wait.sh"
+}
+notyet() { local rc=0; waits "$@" || rc=$?; [[ "$rc" == 1 ]]; }
+check "wait_until_ready: all containers ready" waits '[[true], [true, true]]' '[[true]]'
+for p in '[[true], null]' '[null]' '[[true], []]' '[[true, false]]' '[]'; do
+  check "wait_until_ready: cert-manager pods $p are not ready" notyet "$p" '[[true]]'
+  check "wait_until_ready: sso pods $p are not ready" notyet '[[true]]' "$p"
+done
 
 echo
 if (( fails )); then echo "$fails check(s) failed" >&2; exit 1; fi

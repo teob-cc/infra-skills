@@ -326,7 +326,8 @@ spares_tailnet_ssh() { # spares_tailnet_ssh <rule>: this rule cannot match an IP
   return 1
 }
 opens_ssh_everywhere() { # opens_ssh_everywhere <rule>: this rule admits 22/tcp on every interface, from everywhere
-  [[ "$1" =~ ^ufw\ (allow|limit)\ (in\ )?(log\ |log-all\ )?(ssh|OpenSSH|([0-9][0-9,:]*)(/tcp)?)$ ]] || return 1
+  # `ssh` is the service, 22/tcp. The name of a profile, OpenSSH too, does not tell its ports.
+  [[ "$1" =~ ^ufw\ (allow|limit)\ (in\ )?(log\ |log-all\ )?(ssh|([0-9][0-9,:]*)(/tcp)?)$ ]] || return 1
   [ -z "${BASH_REMATCH[5]}" ] || has22 "${BASH_REMATCH[5]}"
 }
 names_ipv4() { # names_ipv4 <rule>: this rule has an IPv4 address, so it exists for IPv4 only

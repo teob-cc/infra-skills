@@ -1354,7 +1354,7 @@ wait_until_ready() {
         local total ready
         total=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | wc -w | tr -d ' ')
         if [[ "$total" -gt 0 ]]; then
-          ready=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -o json | jq -r '[.items[] | ( ( .status.containerStatuses // [] ) | all(.ready == true) )] | map(select(.==true)) | length' 2>/dev/null || echo 0)
+          ready=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get pods -o json | jq -r '[.items[] | ( ( .status.containerStatuses // [] ) | length > 0 and all(.ready == true) )] | map(select(.==true)) | length' 2>/dev/null || echo 0)
           if [[ "$ready" == "$total" ]]; then
             cm_ok="true"
           fi
@@ -1369,7 +1369,7 @@ wait_until_ready() {
         local total2 ready2
         total2=$(kubectl -n "$NAMESPACE_SSO" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | wc -w | tr -d ' ')
         if [[ "$total2" -gt 0 ]]; then
-          ready2=$(kubectl -n "$NAMESPACE_SSO" get pods -o json | jq -r '[.items[] | ( ( .status.containerStatuses // [] ) | all(.ready == true) )] | map(select(.==true)) | length' 2>/dev/null || echo 0)
+          ready2=$(kubectl -n "$NAMESPACE_SSO" get pods -o json | jq -r '[.items[] | ( ( .status.containerStatuses // [] ) | length > 0 and all(.ready == true) )] | map(select(.==true)) | length' 2>/dev/null || echo 0)
           if [[ "$ready2" == "$total2" ]]; then
             sso_ok="true"
           fi

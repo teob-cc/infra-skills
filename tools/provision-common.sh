@@ -961,6 +961,18 @@ provision::_dex_config_valid() {
     and ((.staticClients // []) | type == "array"))' >/dev/null 2>&1
 }
 
+# stdin: a Dex configuration. Counts what it would lose or change unseen when it is read as JSON, as
+# "<merge keys> <maps with a key twice> <client ids and secrets that are not text>": yq leaves out what
+# a merge key (<<) brings in, of a key given twice only the last value counts, and 0123 without quotes
+# becomes 123. An alias (*name) of a value is read as that value.
+provision::_dex_config_lossy() {
+  yq eval '[
+    ([.. | select(kind == "map") | keys | .[] | select(. == "<<")] | length),
+    ([.. | select(kind == "map") | keys | select(length != (unique | length))] | length),
+    ([explode(.) | .staticClients[] | (.id, .secret) | select(tag != "!!str" and tag != "!!null")] | length)
+  ] | join(" ")' - 2>/dev/null
+}
+
 # stdin: a Dex configuration. Prints its clients with this id as a JSON array.
 provision::_dex_client() {
   yq eval -o=json -I=0 '.' - | jq -c --arg id "$1" '[(.staticClients // [])[] | select(.id == $id)]'
@@ -992,9 +1004,9 @@ provision::_dex_config_hash() {
 }
 
 # Print the ConfigMap dex-config of a namespace as JSON; fails, and prints none, when it cannot be
-# read, does not exist or holds no Dex configuration.
+# read, does not exist, holds no Dex configuration, or one that cannot be read without a loss.
 provision::_dex_config() {
-  local namespace_sso="$1" doc
+  local namespace_sso="$1" doc lossy why=""
   doc=$(kubectl -n "$namespace_sso" get configmap dex-config --ignore-not-found -o json) || {
     provision::error "Could not read ConfigMap 'dex-config' in namespace '${namespace_sso}'"
     return 1
@@ -1012,7 +1024,19 @@ provision::_dex_config() {
     provision::error "  kubectl -n ${namespace_sso} get configmap"
     return 1
   fi
-  if ! printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_config_valid; then
+  lossy=$(printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_config_lossy) || lossy=""
+  case "$lossy" in
+    [1-9]*) why="a YAML merge key (<<)" ;;
+    "0 "[1-9]*) why="a map with the same key twice" ;;
+    "0 0 "[1-9]*) why="a client whose id or secret is not text, such as a number without quotes" ;;
+  esac
+  if [[ -n "$why" ]]; then
+    provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' has ${why}: a client secret could get lost, so this stops here"
+    provision::error "  Write the values out where they are used, each key once, an id or a secret in quotes:"
+    provision::error "    kubectl -n ${namespace_sso} edit configmap dex-config"
+    return 1
+  fi
+  if [[ "$lossy" != "0 0 0" ]] || ! printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_config_valid; then
     provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' holds no usable Dex configuration"
     provision::error "  (config.yaml must be a map with an issuer; staticClients, if set, a list)"
     provision::error "  Look at it:  kubectl -n ${namespace_sso} get configmap dex-config -o yaml"
@@ -1239,7 +1263,7 @@ provision::_dex_register_attempt() {
       rc=$?
       [[ "$answer" != *"(Conflict)"* ]] || return 75
       provision::_secret_write_error "ConfigMap 'dex-config'" "$namespace_sso" "$rc" "$answer"
-      provision::error "  Dex client '${client_id}' is not registered as asked"
+      provision::error "  The change may have been made all the same. Re-run: that checks Dex client '${client_id}' again"
       return 1
     }
     wrote=true
@@ -1292,7 +1316,7 @@ provision::_dex_register_attempt() {
     return 75
   fi
   [[ "$dex_started" == false ]] || provision::_dex_note_hash "$namespace_sso" "$hash" ||
-    provision::warn "Could not note on Deployment 'dex' which configuration it runs; the next run restarts Dex once more"
+    provision::warn "Could not confirm the note on Deployment 'dex' of the configuration it runs; the next run may restart Dex once more"
   stored_now=$(provision::_dex_client_k8s_secret "$client_id" "$namespace_sso") || {
     provision::error "Could not check the secret of Dex client '${client_id}' after the wait; re-run"
     return 1
@@ -1323,7 +1347,7 @@ provision::_dex_load() { # NAMESPACE_SSO HASH_OF_THE_CONFIGURATION HASH_DEX_RUNS
     patch=$(jq -nc --arg a "$PROVISION_DEX_HASH_ANNOTATION" '{metadata: {annotations: {($a): null}},
         spec: {template: {metadata: {annotations: {"infra-skills/dex-restarted-at": (now | tostring)}}}}}') &&
       kubectl -n "$1" patch deployment dex --type=merge -p "$patch" >/dev/null || {
-      provision::error "Could not restart Dex: it still runs its previous configuration. A re-run tries again."
+      provision::error "Could not confirm the restart of Dex: it may still run its previous configuration. Re-run to check it."
       provision::error "  By hand:  kubectl -n $1 rollout restart deployment/dex"
       return 1
     }
@@ -1353,7 +1377,7 @@ provision::warn_dex_not_ready() {
 provision::dex_set_github_orgs() {
   local namespace_sso="$1"; shift
   [[ $# -gt 0 && -n "$1" ]] || { provision::error "dex_set_github_orgs: the environment's own org is required"; return 1; }
-  local cfg want new cm_file
+  local cfg want new cm_file loaded
   cfg=$(kubectl -n "$namespace_sso" get configmap dex-config -o yaml 2>/dev/null | yq eval '.data."config.yaml"' -) || {
     provision::error "Dex ConfigMap 'dex-config' not found in '${namespace_sso}'"; return 1; }
   want=$(printf '%s\n' "$@" | jq -R . | jq -sc 'map(select(length > 0)) | unique')
@@ -1362,6 +1386,14 @@ provision::dex_set_github_orgs() {
         "$(printf '%s' "$new" | yq eval -o=json -I=0 '[.connectors[] | select(.type == "github") | .config.orgs[].name] | sort' -)" ]]; then
     provision::info "Dex GitHub orgs already exactly: $*"
     return 0
+  fi
+  # Dex is about to run something else, so the note of what it runs goes first.
+  loaded=$(provision::_dex_loaded_hash "$namespace_sso") || { provision::error "  The Dex GitHub orgs were not changed"; return 1; }
+  if [[ "$loaded" != no-deployment && "$loaded" != unknown ]]; then
+    provision::_dex_note_hash "$namespace_sso" "" || {
+      provision::error "Could not take back the note on Deployment 'dex' of the configuration it runs; the Dex GitHub orgs were not changed. Re-run"
+      return 1
+    }
   fi
   cm_file=$(mktemp)
   cat > "$cm_file" <<EOF

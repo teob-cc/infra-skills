@@ -15,7 +15,8 @@
 #      rule that may open SSH is reported, and then the script does not call SSH closed; a rule in
 #      front of the tailscale0 rule that can block SSH over Tailscale keeps the open rule; a firewall
 #      that is off, with a saved rule that could block the login in use, is not switched on, also when
-#      ufw lists that rule behind an allow: it may be one for IPv6 that really comes first;
+#      ufw lists that rule behind an allow: it may be one for IPv6 that really comes first, and the
+#      allow of a profile such as OpenSSH may be for another port;
 #   6. --nvidia-driver reaches the script sent to the host; a value that is no driver branch is refused;
 #   7. a tool that fails, here or on the host, is not taken for an answer.
 # Usage: tests/gpu-host/run.sh
@@ -207,7 +208,13 @@ for r in "ufw deny 3389" "ufw deny out 25/tcp" "ufw deny 22/udp" "ufw reject in 
   check "saved '$r': does not concern SSH, the firewall goes on, reachable over Tailscale" bash -c \
     '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@100.100.0.2 true' _ "$(rc "savedspare$n")" "$STUB_HOST"
 done
-for r in "ufw allow 22/tcp" "ufw limit OpenSSH"; do
+for port in 22 2222; do
+  n=$((n+1)); fresh "savedprofile$n"; saved "ufw allow OpenSSH" "ufw deny from 192.0.2.0/24"; STUB_OPENSSH=$port STUB_TAILNET=down run "savedprofile$n"
+  check "saved profile OpenSSH ($port) in front of a deny: proves nothing, the firewall stays off, the deny is named" stays_off "savedprofile$n" "ufw deny from 192.0.2.0/24"
+  n=$((n+1)); fresh "savedprofile$n"; saved "ufw allow OpenSSH" "ufw deny 3389"; STUB_OPENSSH=$port STUB_TAILNET=down run "savedprofile$n"
+  check "saved profile OpenSSH ($port) without a deny for SSH: the firewall goes on, reachable over the LAN" bash -c '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@192.0.2.20 true' _ "$(rc "savedprofile$n")" "$STUB_HOST"
+done
+for r in "ufw allow 22/tcp" "ufw limit ssh"; do
   n=$((n+1)); fresh "savedfirst$n"; saved "$r" "ufw deny from 192.0.2.0/24"; STUB_TAILNET=down run "savedfirst$n"
   check "saved '$r' in front of a deny with an IPv4 address: the firewall goes on, reachable over the LAN" bash -c '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@192.0.2.20 true' _ "$(rc "savedfirst$n")" "$STUB_HOST"
 done
