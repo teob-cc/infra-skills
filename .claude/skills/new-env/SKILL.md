@@ -72,7 +72,8 @@ ACME_EMAIL=<acme-email>
 # UFW_ALLOW_WG1=true         # 81/udp
 # K3S_AUDIT_LOG=true
 # Optional — the public network interfaces, on which the NodePort range is closed. Only for a host where the
-# postinstall says it cannot tell (default: every interface with a default route and a public address):
+# postinstall says it cannot tell (default: every interface with a default route and a public address), or with a public
+# address on an interface without a default route. It must name every public interface; k3s does not start otherwise:
 # PUBLIC_INTERFACES="eth0 eth1"
 # Optional — Hetzner image name prefix for bare-metal (default Ubuntu-2404-noble):
 # BASE_OS_IMAGE=Ubuntu-2604-resolute

@@ -176,7 +176,8 @@ Every postinstall sets these on a new host:
 - **NodePorts** 30000-32767 (TCP, UDP, SCTP) are closed on the public interfaces, by an nftables table and a
   systemd unit of their own, `infra-nodeport-guard`. This happens before Tailscale and k3s are installed, and
   the postinstall stops there when it fails: no completion marker, no reboot, SSH open as before, and the
-  provisioner exits 1. Fix the cause it names and run the same command again. Public interfaces are
+  provisioner exits 1. Fix the cause it names and run the same command again. k3s starts only while the
+  guard's check passes, at every boot and every restart ("When the NodePort guard fails" below). Public interfaces are
   those with a default route and a public address. When that is ambiguous (a default route on an interface with only private
   addresses behind NAT, for one) it refuses; name them then in env.properties: `PUBLIC_INTERFACES="eth0 eth1"`.
 - **sshd** takes keys only: `PasswordAuthentication`, `KbdInteractiveAuthentication` (the other way
@@ -239,15 +240,51 @@ for the two firewall rules without their switch, and for a pending reboot. Each 
    networks keep them, and ingress on 443 is not affected. A pod's `hostPort` outside that range is still public.
    ```bash
    bash -c 'source tools/provision-common.sh; provision::nodeport_guard_script' | ssh admin@<host> sudo bash -s
-   ssh admin@<host> sudo nft list table inet infra_nodeports   # the counter shows what was dropped
+   ssh admin@<host> sudo /usr/local/sbin/infra-nodeport-guard-check   # what is really loaded, against the interfaces of now
+   ssh admin@<host> sudo nft list table inet infra_nodeports          # the counter shows what was dropped
    ```
    It changes nothing when it cannot tell which interfaces are public; name them then:
-   `provision::nodeport_guard_script "eth0 eth1"`. Its last line says what is really loaded, and running it again
-   replaces the rules in one step. Undo: `sudo systemctl disable --now infra-nodeport-guard`. Do not enable Ubuntu's `nftables.service`:
+   `provision::nodeport_guard_script "eth0 eth1"`. Running it again replaces the rules in one step. A running k3s is
+   not touched, but from now on it starts only while the check passes. Do not enable Ubuntu's `nftables.service`:
    its default configuration flushes the rules of k3s and UFW.
+
+   Undo, all of it:
+   ```bash
+   sudo rm /etc/systemd/system/k3s.service.d/infra-nodeport-guard.conf /etc/systemd/system/k3s-agent.service.d/infra-nodeport-guard.conf
+   sudo systemctl disable --now infra-nodeport-guard
+   sudo rm /etc/systemd/system/infra-nodeport-guard.service /etc/infra-nodeport-guard.nft /usr/local/sbin/infra-nodeport-guard-check
+   sudo systemctl daemon-reload
+   sudo nft delete table inet infra_nodeports
+   ```
+   Stopping or disabling the unit alone does not open the ports. While the unit's file is there, the
+   provisioners take the server for one whose guard fails, not for one from before the guard: they stop with
+   an error instead of a warning. On a server that was set up with the guard that stays so after the undo.
 4. **Reboot**, if doctor says one is pending: in a window, one host at a time.
 
-Tests: `tests/host-hardening/run.sh` (no server needed).
+#### When the NodePort guard fails
+
+One check decides: `sudo /usr/local/sbin/infra-nodeport-guard-check` passes only when the loaded rules close the range
+on every public interface the host has now, and it says what is wrong otherwise. When it fails at boot, k3s (server or
+agent) stays down; SSH, Tailscale and the network do not wait for it. systemd tries k3s again every 5 seconds, so k3s
+comes up by itself after the repair:
+
+- the rules are gone or changed: `sudo systemctl reload-or-restart infra-nodeport-guard`. A plain `systemctl start`
+  does nothing while the unit counts as active;
+- the interfaces changed (another uplink, IPv6 on a second one): install the guard again as in step 3 above, with the
+  names in `PUBLIC_INTERFACES` when env.properties has them;
+- then run the check again.
+
+A k3s that runs already is never stopped by the guard. Not covered: interfaces that change between two checks. Nothing
+watches them; the next start of k3s, run of the provisioner or run of the check finds it, so run the check after a change
+to the network. A public address on an interface without a default route has to be named in `PUBLIC_INTERFACES`. When k3s
+is restarted and held back, the pods and port redirects of the earlier k3s stay until a reboot or `k3s-killall.sh`.
+
+The provisioners ask the server the same question over SSH at the end of every run, on a finished server too. So a
+finished server that does not answer over SSH, or whose admin login fails, now ends the run with exit 1: its state
+is unknown. After a reboot they ask for up to 3 minutes, because SSH answers before the guard's unit has run.
+
+Tests: `tests/host-hardening/run.sh` (no server needed) and `tests/host-hardening/live.sh` (the guard with a real nft and
+systemd, in a Docker container without network).
 
 Both options write `envs/<env>/kubeconfig.yaml` with the Tailscale IP as the API server address,
 and save an encrypted copy to `envs/<env>/secrets.sops/kubeconfig` (commit it). The plaintext
