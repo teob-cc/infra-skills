@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Stand-in for curl in tests/host-hardening/run.sh: nothing is contacted, every call fails.
+exit 1

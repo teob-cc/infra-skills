@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl in tests/nexus-publisher/run.sh: the context matches the fake env; the Nexus admin
+# Secret holds admin / STUB_ADMIN_PASS (empty when STUB_NO_ADMIN=1). Calls go to STUB_LOG.
+printf 'kubectl %s\n' "$*" >> "${STUB_LOG:?}"
+case " $* " in
+  *" config current-context "*) echo "stub-fake" ;;
+  *" get secret nexus-admin-credentials "*)
+    [[ "${STUB_NO_ADMIN:-}" == 1 ]] && exit 1
+    case "$*" in
+      *username*) printf admin | base64 ;;
+      *password*) printf '%s' "${STUB_ADMIN_PASS:?}" | base64 ;;
+    esac ;;
+  *) echo "kubectl stub: unexpected: $*" >&2; exit 1 ;;
+esac

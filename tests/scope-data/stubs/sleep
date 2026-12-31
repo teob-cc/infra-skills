@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# sleep stand-in: the wait loops of kafka.sh and scylla.sh poll the stubs, no need to wait.
+exit 0

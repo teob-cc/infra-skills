@@ -233,9 +233,11 @@ tools/k3s/argocd.sh <env-name>
   `argocd-initial-admin-secret` is deleted: everyone logs in through Dex. Break-glass:
   `ARGOCD_ADMIN_ENABLED=true tools/k3s/argocd.sh <env>`, then set a bcrypt password in
   `argocd-secret` (the script's summary prints the command)
-- Version pins `ARGOCD_CHART_VERSION` (9.4.15) and `ARGOCD_IMAGE_TAG` (v3.3.17): argo-helm has no
-  chart for ArgoCD 3.3.10+ yet, so the image tag is overridden on the 9.4.15 chart. Clear
-  `ARGOCD_IMAGE_TAG` once a chart ships the wanted version
+- Version pins `ARGOCD_CHART_VERSION` (10.20.12), `ARGOCD_IMAGE_TAG` (v3.6.6) and
+  `ARGOCD_IMAGE_DIGEST`; they move together. An `ARGOCD_IMAGE_TAG` of your own is used without the
+  default digest; an empty one takes the chart's appVersion
+- A re-run upgrades an existing install to the pins with one `helm upgrade`, CRDs included (see
+  "Upgrading Argo CD" below)
 - The Dex client secret and the GitHub webhook secret reach `argocd-secret` through the Helm
   values (`configs.secret`), not a `kubectl patch`. Helm 4 upgrades server-side, and a field
   last written by `kubectl patch` with a different value is a conflict that stops the upgrade.
@@ -260,6 +262,35 @@ g, <github-org>:admins, role:admin
 # All org members → read-only access
 g, <github-org>:*, role:readonly
 ```
+
+**Upgrading Argo CD**: `tools/k3s/argocd.sh <env>` moves an existing install to the pins in one
+`helm upgrade`, across several minors if need be. The CRDs are part of the chart and move with it.
+1. Read the upstream upgrade notes of every minor in between and the changelog in the chart's README.
+2. Save the Argo CD objects and the release values. Both files hold secrets: keep them private and
+   outside the repo.
+   ```bash
+   umask 077
+   kubectl -n argocd exec sts/argocd-application-controller -- argocd admin export -n argocd > argocd-export.yaml
+   helm -n argocd get values argocd -o yaml > argocd-values.yaml
+   helm -n argocd history argocd
+   ```
+3. Look for field conflicts first; the server only checks, nothing is written:
+   ```bash
+   helm template argocd argo-cd/argo-cd --version <chart> -n argocd -f argocd-values.yaml \
+     | kubectl apply --server-side --field-manager=helm --dry-run=server -f -
+   ```
+   A conflict names the field and the manager that owns it. If the chart's value is the right one,
+   run the script with `ARGOCD_FORCE_CONFLICTS=true`.
+4. Run the script. All Argo CD pods restart, and Redis starts with an empty cache. Apps keep running.
+5. Hard-refresh the apps and read the diff of each one that turned `OutOfSync` before the next
+   commit to the envs repo, which auto-sync would apply. From 3.5 on Argo CD renders charts with
+   Helm 4, which treats `null` values differently.
+
+To go back, re-run the script with the old pins: `ARGOCD_CHART_VERSION=<old> ARGOCD_IMAGE_TAG=<old>`.
+The CRDs go back too, so fields that only the newer version knows are dropped from the objects.
+
+The `argocd` CLI should be the server's version. The one in the server pod always is:
+`kubectl -n argocd exec deploy/argocd-server -- argocd version --client`.
 
 ### 3. Registry (`registry.sh`)
 

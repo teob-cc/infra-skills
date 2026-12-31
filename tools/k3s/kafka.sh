@@ -37,6 +37,38 @@ set -euo pipefail
 #
 # Sizing (test defaults; prod overrides via env vars):
 #   KAFKA_STORAGE_SIZE=100Gi KAFKA_MEMORY=3Gi KAFKA_HEAP=2g tools/k3s/kafka.sh prod
+#
+# Topology (defaults: one broker, the static PV above, the operator in NAMESPACE_KAFKA):
+#   KAFKA_REPLICAS=1         brokers (combined controller+broker) in the KafkaNodePool
+#   KAFKA_RF=1               offsets / transaction-state / share-coordinator topics,
+#                            default.replication.factor
+#   KAFKA_MIN_ISR=1          transaction.state.log.min.isr, share-coordinator min ISR,
+#                            min.insync.replicas. Needs 1 <= KAFKA_MIN_ISR <= KAFKA_RF <= KAFKA_REPLICAS.
+#   KAFKA_STORAGE_CLASS=     empty: the static PV on KAFKA_DATA_DIR pinned to KAFKA_NODE.
+#                            Set (e.g. local-path): one dynamic PVC per broker of that class
+#                            (KAFKA_STORAGE_SIZE, deleteClaim false), no PV, no node pin.
+#                            Required when KAFKA_REPLICAS > 1.
+#   KAFKA_SCOPE=             scope mode (entity scopes, INFRA-269): every pod of this Kafka
+#                            (brokers, entity operator, kafka-exporter) gets required node
+#                            affinity infra-skills/scope=<scope> and tolerates the taint
+#                            infra-skills/scope=<scope>:NoSchedule; brokers get required pod
+#                            anti-affinity on kubernetes.io/hostname. The Kafbat UI is skipped
+#                            unless --force-console. App credentials default to
+#                            APP_NAMESPACE=NAMESPACE_KAFKA.
+#   STRIMZI_OPERATOR_NAMESPACE=NAMESPACE_KAFKA  namespace of the operator's Helm release
+#   STRIMZI_WATCH_NAMESPACES=  empty: the operator watches its release namespace only.
+#                            Set (comma-separated): one operator for several Kafka namespaces
+#                            (the chart's ClusterRoles allow one release per cluster). The
+#                            namespaces are created when missing; the release's current list is
+#                            kept and the new names are added (an upgrade never drops one).
+#   KAFKA_TXN_PREFIX=        --provision-credentials: also allow transactional ids with this
+#                            prefix (Write, Describe), e.g. "teob-"
+# A scope's Kafka, as tools/k3s/scope.sh runs it:
+#   NAMESPACE_KAFKA=scope-a KAFKA_SCOPE=a KAFKA_REPLICAS=3 KAFKA_RF=3 KAFKA_MIN_ISR=2 \
+#     KAFKA_STORAGE_CLASS=local-path STRIMZI_OPERATOR_NAMESPACE=strimzi-operator \
+#     STRIMZI_WATCH_NAMESPACES=scope-a,scope-b tools/k3s/kafka.sh prod --skip-console
+# KafkaUser files: envs/<env>/kafka-users/<app>.yaml for NAMESPACE_KAFKA=kafka, else
+# envs/<env>/kafka-users/<namespace>/<app>.yaml; each run re-applies the files of its namespace.
 # ============================================================================
 
 REPO_ROOT="$(cd "$(dirname "$0")"/../.. && pwd)"
@@ -161,6 +193,67 @@ err() { echo "[kafka:error] $*" >&2; }
 # Apps create their topics (or declare KafkaTopics); the broker does not auto-create them.
 : "${KAFKA_AUTO_CREATE_TOPICS:=false}"
 : "${KAFKA_SUPERUSER:=admin}"
+# Topology (see the header): brokers, replication, storage, scope placement, operator placement
+: "${KAFKA_REPLICAS:=1}"
+: "${KAFKA_RF:=1}"
+: "${KAFKA_MIN_ISR:=1}"
+: "${KAFKA_STORAGE_CLASS:=}"
+: "${KAFKA_SCOPE:=}"
+: "${STRIMZI_OPERATOR_NAMESPACE:=$NAMESPACE_KAFKA}"
+: "${STRIMZI_WATCH_NAMESPACES:=}"
+: "${KAFKA_TXN_PREFIX:=}"
+# A scope's apps run in the scope namespace; elsewhere they default to "default" as before.
+if [[ -n "$KAFKA_SCOPE" ]]; then
+  : "${APP_NAMESPACE:=$NAMESPACE_KAFKA}"
+fi
+
+# validate_topology: the broker count, replication settings, storage, scope and operator
+# placement fit together. Runs before anything is applied.
+validate_topology() {
+  local v ns
+  for v in KAFKA_REPLICAS KAFKA_RF KAFKA_MIN_ISR; do
+    if [[ ! "${!v}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+      err "${v}=${!v}: not a number from 1 to 999"
+      exit 1
+    fi
+  done
+  if (( KAFKA_MIN_ISR > KAFKA_RF || KAFKA_RF > KAFKA_REPLICAS )); then
+    err "Need 1 <= KAFKA_MIN_ISR <= KAFKA_RF <= KAFKA_REPLICAS (got min ISR ${KAFKA_MIN_ISR}, RF ${KAFKA_RF}, replicas ${KAFKA_REPLICAS})"
+    exit 1
+  fi
+  if (( KAFKA_REPLICAS > 1 )) && [[ -z "$KAFKA_STORAGE_CLASS" ]]; then
+    err "KAFKA_REPLICAS=${KAFKA_REPLICAS} needs KAFKA_STORAGE_CLASS (e.g. local-path): the static PV holds one broker"
+    exit 1
+  fi
+  if [[ -n "$KAFKA_SCOPE" ]] && ! provision::scope_name_valid "$KAFKA_SCOPE"; then
+    err "KAFKA_SCOPE=${KAFKA_SCOPE}: not a scope name (lowercase letters, digits, '-'; at most 20 chars)"
+    exit 1
+  fi
+  if [[ -n "$STRIMZI_WATCH_NAMESPACES" ]]; then
+    for ns in ${STRIMZI_WATCH_NAMESPACES//,/ }; do
+      if [[ ! "$ns" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+        err "STRIMZI_WATCH_NAMESPACES: '${ns}' is not a namespace name"
+        exit 1
+      fi
+    done
+    if [[ "$NAMESPACE_KAFKA" != "$STRIMZI_OPERATOR_NAMESPACE" && ",${STRIMZI_WATCH_NAMESPACES}," != *",${NAMESPACE_KAFKA},"* ]]; then
+      err "STRIMZI_WATCH_NAMESPACES=${STRIMZI_WATCH_NAMESPACES} does not list NAMESPACE_KAFKA=${NAMESPACE_KAFKA}"
+      exit 1
+    fi
+  elif [[ "$NAMESPACE_KAFKA" != "$STRIMZI_OPERATOR_NAMESPACE" ]]; then
+    err "STRIMZI_OPERATOR_NAMESPACE=${STRIMZI_OPERATOR_NAMESPACE} differs from NAMESPACE_KAFKA=${NAMESPACE_KAFKA}: set STRIMZI_WATCH_NAMESPACES (it must list ${NAMESPACE_KAFKA})"
+    exit 1
+  fi
+}
+
+if [[ "$SHOW_CREDENTIALS" != "true" && "$SHOW_RESOURCES" != "true" && "$WATCH" != "true" && \
+      "$PROVISION_CREDENTIALS" != "true" && "$DASHBOARD_ONLY" != "true" ]]; then
+  validate_topology
+fi
+if [[ -n "$KAFKA_TXN_PREFIX" && ! "$KAFKA_TXN_PREFIX" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  err "KAFKA_TXN_PREFIX=${KAFKA_TXN_PREFIX}: only letters, digits, '.', '_' and '-'"
+  exit 1
+fi
 
 # Kafbat UI (Apache-2.0 fork of provectus kafka-ui) — pgweb pattern: Deployment +
 # Pomerium-routed Ingress. Pinned to v1.5.0: v1.5.1 was published the day this was
@@ -188,7 +281,13 @@ DATA_PV="kafka-data-pv"
 SUPERUSER_SECRET="${KAFKA_SUPERUSER}"   # the User Operator names the Secret after the KafkaUser
 BOOTSTRAP_SERVERS="${KAFKA_CLUSTER_NAME}-kafka-bootstrap.${NAMESPACE_KAFKA}.svc.cluster.local:9093"
 KAFKA_BIN="/opt/kafka/bin"
-USERS_DIR="$ENVS_ROOT/${ENV_NAME}/kafka-users"
+# KafkaUser files: kafka-users/ for the default namespace (the layout before scopes), a
+# subfolder per namespace otherwise, so the same app id in two scopes gets two files.
+USERS_SUBDIR="kafka-users"
+if [[ "$NAMESPACE_KAFKA" != "kafka" ]]; then
+  USERS_SUBDIR="kafka-users/${NAMESPACE_KAFKA}"
+fi
+USERS_DIR="$ENVS_ROOT/${ENV_NAME}/${USERS_SUBDIR}"
 METRICS_RULES_FILE="$REPO_ROOT/tools/k3s/kafka/kafka-metrics-config.yml"
 DASHBOARD_FILE="$REPO_ROOT/tools/k3s/kafka/kafka-journal-dashboard.json"
 : "${NAMESPACE_OBSERVABILITY:=observability}"
@@ -253,6 +352,12 @@ remember_cluster_id() {
 
 recorded_cluster_id() {
   kubectl -n "$NAMESPACE_KAFKA" get configmap "$CLUSTER_ID_CM" -o jsonpath='{.data.clusterId}' 2>/dev/null || true
+}
+
+# The number of Ready broker pods of the pool
+ready_brokers() {
+  kubectl -n "$NAMESPACE_KAFKA" get pods -l "strimzi.io/cluster=${KAFKA_CLUSTER_NAME},strimzi.io/pool-name=${KAFKA_POOL_NAME}" \
+    -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null | grep -cx True || true
 }
 
 require_broker() {
@@ -416,6 +521,8 @@ fi
 #       bootstrap servers, username, password for the app)
 #   kafka-users/<app>.yaml  the KafkaUser (no secret in it; kafka.sh re-applies every file
 #       in this directory, so a rebuilt cluster gets its users back)
+# Outside the namespace "kafka" (a scope's Kafka) the files are
+#   secrets.plain/<app>-kafka-<namespace>.secret.yaml and kafka-users/<namespace>/<app>.yaml.
 # The KafkaUser is kept out of secrets.plain on purpose: tools/sops/apply.sh runs before
 # this script and would fail on a kind whose CRD is not installed yet.
 provision_credentials() {
@@ -441,7 +548,13 @@ provision_credentials() {
   require_broker
 
   local secrets_dir="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
-  local secret_file="${secrets_dir}/${app_id}-kafka.secret.yaml"
+  # Outside the default namespace the file names carry the namespace: the same app id may
+  # have credentials in several scopes' Kafkas.
+  local secret_base="${app_id}-kafka"
+  if [[ "$NAMESPACE_KAFKA" != "kafka" ]]; then
+    secret_base="${app_id}-kafka-${NAMESPACE_KAFKA}"
+  fi
+  local secret_file="${secrets_dir}/${secret_base}.secret.yaml"
   local user_file="${USERS_DIR}/${app_id}.yaml"
   mkdir -p "$secrets_dir" "$USERS_DIR"
 
@@ -498,6 +611,15 @@ YAML
   # idempotent produce. KAFKA_ACL_PREFIX='*' grants every resource of those types.
   local pattern="prefix" name="$acl_prefix"
   if [[ "$acl_prefix" == "*" ]]; then pattern="literal"; fi
+  # KAFKA_TXN_PREFIX: transactional ids outside the app prefix (e.g. "teob-" for a Pekko
+  # app's producers), Write and Describe only.
+  local txn_acl=""
+  if [[ -n "$KAFKA_TXN_PREFIX" ]]; then
+    txn_acl=$'\n'"      - resource: { type: transactionalId, name: \"${KAFKA_TXN_PREFIX}\", patternType: prefix }"
+    txn_acl+=$'\n'"        operations: [Write, Describe]"
+    txn_acl+=$'\n'"        host: \"*\""
+    info "Adding a transactionalId ACL for prefix ${KAFKA_TXN_PREFIX} (KAFKA_TXN_PREFIX)"
+  fi
   info "Creating KafkaUser manifest: ${user_file} (ACL prefix: ${acl_prefix})"
   cat > "$user_file" <<YAML
 # Written by tools/k3s/kafka.sh --provision-credentials ${app_id}; re-applied by every
@@ -528,7 +650,7 @@ spec:
         host: "*"
       - resource: { type: transactionalId, name: "${name}", patternType: ${pattern} }
         operations: [Write, Describe]
-        host: "*"
+        host: "*"${txn_acl}
       - resource: { type: cluster }
         operations: [IdempotentWrite, Describe]
         host: "*"
@@ -558,8 +680,8 @@ YAML
   info "Bootstrap servers:  ${BOOTSTRAP_SERVERS}"
   info "Mechanism:          SCRAM-SHA-512 (SASL_PLAINTEXT, internal listener)"
   info ""
-  info "Encrypt for git:    tools/sops/encrypt.sh ${ENV_NAME} ${app_id}-kafka.secret.yaml"
-  info "Commit:             envs/${ENV_NAME}/kafka-users/${app_id}.yaml"
+  info "Encrypt for git:    tools/sops/encrypt.sh ${ENV_NAME} ${secret_base}.secret.yaml"
+  info "Commit:             envs/${ENV_NAME}/${USERS_SUBDIR}/${app_id}.yaml"
   echo ""
   exit 0
 }
@@ -605,6 +727,21 @@ log "Starting Kafka provisioning for environment: ${ENV_NAME}"
 # ============================================================================
 # Phase 1: Strimzi cluster operator
 # ============================================================================
+# The operator release's current watch list, sorted, one per line (empty when not installed).
+strimzi_current_watch_list() {
+  helm get values strimzi-cluster-operator -n "$STRIMZI_OPERATOR_NAMESPACE" -o json 2>/dev/null |
+    jq -r '(.watchNamespaces // []) | if type == "array" then .[] else empty end' 2>/dev/null | sort -u || true
+}
+
+# strimzi_watch_list <current list>: the list the release should carry, the current list plus
+# STRIMZI_WATCH_NAMESPACES, without the release namespace (always watched), sorted, one per
+# line. An upgrade never drops a namespace another scope's Kafka may live in.
+strimzi_watch_list() {
+  # shellcheck disable=SC2086  # the comma-separated list splits into words on purpose
+  printf '%s\n' "$1" ${STRIMZI_WATCH_NAMESPACES//,/ } |
+    grep -vx -e "$STRIMZI_OPERATOR_NAMESPACE" -e '' | sort -u || true
+}
+
 install_operator() {
   log "=== Phase 1: Strimzi operator ==="
 
@@ -613,8 +750,19 @@ install_operator() {
     return 0
   fi
 
+  # Shared: one operator release (STRIMZI_OPERATOR_NAMESPACE) watching several Kafka
+  # namespaces. Otherwise the release lives in NAMESPACE_KAFKA (validate_topology).
+  local shared=false
+  if [[ -n "$STRIMZI_WATCH_NAMESPACES" ]]; then
+    shared=true
+  fi
+
   if [[ "$FORCE_CLEANUP" == "true" ]]; then
-    info "Force cleanup requested - removing Kafka CRs and operator"
+    if [[ "$shared" == "true" ]]; then
+      info "Force cleanup requested - removing the Kafka CRs (the shared operator in ${STRIMZI_OPERATOR_NAMESPACE} stays: other namespaces use it)"
+    else
+      info "Force cleanup requested - removing Kafka CRs and operator"
+    fi
     # Order: the CRs while the operator still runs (it removes what it owns), then the
     # operator. CRDs, the namespace, KafkaUsers/KafkaTopics and the PV/PVC stay
     # (deleteClaim: false, Retain), so topics and data survive a reinstall; the cluster
@@ -622,11 +770,23 @@ install_operator() {
     remember_cluster_id
     kubectl -n "$NAMESPACE_KAFKA" delete kafka.kafka.strimzi.io "$KAFKA_CLUSTER_NAME" --ignore-not-found=true --timeout=120s || true
     kubectl -n "$NAMESPACE_KAFKA" delete kafkanodepool "$KAFKA_POOL_NAME" --ignore-not-found=true --timeout=120s || true
-    helm uninstall strimzi-cluster-operator --namespace "$NAMESPACE_KAFKA" --ignore-not-found=true
+    if [[ "$shared" != "true" ]]; then
+      helm uninstall strimzi-cluster-operator --namespace "$STRIMZI_OPERATOR_NAMESPACE" --ignore-not-found=true
+    fi
     info "✓ Force cleanup completed"
   fi
 
   kubectl get ns "$NAMESPACE_KAFKA" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_KAFKA"
+
+  # The watched namespaces must exist before the chart puts its RoleBindings in them.
+  local watch_list="" current_list="" ns
+  if [[ "$shared" == "true" ]]; then
+    current_list=$(strimzi_current_watch_list)
+    watch_list=$(strimzi_watch_list "$current_list")
+    for ns in "$STRIMZI_OPERATOR_NAMESPACE" $watch_list; do
+      kubectl get ns "$ns" >/dev/null 2>&1 || kubectl create ns "$ns"
+    done
+  fi
 
   # Helm installs chart CRDs on first install only and never upgrades them. Apply them
   # server-side from the pinned chart on every run instead, so a STRIMZI_VERSION bump
@@ -637,24 +797,31 @@ install_operator() {
   info "✓ CRDs applied"
 
   local installed=""
-  installed=$(helm list -n "$NAMESPACE_KAFKA" -o json 2>/dev/null | \
+  installed=$(helm list -n "$STRIMZI_OPERATOR_NAMESPACE" -o json 2>/dev/null | \
     jq -r '.[] | select(.name=="strimzi-cluster-operator") | .chart' || true)
-  if [[ "$installed" == "strimzi-kafka-operator-${STRIMZI_VERSION}" ]] && \
-     kubectl -n "$NAMESPACE_KAFKA" get deploy strimzi-cluster-operator >/dev/null 2>&1; then
+  if [[ "$installed" == "strimzi-kafka-operator-${STRIMZI_VERSION}" && "$current_list" == "$watch_list" ]] && \
+     kubectl -n "$STRIMZI_OPERATOR_NAMESPACE" get deploy strimzi-cluster-operator >/dev/null 2>&1; then
     info "Strimzi operator ${STRIMZI_VERSION} already installed"
     return 0
   fi
 
-  info "Installing Strimzi operator (chart ${STRIMZI_VERSION})..."
   # watchNamespaces empty = the release namespace only: the Kafka cluster, its users and
-  # topics all live in ${NAMESPACE_KAFKA}.
+  # topics all live in ${NAMESPACE_KAFKA}. Shared: the release namespace plus the list.
+  local watch_args=()
+  if [[ -n "$watch_list" ]]; then
+    watch_args=(--set "watchNamespaces={$(paste -sd, - <<<"$watch_list")}")
+    info "Installing Strimzi operator (chart ${STRIMZI_VERSION}) in ${STRIMZI_OPERATOR_NAMESPACE}, watching: $(paste -sd' ' - <<<"$watch_list")..."
+  else
+    info "Installing Strimzi operator (chart ${STRIMZI_VERSION})..."
+  fi
   helm upgrade --install strimzi-cluster-operator "$STRIMZI_CHART" \
-    --namespace "$NAMESPACE_KAFKA" \
+    --namespace "$STRIMZI_OPERATOR_NAMESPACE" \
     --version "$STRIMZI_VERSION" \
     --skip-crds \
     --set resources.requests.cpu=100m \
     --set resources.requests.memory=384Mi \
     --set resources.limits.memory=384Mi \
+    ${watch_args[@]+"${watch_args[@]}"} \
     --wait \
     --timeout 5m
 
@@ -670,6 +837,13 @@ prepare_storage() {
   log "=== Phase 2: Storage ==="
 
   kubectl get ns "$NAMESPACE_KAFKA" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_KAFKA"
+
+  # A storage class provisions one PVC per broker (persistent-claim in the KafkaNodePool):
+  # no data dir, no StorageClass and no PV to set up here.
+  if [[ -n "$KAFKA_STORAGE_CLASS" ]]; then
+    info "Broker volumes: PVCs of class ${KAFKA_STORAGE_CLASS} (${KAFKA_STORAGE_SIZE} each, KAFKA_STORAGE_CLASS); no static PV"
+    return 0
+  fi
 
   # One-shot privileged Job: create + chown the data dir on the target node
   # (Strimzi's Kafka container runs as uid 1001, gid 0)
@@ -791,7 +965,44 @@ create_kafka_cluster() {
     pause_block=$'  annotations:\n    strimzi.io/pause-reconciliation: "true"'
   fi
 
-  info "Applying KafkaNodePool + Kafka (Kafka ${KAFKA_VERSION}, metadata ${KAFKA_METADATA_VERSION}, heap ${KAFKA_HEAP}, memory ${KAFKA_MEMORY})..."
+  # Storage and placement. The static PV pins the broker to KAFKA_NODE; a storage class
+  # does not. In scope mode every pod of this Kafka goes to the scope's nodes, the
+  # brokers to one host each.
+  local pool_class="${KAFKA_STORAGE_CLASS:-local-storage}" pin_node="" pool_template eo_template exporter_template
+  if [[ -z "$KAFKA_STORAGE_CLASS" ]]; then
+    pin_node="$KAFKA_NODE"
+  fi
+  local anti=""
+  if [[ -n "$KAFKA_SCOPE" ]]; then
+    anti="strimzi.io/cluster=${KAFKA_CLUSTER_NAME} strimzi.io/pool-name=${KAFKA_POOL_NAME}"
+  fi
+  # (command substitution keeps the leading newline and drops the trailing one)
+  pool_template=$(provision::scope_pod_template_yaml 2 "$pin_node" "$KAFKA_SCOPE" "$anti")
+  eo_template=$(provision::scope_pod_template_yaml 4 "" "$KAFKA_SCOPE" "")
+  exporter_template=$(provision::scope_pod_template_yaml 4 "" "$KAFKA_SCOPE" "")
+  # Strimzi writes a NetworkPolicy per listener, and a listener without networkPolicyPeers is
+  # open to every namespace. In scope mode only the scope's namespace and the namespaces
+  # labelled with the scope (its apps) reach the brokers.
+  local listener_peers=""
+  if [[ -n "$KAFKA_SCOPE" ]]; then
+    listener_peers="
+        networkPolicyPeers:
+          - podSelector: {}
+          - namespaceSelector:
+              matchLabels:
+                ${SCOPE_LABEL_KEY}: ${KAFKA_SCOPE}"
+  fi
+
+  local config_comment
+  if (( KAFKA_REPLICAS == 1 )); then
+    config_comment="      # Single node: Kafka's defaults assume three brokers, and transactions hang on an
+      # internal topic that cannot reach its replication factor."
+  else
+    config_comment="      # ${KAFKA_REPLICAS} brokers: internal and new topics get ${KAFKA_RF} replicas, and a write
+      # needs ${KAFKA_MIN_ISR} of them in sync (KAFKA_RF, KAFKA_MIN_ISR)."
+  fi
+
+  info "Applying KafkaNodePool + Kafka (Kafka ${KAFKA_VERSION}, metadata ${KAFKA_METADATA_VERSION}, heap ${KAFKA_HEAP}, memory ${KAFKA_MEMORY}, ${KAFKA_REPLICAS} broker(s))..."
   cat <<YAML | kubectl apply -f -
 ---
 apiVersion: kafka.strimzi.io/v1
@@ -802,7 +1013,7 @@ metadata:
   labels:
     strimzi.io/cluster: ${KAFKA_CLUSTER_NAME}
 spec:
-  replicas: 1
+  replicas: ${KAFKA_REPLICAS}
   roles:
     - controller
     - broker
@@ -812,7 +1023,7 @@ spec:
       - id: 0
         type: persistent-claim
         size: ${KAFKA_STORAGE_SIZE}
-        class: local-storage
+        class: ${pool_class}
         deleteClaim: false
         kraftMetadata: shared
   resources:
@@ -824,18 +1035,7 @@ spec:
       memory: ${KAFKA_MEMORY}
   jvmOptions:
     "-Xms": ${KAFKA_HEAP}
-    "-Xmx": ${KAFKA_HEAP}
-  template:
-    pod:
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  - key: kubernetes.io/hostname
-                    operator: In
-                    values:
-                      - ${KAFKA_NODE}
+    "-Xmx": ${KAFKA_HEAP}${pool_template}
 ---
 apiVersion: kafka.strimzi.io/v1
 kind: Kafka
@@ -854,21 +1054,20 @@ spec:
         type: internal
         tls: false
         authentication:
-          type: scram-sha-512
+          type: scram-sha-512${listener_peers}
     authorization:
       type: simple
       superUsers:
         - ${KAFKA_SUPERUSER}
     config:
-      # Single node: Kafka's defaults assume three brokers, and transactions hang on an
-      # internal topic that cannot reach its replication factor.
-      offsets.topic.replication.factor: 1
-      transaction.state.log.replication.factor: 1
-      transaction.state.log.min.isr: 1
-      share.coordinator.state.topic.replication.factor: 1
-      share.coordinator.state.topic.min.isr: 1
-      default.replication.factor: 1
-      min.insync.replicas: 1
+${config_comment}
+      offsets.topic.replication.factor: ${KAFKA_RF}
+      transaction.state.log.replication.factor: ${KAFKA_RF}
+      transaction.state.log.min.isr: ${KAFKA_MIN_ISR}
+      share.coordinator.state.topic.replication.factor: ${KAFKA_RF}
+      share.coordinator.state.topic.min.isr: ${KAFKA_MIN_ISR}
+      default.replication.factor: ${KAFKA_RF}
+      min.insync.replicas: ${KAFKA_MIN_ISR}
       auto.create.topics.enable: ${KAFKA_AUTO_CREATE_TOPICS}
     metricsConfig:
       type: jmxPrometheusExporter
@@ -884,7 +1083,7 @@ spec:
     userOperator:
       resources:
         requests: { cpu: 50m, memory: 256Mi }
-        limits: { memory: 384Mi }
+        limits: { memory: 384Mi }${eo_template}
   kafkaExporter:
     # Consumer-group lag per partition (kafka_consumergroup_lag), read by the
     # kafka-journal alert group in observability.sh
@@ -892,7 +1091,7 @@ spec:
     groupRegex: ".*"
     resources:
       requests: { cpu: 50m, memory: 64Mi }
-      limits: { memory: 256Mi }
+      limits: { memory: 256Mi }${exporter_template}
 ---
 apiVersion: kafka.strimzi.io/v1
 kind: KafkaUser
@@ -934,13 +1133,24 @@ YAML
   fi
 
   info "Waiting for the Kafka cluster to be Ready (timeout: 10 minutes)..."
-  local ready=false i cond
+  local ready=false i cond brokers
   for i in {1..60}; do
     cond=$(kubectl -n "$NAMESPACE_KAFKA" get kafka.kafka.strimzi.io "$KAFKA_CLUSTER_NAME" \
       -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "")
     if [[ "$cond" == "True" ]]; then
-      ready=true
-      break
+      # Several brokers: also every broker pod of the pool Ready (one broker: the CR's
+      # Ready is that broker)
+      if (( KAFKA_REPLICAS > 1 )); then
+        brokers=$(ready_brokers)
+        if (( brokers >= KAFKA_REPLICAS )); then
+          ready=true
+          break
+        fi
+        cond="True, ${brokers}/${KAFKA_REPLICAS} brokers Ready"
+      else
+        ready=true
+        break
+      fi
     fi
     if (( i % 3 == 0 )); then
       info "  Kafka Ready=${cond:-unknown} (${i}0s elapsed...)"
@@ -1039,17 +1249,30 @@ apply_app_users() {
     return 0
   fi
 
-  local f name
+  # Each file goes to its own namespace (metadata.namespace; NAMESPACE_KAFKA when it names
+  # none). USERS_DIR holds the files of this namespace only (kafka-users/<namespace>/ outside
+  # the default namespace), so a scope's run does not touch another scope's users.
+  local f name ns ns_args secret_base
   for f in "$USERS_DIR"/*.y*ml; do
     name=$(yq -r 'select(.kind == "KafkaUser") | .metadata.name' "$f" 2>/dev/null | head -1)
     if [[ -z "$name" ]]; then
       warn "Skipping ${f}: no KafkaUser in it"
       continue
     fi
-    if ! kubectl -n "$NAMESPACE_KAFKA" get secret "${name}-kafka-password" >/dev/null 2>&1; then
-      warn "Secret ${name}-kafka-password missing in ${NAMESPACE_KAFKA}: run tools/sops/apply.sh ${ENV_NAME} ${name}-kafka.secret.yaml"
+    ns=$(yq -r 'select(.kind == "KafkaUser") | .metadata.namespace // ""' "$f" 2>/dev/null | head -1)
+    ns_args=()
+    if [[ -z "$ns" ]]; then
+      ns="$NAMESPACE_KAFKA"
+      ns_args=(-n "$ns")
     fi
-    kubectl apply -f "$f" >/dev/null && info "✓ KafkaUser ${name} applied"
+    secret_base="${name}-kafka"
+    if [[ "$ns" != "kafka" ]]; then
+      secret_base="${name}-kafka-${ns}"
+    fi
+    if ! kubectl -n "$ns" get secret "${name}-kafka-password" >/dev/null 2>&1; then
+      warn "Secret ${name}-kafka-password missing in ${ns}: run tools/sops/apply.sh ${ENV_NAME} ${secret_base}.secret.yaml"
+    fi
+    kubectl ${ns_args[@]+"${ns_args[@]}"} apply -f "$f" >/dev/null && info "✓ KafkaUser ${name} applied (namespace ${ns})"
   done
 }
 
@@ -1082,6 +1305,13 @@ deploy_console() {
 
   if [[ "$SKIP_CONSOLE" == "true" ]]; then
     info "Skipping Kafbat UI installation (--skip-console)"
+    return 0
+  fi
+
+  # One console host per environment: a scope's Kafka would take it from the platform's.
+  if [[ -n "$KAFKA_SCOPE" && "$FORCE_CONSOLE" != "true" ]]; then
+    info "Scope ${KAFKA_SCOPE}: skipping the Kafbat UI (it would take ${KAFKA_CONSOLE_HOST:-console.<env>}); --force-console deploys it"
+    SKIP_CONSOLE=true
     return 0
   fi
 
@@ -1271,9 +1501,20 @@ deploy_dashboard || warn "kafka-journal dashboard not applied; retry with: tools
 # ============================================================================
 log "=== Kafka provisioning complete ==="
 info "Namespace:          ${NAMESPACE_KAFKA}"
-info "Broker:             ${BROKER_POD} (Kafka ${KAFKA_VERSION}, Strimzi ${STRIMZI_VERSION}, heap ${KAFKA_HEAP}, memory ${KAFKA_MEMORY})"
+if (( KAFKA_REPLICAS > 1 )); then
+  info "Brokers:            ${KAFKA_REPLICAS} (${BROKER_POD} ...; RF ${KAFKA_RF}, min ISR ${KAFKA_MIN_ISR}; Kafka ${KAFKA_VERSION}, Strimzi ${STRIMZI_VERSION}, heap ${KAFKA_HEAP}, memory ${KAFKA_MEMORY})"
+else
+  info "Broker:             ${BROKER_POD} (Kafka ${KAFKA_VERSION}, Strimzi ${STRIMZI_VERSION}, heap ${KAFKA_HEAP}, memory ${KAFKA_MEMORY})"
+fi
 info "Bootstrap servers:  ${BOOTSTRAP_SERVERS}"
-info "Data dir:           ${KAFKA_DATA_DIR} on ${KAFKA_NODE} (PV ${DATA_PV}, ${KAFKA_STORAGE_SIZE})"
+if [[ -n "$KAFKA_STORAGE_CLASS" ]]; then
+  info "Data:               one PVC per broker, class ${KAFKA_STORAGE_CLASS}, ${KAFKA_STORAGE_SIZE}"
+else
+  info "Data dir:           ${KAFKA_DATA_DIR} on ${KAFKA_NODE} (PV ${DATA_PV}, ${KAFKA_STORAGE_SIZE})"
+fi
+if [[ -n "$KAFKA_SCOPE" ]]; then
+  info "Scope:              ${KAFKA_SCOPE} (pods on nodes ${SCOPE_LABEL_KEY}=${KAFKA_SCOPE}, one broker per host)"
+fi
 info "Auth:               SASL/SCRAM-SHA-512, simple authorization (superuser: ${KAFKA_SUPERUSER})"
 if [[ "$SKIP_CONSOLE" != "true" && -n "${KAFKA_CONSOLE_HOST:-}" ]]; then
   info "Console:            https://${KAFKA_CONSOLE_HOST} (Kafbat UI, GitHub OAuth via Pomerium)"

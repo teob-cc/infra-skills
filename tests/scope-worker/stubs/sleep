@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Stand-in for sleep in tests/scope-worker/run.sh: the fakes answer at once.
+exit 0

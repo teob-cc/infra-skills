@@ -1,0 +1,348 @@
+---
+# kubectl apply --server-side --force-conflicts --field-manager=infra-skills-strimzi-crds -f -
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: stub-crds-of.crds
+---
+# kubectl apply -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-storage-init
+  namespace: kafka
+spec:
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/hostname: fake
+      containers:
+        - name: init
+          image: busybox:1.36
+          command: ["sh", "-c", "mkdir -p /host/dir && chown -R 1001:0 /host/dir && chmod 0770 /host/dir"]
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: host-data
+              mountPath: /host/dir
+      volumes:
+        - name: host-data
+          hostPath:
+            path: /data/kafka
+            type: DirectoryOrCreate
+---
+# kubectl apply -f -
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-storage
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: kafka-data-pv
+spec:
+  capacity:
+    storage: 25Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-storage
+  claimRef:
+    namespace: kafka
+    name: data-0-kafka-dual-role-0
+  local:
+    path: /data/kafka
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - fake
+---
+# kubectl apply -f -
+apiVersion: v1
+data:
+  kafka-metrics-config.yml: sha256:6c0430a1f515460864270388226c91e7225f46f8b904801598857672679684ff
+kind: ConfigMap
+metadata:
+  name: kafka-metrics
+  namespace: kafka
+---
+# kubectl apply -f -
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaNodePool
+metadata:
+  name: dual-role
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: kafka
+spec:
+  replicas: 1
+  roles:
+    - controller
+    - broker
+  storage:
+    type: jbod
+    volumes:
+      - id: 0
+        type: persistent-claim
+        size: 25Gi
+        class: local-storage
+        deleteClaim: false
+        kraftMetadata: shared
+  resources:
+    requests:
+      cpu: "500m"
+      memory: 2Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  jvmOptions:
+    "-Xms": 1g
+    "-Xmx": 1g
+  template:
+    pod:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values:
+                      - fake
+---
+apiVersion: kafka.strimzi.io/v1
+kind: Kafka
+metadata:
+  name: kafka
+  namespace: kafka
+
+spec:
+  kafka:
+    version: 4.3.2
+    metadataVersion: 4.3-IV0
+    listeners:
+      # In-cluster apps connect here: SASL_PLAINTEXT, SCRAM-SHA-512.
+      - name: internal
+        port: 9093
+        type: internal
+        tls: false
+        authentication:
+          type: scram-sha-512
+    authorization:
+      type: simple
+      superUsers:
+        - admin
+    config:
+      # Single node: Kafka's defaults assume three brokers, and transactions hang on an
+      # internal topic that cannot reach its replication factor.
+      offsets.topic.replication.factor: 1
+      transaction.state.log.replication.factor: 1
+      transaction.state.log.min.isr: 1
+      share.coordinator.state.topic.replication.factor: 1
+      share.coordinator.state.topic.min.isr: 1
+      default.replication.factor: 1
+      min.insync.replicas: 1
+      auto.create.topics.enable: false
+    metricsConfig:
+      type: jmxPrometheusExporter
+      valueFrom:
+        configMapKeyRef:
+          name: kafka-metrics
+          key: kafka-metrics-config.yml
+  entityOperator:
+    topicOperator:
+      resources:
+        requests: { cpu: 50m, memory: 256Mi }
+        limits: { memory: 384Mi }
+    userOperator:
+      resources:
+        requests: { cpu: 50m, memory: 256Mi }
+        limits: { memory: 384Mi }
+  kafkaExporter:
+    # Consumer-group lag per partition (kafka_consumergroup_lag), read by the
+    # kafka-journal alert group in observability.sh
+    topicRegex: ".*"
+    groupRegex: ".*"
+    resources:
+      requests: { cpu: 50m, memory: 64Mi }
+      limits: { memory: 256Mi }
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: admin
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: kafka
+spec:
+  # Superuser through spec.kafka.authorization.superUsers, so no ACLs. The User Operator
+  # generates the password into Secret admin (keys password, sasl.jaas.config).
+  authentication:
+    type: scram-sha-512
+---
+# kubectl apply -f -
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-metrics
+  namespace: kafka
+  labels:
+    app: kafka-metrics
+    component: monitoring
+spec:
+  selector:
+    strimzi.io/cluster: kafka
+    strimzi.io/name: kafka-kafka
+  ports:
+    - port: 9404
+      targetPort: 9404
+      name: metrics
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-exporter-metrics
+  namespace: kafka
+  labels:
+    app: kafka-exporter-metrics
+    component: monitoring
+spec:
+  selector:
+    strimzi.io/cluster: kafka
+    strimzi.io/name: kafka-kafka-exporter
+  ports:
+    - port: 9404
+      targetPort: 9404
+      name: metrics
+---
+# kubectl apply -f -
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafbat-ui
+  namespace: kafka
+  labels:
+    app: kafbat-ui
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafbat-ui
+  template:
+    metadata:
+      labels:
+        app: kafbat-ui
+    spec:
+      containers:
+      - name: kafbat-ui
+        image: ghcr.io/kafbat/kafka-ui:v1.5.0
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: DYNAMIC_CONFIG_ENABLED
+          value: "false"
+        - name: KAFKA_CLUSTERS_0_NAME
+          value: "kafka"
+        - name: KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS
+          value: "kafka-kafka-bootstrap.kafka.svc.cluster.local:9093"
+        - name: KAFKA_CLUSTERS_0_READONLY
+          value: "true"
+        - name: KAFKA_CLUSTERS_0_PROPERTIES_SECURITY_PROTOCOL
+          value: "SASL_PLAINTEXT"
+        - name: KAFKA_CLUSTERS_0_PROPERTIES_SASL_MECHANISM
+          value: "SCRAM-SHA-512"
+        - name: KAFKA_CLUSTERS_0_PROPERTIES_SASL_JAAS_CONFIG
+          valueFrom:
+            secretKeyRef:
+              name: admin
+              key: sasl.jaas.config
+        - name: JAVA_OPTS
+          value: "-XX:MaxRAMPercentage=60"
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "50m"
+          limits:
+            memory: "768Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /actuator/health
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 30
+        readinessProbe:
+          httpGet:
+            path: /actuator/health
+            port: 8080
+          initialDelaySeconds: 15
+          periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafbat-ui
+  namespace: kafka
+spec:
+  selector:
+    app: kafbat-ui
+  ports:
+  - port: 8080
+    targetPort: 8080
+    name: http
+---
+# kubectl apply -f -
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kafka-console-pomerium
+  namespace: sso
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    cert-manager.io/common-name: console.fake.example.com
+spec:
+  ingressClassName: traefik
+  tls:
+  - hosts:
+    - console.fake.example.com
+    secretName: kafka-console-pomerium-tls
+  rules:
+  - host: console.fake.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: pomerium-proxy
+            port:
+              number: 80
+---
+# kubectl apply -f -
+---
+# kubectl apply -f -
+apiVersion: v1
+data:
+  kafka-journal.json: sha256:a1032a32a0c34af1b439afaad6bf6724ff2110b9840f460e2436d34ace7981d1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-kafka-journal
+  namespace: observability
+  labels:
+    grafana_dashboard: "1"

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stand-in for helm in tests/scope/run.sh: `status` succeeds when STUB_HELM_RELEASE=1, everything
+# else is only logged (doctor's `list` gets an empty list).
+set -uo pipefail
+echo "helm $*" >>"${STUB_LOG:?}"
+case " $* " in
+  *" status "*) [[ "${STUB_HELM_RELEASE:-}" == 1 ]]; exit ;;
+  *" list "*) echo "${STUB_HELM_LIST:-[]}"; exit 0 ;;
+esac
+exit 0

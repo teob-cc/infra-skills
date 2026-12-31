@@ -1,0 +1,1 @@
+{"tagOwners": {"tag:env-prod": ["autogroup:admin"]}, "grants": [{"src": ["*"], "dst": ["*"], "ip": ["*"]}]}

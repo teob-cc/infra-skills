@@ -1,0 +1,223 @@
+---
+# kubectl apply -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: scylla-storage-init
+  namespace: scylla
+spec:
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/hostname: fake
+      containers:
+        - name: init
+          image: busybox:1.36
+          command: ["sh", "-c", "mkdir -p /host/data /host/backups && chown -R 999:999 /host/data && chmod 0770 /host/data && chmod 0770 /host/backups"]
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: host-data
+              mountPath: /host/data
+            - name: host-backups
+              mountPath: /host/backups
+      volumes:
+        - name: host-data
+          hostPath:
+            path: /data/scylla
+            type: DirectoryOrCreate
+        - name: host-backups
+          hostPath:
+            path: /data/users/scylla-backups
+            type: DirectoryOrCreate
+---
+# kubectl apply -f -
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-storage
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: scylla-data-pv
+spec:
+  capacity:
+    storage: 60Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-storage
+  claimRef:
+    namespace: scylla
+    name: data-scylla-dc1-rack1-0
+  local:
+    path: /data/scylla
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - fake
+---
+# kubectl apply -f -
+apiVersion: scylla.scylladb.com/v1
+kind: ScyllaCluster
+metadata:
+  name: scylla
+  namespace: scylla
+spec:
+  version: 2025.1.14
+  agentVersion: 3.11.2
+  repository: docker.io/scylladb/scylla
+  developerMode: true
+  # PasswordAuthenticator for per-app roles (see --provision-credentials)
+  scyllaArgs: "--authenticator PasswordAuthenticator --authorizer CassandraAuthorizer"
+  datacenter:
+    name: dc1
+    racks:
+      - name: rack1
+        members: 1
+        storage:
+          storageClassName: local-storage
+          capacity: 60Gi
+        resources:
+          requests:
+            cpu: 1
+            memory: 3Gi
+          limits:
+            cpu: 2
+            memory: 4Gi
+        placement:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: kubernetes.io/hostname
+                      operator: In
+                      values:
+                        - fake
+---
+# kubectl apply -f -
+apiVersion: v1
+kind: Service
+metadata:
+  name: scylla-metrics
+  namespace: scylla
+  labels:
+    app: scylla-metrics
+    component: monitoring
+spec:
+  selector:
+    scylla/cluster: scylla
+  ports:
+    - port: 9180
+      targetPort: 9180
+      name: metrics
+---
+# kubectl apply -f -
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cassandra-web
+  namespace: scylla
+  labels:
+    app: cassandra-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cassandra-web
+  template:
+    metadata:
+      labels:
+        app: cassandra-web
+    spec:
+      containers:
+      - name: cassandra-web
+        image: ipushc/cassandra-web:v1.1.6
+        ports:
+        - containerPort: 8083
+          name: http
+        env:
+        - name: CASSANDRA_HOST
+          value: "scylla-client.scylla.svc.cluster.local"
+        - name: CASSANDRA_PORT
+          value: "9042"
+        - name: CASSANDRA_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: scylla-superuser
+              key: username
+        - name: CASSANDRA_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: scylla-superuser
+              key: password
+        - name: HOST_PORT
+          value: ":8083"
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "25m"
+          limits:
+            memory: "256Mi"
+            cpu: "250m"
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 8083
+          initialDelaySeconds: 5
+          periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cassandra-web
+  namespace: scylla
+spec:
+  selector:
+    app: cassandra-web
+  ports:
+  - port: 8083
+    targetPort: 8083
+    name: http
+---
+# kubectl apply -f -
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cassandra-web-pomerium
+  namespace: sso
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    cert-manager.io/common-name: cassandra.fake.example.com
+spec:
+  ingressClassName: traefik
+  tls:
+  - hosts:
+    - cassandra.fake.example.com
+    secretName: cassandra-web-pomerium-tls
+  rules:
+  - host: cassandra.fake.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: pomerium-proxy
+            port:
+              number: 80
+---
+# kubectl apply -f -

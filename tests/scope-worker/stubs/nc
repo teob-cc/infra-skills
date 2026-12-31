@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Stand-in for nc in tests/scope-worker/run.sh: every public port is closed (the Hetzner firewall).
+exit 1

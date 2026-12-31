@@ -4,7 +4,7 @@ fullnameOverride: pomerium-proxy
 
 image:
   repository: pomerium/pomerium
-  tag: v0.33.1
+  tag: v0.33.6
   pullPolicy: IfNotPresent
 
 service:

@@ -15,6 +15,8 @@ set -euo pipefail
 # Environment (env.properties or the shell):
 #   ARGOCD_CHART_VERSION   argo-cd Helm chart version (default below)
 #   ARGOCD_IMAGE_TAG       ArgoCD image tag for every component; empty = the chart's appVersion
+#   ARGOCD_IMAGE_DIGEST    digest of that image (sha256:...). A tag set here without a digest is
+#                          used by tag alone: the default digest belongs to the default tag
 #   ARGOCD_ADMIN_ENABLED   the built-in local `admin` account (default false: Dex SSO only)
 #   ARGOCD_FORCE_CONFLICTS true = pass --force-conflicts to a server-side-apply upgrade (Helm 4),
 #                          see "argocd-secret and server-side apply" below
@@ -70,14 +72,24 @@ err() { echo "[gitops:error] $*" >&2; }
 NAMESPACE_ARGOCD="${NAMESPACE_ARGOCD:-argocd}"
 NAMESPACE_SSO="${NAMESPACE_SSO:-sso}"
 
-# Version pins. argo-helm has no chart for ArgoCD 3.3.10+ yet, so the chart stays on 9.4.15
-# (app 3.3.4) and every component's image is overridden to 3.3.17, which carries the fixes for
-# the 2026-10-07 repo-server advisories; 3.3.4 -> 3.3.17 changes no CRDs. Move to the chart that
-# ships the tag once it exists, and clear ARGOCD_IMAGE_TAG then.
-ARGOCD_CHART_VERSION="${ARGOCD_CHART_VERSION:-9.4.15}"
+# Version pins (INFRA-274). Chart 10.20.12 ships ArgoCD 3.6.6, so chart, CRDs and image are one
+# release. 3.6.6 has the fixes for the 2026-11-24 advisories (3.4.15, 3.5.9 and 3.6.3) and
+# renders charts with Helm 4.3.3, which fixes the Helm advisories of 2026-12-06; the 3.5 line
+# (3.5.12) still bundles Helm 4.2.1. Upstream supports the three newest minors, so 3.6 until 3.9
+# comes out (planned for 2027-08).
+# The chart has no digest value, so the digest goes behind the tag (tag@sha256:...). Chart, tag
+# and digest move together; the digest is the multi-arch index. Before a move, read the upstream
+# upgrade notes of every minor in between (argo-cd docs/operator-manual/upgrading) and the
+# changelog in the chart's README. One helm upgrade may cross several minors: the chart carries
+# the CRDs.
+ARGOCD_CHART_VERSION="${ARGOCD_CHART_VERSION:-10.20.12}"
 ARGOCD_NETWORK_POLICIES="${ARGOCD_NETWORK_POLICIES:-true}"
 [[ "$ARGOCD_NETWORK_POLICIES" == true || "$ARGOCD_NETWORK_POLICIES" == false ]] || { echo "ARGOCD_NETWORK_POLICIES must be true or false" >&2; exit 1; }
-ARGOCD_IMAGE_TAG="${ARGOCD_IMAGE_TAG-v3.3.17}"
+# With a digest the runtime ignores the tag, so a tag from env.properties or the shell must not
+# get the default digest: it would name one version and run another.
+if [[ -n "${ARGOCD_IMAGE_TAG+x}" && -z "${ARGOCD_IMAGE_DIGEST+x}" ]]; then ARGOCD_IMAGE_DIGEST=""; fi
+ARGOCD_IMAGE_TAG="${ARGOCD_IMAGE_TAG-v3.6.6}"
+ARGOCD_IMAGE_DIGEST="${ARGOCD_IMAGE_DIGEST-sha256:f9e5538c04b2939ba54b4b880af4eeefd5cd8a87b4c64c8eb7bafb2e7fa057dc}"
 # The built-in `admin` account is off: Dex SSO is configured below and the org's admins team
 # maps to role:admin, so the script deletes argocd-initial-admin-secret. Break-glass: re-run
 # with ARGOCD_ADMIN_ENABLED=true and set a password (see the summary at the end).
@@ -365,6 +377,12 @@ provision_argocd() {
   # not conflict. If an upgrade still stops on a conflict (a value was changed by hand), check
   # the value in argocd-secret is the one wanted and re-run with ARGOCD_FORCE_CONFLICTS=true:
   # Helm takes the fields over (--force-conflicts).
+  #
+  # global.image.tag is always written, also when it is empty (the chart then takes its
+  # appVersion): an upgrade reuses the release's stored values, so a tag left out here would be
+  # the one an earlier run stored, and an old image would run under the new chart.
+  local image_ref="$ARGOCD_IMAGE_TAG"
+  [[ -n "$ARGOCD_IMAGE_TAG" && -n "$ARGOCD_IMAGE_DIGEST" ]] && image_ref+="@${ARGOCD_IMAGE_DIGEST}"
   {
     # NetworkPolicies (INFRA-214). Chart 10.x turns global.networkPolicy.create on by default,
     # and its argocd-server policy is always `ingress: [{}]`: it admits every source, past the
@@ -380,14 +398,8 @@ global:
   networkPolicy:
     create: false
     defaultDenyIngress: false
-YAML
-    if [[ -n "$ARGOCD_IMAGE_TAG" ]]; then
-      cat <<YAML
   image:
-    tag: ${ARGOCD_IMAGE_TAG}
-YAML
-    fi
-    cat <<YAML
+    tag: "${image_ref}"
 configs:
   params:
     server.insecure: true
@@ -503,8 +515,10 @@ YAML
   } > "$values_file"
 
   local helm_args=(--namespace "$NAMESPACE_ARGOCD" --version "$ARGOCD_CHART_VERSION" --wait --timeout 10m)
-  [[ "$ARGOCD_FORCE_CONFLICTS" == "true" ]] && helm_args+=(--force-conflicts)
-  info "  Chart argo-cd ${ARGOCD_CHART_VERSION}, image ${ARGOCD_IMAGE_TAG:-<chart appVersion>}, admin account enabled: ${ARGOCD_ADMIN_ENABLED}"
+  # Helm refuses --force-conflicts for a release it applies client-side, which is what it does by
+  # default for one installed with Helm 3; --server-side=true moves such a release over.
+  [[ "$ARGOCD_FORCE_CONFLICTS" == "true" ]] && helm_args+=(--server-side=true --force-conflicts)
+  info "  Chart argo-cd ${ARGOCD_CHART_VERSION}, image ${image_ref:-<chart appVersion>}, admin account enabled: ${ARGOCD_ADMIN_ENABLED}"
 
   # Check if Argo CD is already installed to avoid updating ingress
   if helm list -n "$NAMESPACE_ARGOCD" 2>/dev/null | grep -q "^argocd"; then
@@ -520,9 +534,11 @@ YAML
     fi
     info "Argo CD already installed - upgrading (release values reused, script values on top)..."
     if ! helm upgrade --install argocd argo-cd/argo-cd "${helm_args[@]}" "${values_mode[@]}" -f "$values_file"; then
-      err "helm upgrade of argocd failed. A 'conflict' on argocd-secret means a field Helm sets was"
-      err "changed by another manager (kubectl patch/edit); see the comment above the values in"
-      err "this script, then re-run with ARGOCD_FORCE_CONFLICTS=true."
+      err "helm upgrade of argocd failed. A 'conflict' (argocd-secret, argocd-cm, a CRD, ...) means a"
+      err "field Helm sets was changed by another manager (kubectl patch/edit); see the comment above"
+      err "the values in this script, then re-run with ARGOCD_FORCE_CONFLICTS=true."
+      err "'invalid ownership metadata' means an object the chart now creates exists already and was"
+      err "made by hand: check it, delete it and re-run."
       exit 1
     fi
   else

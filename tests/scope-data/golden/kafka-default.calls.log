@@ -1,0 +1,35 @@
+kubectl config current-context
+kubectl get ns kafka
+helm show crds oci://quay.io/strimzi-helm/strimzi-kafka-operator --version 1.3.1
+kubectl apply --server-side --force-conflicts --field-manager=infra-skills-strimzi-crds -f -
+helm list -n kafka -o json
+helm upgrade --install strimzi-cluster-operator oci://quay.io/strimzi-helm/strimzi-kafka-operator --namespace kafka --version 1.3.1 --skip-crds --set resources.requests.cpu=100m --set resources.requests.memory=384Mi --set resources.limits.memory=384Mi --wait --timeout 5m
+kubectl get ns kafka
+kubectl -n kafka delete job kafka-storage-init --ignore-not-found=true
+kubectl apply -f -
+kubectl -n kafka wait --for=condition=complete job/kafka-storage-init --timeout=120s
+kubectl apply -f -
+kubectl apply -f -
+kubectl -n kafka create configmap kafka-metrics --from-file=kafka-metrics-config.yml=kafka-metrics-config.yml --dry-run=client -o yaml
+kubectl -n kafka get kafka.kafka.strimzi.io kafka -o jsonpath={.status.clusterId}
+kubectl -n kafka get configmap kafka-cluster-id -o jsonpath={.data.clusterId}
+kubectl apply -f -
+kubectl -n kafka get kafka.kafka.strimzi.io kafka -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+kubectl -n kafka get kafka.kafka.strimzi.io kafka -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+kubectl -n kafka get kafka.kafka.strimzi.io kafka -o jsonpath={.status.clusterId}
+kubectl -n kafka wait kafkauser/admin --for=condition=Ready --timeout=120s
+kubectl -n kafka get secret admin -o json
+kubectl -n kafka exec -i kafka-dual-role-0 -c kafka -- env KAFKA_HEAP_OPTS=-Xmx256m /opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-server kafka-kafka-bootstrap.kafka.svc.cluster.local:9093 --command-config /dev/stdin describe --status
+kubectl apply -f -
+kubectl get ingress -A -o json
+kubectl -n kafka get secret admin
+kubectl apply -f -
+kubectl -n kafka rollout status deployment/kafbat-ui --timeout=300s
+kubectl apply -f -
+kubectl -n sso get secret pomerium-config --ignore-not-found -o jsonpath={.data.config\.yaml}
+kubectl apply -f -
+kubectl -n sso create secret generic pomerium-config --from-file=config.yaml=<mktemp> --dry-run=client -o yaml
+kubectl -n sso get deploy pomerium-proxy --ignore-not-found -o name
+kubectl get ns observability
+kubectl apply -f -
+kubectl -n observability create configmap grafana-dashboard-kafka-journal --from-file=kafka-journal.json=kafka-journal-dashboard.json --dry-run=client -o yaml

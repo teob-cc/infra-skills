@@ -66,6 +66,11 @@ ACME_EMAIL=<acme-email>
 # Optional — pin the k3s version the provisioners install on servers and agents (default: the stable
 # channel of the day). Pin it for a reprovision, to the version a sibling env runs well:
 # K3S_VERSION=v1.36.4+k3s1
+# Optional — host switches, true or false, off by default (provision skill, "Host defaults" and "Kubernetes API
+# audit log"): two extra firewall ports on bare-metal, and the API audit log (about 1 GB of disk at most):
+# UFW_ALLOW_MINECRAFT=true   # 25565/tcp
+# UFW_ALLOW_WG1=true         # 81/udp
+# K3S_AUDIT_LOG=true
 # Optional — Hetzner image name prefix for bare-metal (default Ubuntu-2404-noble):
 # BASE_OS_IMAGE=Ubuntu-2604-resolute
 # Optional — CI runner pod sizing (defaults fit JVM builds on a 64 GiB node; two runners):
@@ -84,13 +89,16 @@ ACME_EMAIL=<acme-email>
 # RUNNER_SCRATCH_IN_MEMORY=true
 # RUNNER_DIR_MEMORY_LIMIT=2Gi
 # RUNNER_WORK_MEMORY_LIMIT=6Gi
+# Optional — keep each runner pod's /tmp in memory too, capped at this size (tests that keep databases in /tmp
+# write many times the size of the files). Counts against RUNNER_MEMORY_LIMIT; hides what the image ships in /tmp.
+# RUNNER_TMP_MEMORY_LIMIT=1Gi
 # Optional — further GitHub orgs whose members may sign in through this env's Dex (their teams
 # become "<org>:<team>" groups), e.g. after another org's apps move here (/migrate-apps):
 # DEX_GITHUB_EXTRA_ORGS="<other-org>"
 # Recommended — the repos allowed on this org's privileged runners (root on the node); every env
 # sharing the GitHub org carries the same list (github-action-runner.sh, Phase 3b):
 # RUNNER_GROUP_REPOS="<envs-repo> <app-repo> ..."
-# Optional, with "backup" below — the host the nightly rdiff of /data/users and /data/k3s-storage
+# Optional, with "backup" below — the host the nightly rdiff of /data/users and the k3s volumes
 # goes to over the VPN (tools/backup.sh; CNPG volumes are always left out, dump them instead):
 # BACKUP_TARGET_HOST=<vpn-ip>  BACKUP_TARGET_PORT=22  BACKUP_TARGET_USER=<ssh-user>
 # BACKUP_REMOTE_BASE=/volume1/remote_backups  BACKUP_REMOTE_RDIFF=/opt/bin/rdiff-backup

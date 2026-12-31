@@ -454,6 +454,7 @@ serverkey() { # <script> <tag> <mint: ok|deny> <xtrace: true|false> [notoken] ->
     ENV_ROOT="$INFRA_ENVS_ROOT"; [[ "$4" == notoken ]] && ENV_ROOT=/nonexistent
     TAILSCALE_TAG="$2"; HOSTNAME=fake.example.com; SKIP_TAILSCALE=false; remote_state=new; TAILSCALE_IP=""
     VLAN_IP=192.168.100.1/24; EXTERNAL_IP=192.0.2.10; WORKER_MODE=false; PRIVATE_IP_ADDR=10.0.0.2; NODE_ROLE=server
+    UFW_ALLOW_MINECRAFT=false; UFW_ALLOW_WG1=false; K3S_AUDIT_LOG=false
     tailscale::get_tailnet(){ echo -; }
     POSTINSTALL_CONTENT="authkey=@TAILSCALE_AUTHKEY@ tag=@TAILSCALE_TAG@"
     eval "$(cat)"

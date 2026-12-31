@@ -1,0 +1,7 @@
+{"tagOwners": {"tag:env-prod": ["autogroup:admin"], "tag:scope-primary": ["autogroup:admin"]},
+ "grants": [
+  {"src": ["autogroup:member"], "dst": ["*"], "ip": ["*"]},
+  {"src": ["tag:scope-primary"], "dst": ["tag:env-prod"], "ip": ["tcp:6443", "udp:8472", "tcp:443"]},
+  {"src": ["tag:env-prod"], "dst": ["tag:scope-primary"], "ip": ["udp:8472", "tcp:10250", "tcp:9100"]},
+  {"src": ["tag:scope-primary"], "dst": ["tag:scope-primary"], "ip": ["udp:8472"]}
+ ]}

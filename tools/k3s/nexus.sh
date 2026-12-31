@@ -9,6 +9,9 @@ set -euo pipefail
 # Options:
 #   --show-credentials    Display deployment credentials in plaintext and exit
 #
+# A user that may publish only under given paths (another org's CI, e.g. its Maven group and npm scope):
+#   tools/k3s/nexus-publisher.sh <env> <user> --path <prefix>... [--github <owner/repo>...]
+#
 # Requires:
 #   - cert-manager installed (identity.sh typically provisions it)
 #   - Traefik ingress (k3s default) or set INGRESS_CLASS accordingly

@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# reply exits, so `A && reply || reply` never runs both.
+# shellcheck disable=SC2015
+# Stand-in for curl: a tiny stateful Nexus REST API in STUB_STATE (repositories.json; selectors/, privileges/,
+# roles/, users/ one JSON file per object; passwords/<user>). Admin calls must authenticate as admin /
+# STUB_ADMIN_PASS through -K; credentials on argv fail the test (STUB_STATE/argv-leak). Every call is logged as
+# "METHOD path user" in STUB_LOG.http and each request body in STUB_LOG.bodies. Upload PUTs to
+# /repository/<repo>/<path> answer 201 when the user's selector expression allows the path, else 403.
+set -uo pipefail
+S=${STUB_STATE:?}; method=GET url="" cfg="" data=false wcode=false
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  a=${args[i]}
+  case "$a" in
+    -X) method=${args[i+1]}; i=$((i+1)) ;;
+    -K) cfg=${args[i+1]}; i=$((i+1)) ;;
+    -u|--user) touch "$S/argv-leak"; i=$((i+1)) ;;
+    --data-binary) data=true; [[ "${args[i+1]}" == @- ]] || touch "$S/argv-data"; i=$((i+1)) ;;
+    -w) [[ "${args[i+1]}" == *'\n'* ]] && wcode=true; i=$((i+1)) ;;
+    -H|-o|--max-time) i=$((i+1)) ;;
+    https://*) url=$a ;;
+  esac
+done
+body=""; [[ "$data" == true ]] && body=$(cat)
+creds=$(sed -n 's/^user = "\(.*\)"$/\1/p' "$cfg" 2>/dev/null); user=${creds%%:*}; pass=${creds#*:}
+path=${url#https://*/}; path="/${path}"
+printf '%s %s %s\n' "$method" "$path" "$user" >> "${STUB_LOG:?}.http"
+[[ -n "$body" ]] && printf '%s %s\n%s\n' "$method" "$path" "$body" >> "${STUB_LOG}.bodies"
+reply() { # code [body]
+  if [[ "$wcode" == true ]]; then printf '%s\n%s' "${2:-}" "$1"; else printf '%s' "$1"; fi; exit 0; }
+case "$path" in
+  /repository/*)
+    [[ -f "$S/passwords/$user" && "$(cat "$S/passwords/$user")" == "$pass" ]] || reply 401
+    rest=${path#/repository/}; repo=${rest%%/*}; p="/${rest#*/}"
+    role=$(jq -r '.roles[0]' "$S/users/$user.json"); ok=false
+    for priv in $(jq -r '.privileges[]' "$S/roles/$role.json"); do
+      [[ "$(jq -r .repository "$S/privileges/$priv.json")" == "$repo" ]] || continue
+      sel=$(jq -r .contentSelector "$S/privileges/$priv.json")
+      for pre in $(jq -r '.expression' "$S/selectors/$sel.json" | grep -o '=^ "[^"]*"' | sed 's/=^ "\(.*\)"/\1/'); do
+        [[ "$p" == "$pre"* ]] && ok=true
+      done
+    done
+    [[ "$ok" == true ]] && reply 201 || reply 403 ;;
+esac
+[[ "$user" == admin && "$pass" == "${STUB_ADMIN_PASS:?}" ]] || reply 401 '{"error":"unauthorized"}'
+api=${path#/service/rest}
+mkdir -p "$S"/{selectors,privileges,roles,users,passwords}
+put_obj() { printf '%s' "$2" > "$S/$1"; }
+case "$method $api" in
+  "GET /v1/status/writable") reply 200 ;;
+  "GET /v1/repositories") reply 200 "$(cat "$S/repositories.json")" ;;
+  "GET /v1/security/content-selectors/"*) f="$S/selectors/${api##*/}.json"; [[ -f $f ]] && reply 200 "$(cat "$f")" || reply 404 ;;
+  "POST /v1/security/content-selectors") put_obj "selectors/$(jq -r .name <<<"$body").json" "$body"; reply 204 ;;
+  "PUT /v1/security/content-selectors/"*) put_obj "selectors/${api##*/}.json" "$body"; reply 204 ;;
+  "GET /v1/security/privileges/"*) f="$S/privileges/${api##*/}.json"; [[ -f $f ]] && reply 200 "$(cat "$f")" || reply 404 ;;
+  "POST /v1/security/privileges/repository-content-selector") put_obj "privileges/$(jq -r .name <<<"$body").json" "$body"; reply 201 ;;
+  "PUT /v1/security/privileges/repository-content-selector/"*) put_obj "privileges/${api##*/}.json" "$body"; reply 204 ;;
+  "GET /v1/security/roles/"*) f="$S/roles/${api##*/}.json"; [[ -f $f ]] && reply 200 "$(cat "$f")" || reply 404 ;;
+  "POST /v1/security/roles") put_obj "roles/$(jq -r .id <<<"$body").json" "$body"; reply 200 ;;
+  "PUT /v1/security/roles/"*) put_obj "roles/${api##*/}.json" "$body"; reply 204 ;;
+  "GET /v1/security/users?userId="*)
+    u=${api#*userId=}; f="$S/users/$u.json"; [[ -f $f ]] && reply 200 "[$(cat "$f")]" || reply 200 '[]' ;;
+  "POST /v1/security/users")
+    u=$(jq -r .userId <<<"$body"); jq -r .password <<<"$body" | tr -d '\n' > "$S/passwords/$u"
+    put_obj "users/$u.json" "$(jq -c 'del(.password) + {source: "default"}' <<<"$body")"; reply 200 ;;
+  "PUT /v1/security/users/"*"/change-password") u=${api#/v1/security/users/}; u=${u%/change-password}
+    printf '%s' "$body" > "$S/passwords/$u"; reply 204 ;;
+  "PUT /v1/security/users/"*) put_obj "users/${api##*/}.json" "$body"; reply 204 ;;
+  *) echo "curl stub: unexpected $method $api" >&2; reply 500 ;;
+esac

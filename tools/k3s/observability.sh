@@ -222,6 +222,15 @@ POSTGRES_SIZE_ALERT_EXCLUDE="${POSTGRES_SIZE_ALERT_EXCLUDE:-}"
 # mounted at /etc/alertmanager/resend-key/api_key and read via
 # smtp_auth_password_file.
 ALERTMANAGER_SMTP_HOST="${ALERTMANAGER_SMTP_HOST:-smtp.resend.com:465}"
+# Alert triage (charts/alert-triage, docs/ALERT-TRIAGE.md): a service in the cluster that
+# asks HolmesGPT about each firing p1/p2 alert and posts the finding to Slack. Off by
+# default. Set the service's webhook URL in env.properties to switch it on, e.g.
+#   ALERTMANAGER_TRIAGE_WEBHOOK_URL="http://alert-triage.holmes.svc.cluster.local:8080/webhook"
+# Alertmanager then also sends p1 and p2 alerts there (firing only), and the service's
+# own alert rules (charts/alert-triage/alerts/alert-triage.yml) are loaded. Deploy the
+# service first: a webhook nobody answers makes AlertmanagerNotificationsFailing fire.
+# The URL is an address inside the cluster and carries no credential.
+ALERTMANAGER_TRIAGE_WEBHOOK_URL="${ALERTMANAGER_TRIAGE_WEBHOOK_URL:-}"
 
 # Dead-man's switch for the alerting pipeline itself. The infra-alerting group fires
 # an always-on Watchdog alert; when a heartbeat URL is configured, Alertmanager POSTs
@@ -291,13 +300,24 @@ ALLOY_CHART_VERSION="${ALLOY_CHART_VERSION:-1.14.2}"
 # (checked with helm template against the live releases). Grafana 12.4 is the last
 # 12.x minor and is supported until 2027-05-24; Loki 3.6.x still gets security
 # patches. Tag and digest move together; the digest is the multi-arch index.
-GRAFANA_IMAGE_TAG="${GRAFANA_IMAGE_TAG:-12.4.13}"
-GRAFANA_IMAGE_SHA="${GRAFANA_IMAGE_SHA:-41bbc1b5e04416f81891806076db2a2ff60a5d4da5f78d36a88b033a8c199185}"
-LOKI_IMAGE_TAG="${LOKI_IMAGE_TAG:-3.6.19}"
-LOKI_IMAGE_DIGEST="${LOKI_IMAGE_DIGEST:-sha256:0f9cbc340cbe33ee498e654075034336962057db072f57b37f253e14d476443a}"
-LOKI_CANARY_IMAGE_DIGEST="${LOKI_CANARY_IMAGE_DIGEST:-sha256:43f68b496f2cdf49177dfa1136cc962afbf43f45ed34393ec345dab3701b0e88}"
-ALLOY_IMAGE_TAG="${ALLOY_IMAGE_TAG:-v1.21.1}"
-ALLOY_IMAGE_DIGEST="${ALLOY_IMAGE_DIGEST:-sha256:4039c971193053a84e53dd9ed3e7d4561c069256b024631cd3498a353ed7ece8}"
+GRAFANA_IMAGE_TAG="${GRAFANA_IMAGE_TAG:-12.4.17}"
+GRAFANA_IMAGE_SHA="${GRAFANA_IMAGE_SHA:-dd99fc996790aa7d70afa503d81df867f5be799277f5b63386a3e94b6f17181b}"
+LOKI_IMAGE_TAG="${LOKI_IMAGE_TAG:-3.6.23}"
+LOKI_IMAGE_DIGEST="${LOKI_IMAGE_DIGEST:-sha256:2ec89e3d043b0d2a869f3db6747a417869cb9ee28b32904615bedc0f4bca87d8}"
+LOKI_CANARY_IMAGE_DIGEST="${LOKI_CANARY_IMAGE_DIGEST:-sha256:3d98c2b7b81a04824d8bf64738ac9a2b289849cc7152c1dce54172a0ebeea650}"
+ALLOY_IMAGE_TAG="${ALLOY_IMAGE_TAG:-v1.21.3}"
+ALLOY_IMAGE_DIGEST="${ALLOY_IMAGE_DIGEST:-sha256:8ab871206bd2d8f89277f53abffee5f452a293980788d52f85fa183a87a505a4}"
+# Prometheus server and Alertmanager, pinned over the prometheus chart's appVersions
+# (chart 29.27.0 ships Prometheus v3.14.0, out of support since 2026-09-30, and
+# Alertmanager v0.34.0, open to GHSA-w5g2-x24w-p3fq: API v2 accepts cross-origin
+# writes, so a page in a signed-in browser could create silences). The 31.x chart
+# carries both, but is two majors on and changes the bundled exporters; the image
+# override keeps every other rendered field the same. The alertmanager subchart has
+# no digest field, so its digest rides in the tag.
+PROMETHEUS_IMAGE_TAG="${PROMETHEUS_IMAGE_TAG:-v3.17.0}"
+PROMETHEUS_IMAGE_DIGEST="${PROMETHEUS_IMAGE_DIGEST:-sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438}"
+ALERTMANAGER_IMAGE_TAG="${ALERTMANAGER_IMAGE_TAG:-v0.34.2}"
+ALERTMANAGER_IMAGE_DIGEST="${ALERTMANAGER_IMAGE_DIGEST:-sha256:39d8bb3966c694a124428a3a88fbcffd40bd069129ecd47c059f8a3f17c55f3b}"
 
 # Log shipper. Promtail reached end of life on 2026-03-02; Grafana Alloy replaces it.
 # promtail (default) keeps the current DaemonSet. alloy installs the Alloy DaemonSet
@@ -1599,6 +1619,33 @@ if [[ "$SKIP_PROMETHEUS" != "true" ]]; then
   # Argo CD, Nexus, Grafana) for PlatformServiceErrorsHigh.
   PLATFORM_TRAEFIK_SERVICES_RE="(${NAMESPACE_SSO}|${NAMESPACE_HARBOR:-harbor}|${NAMESPACE_ARGOCD}|${NAMESPACE_NEXUS:-nexus}|${NAMESPACE_OBSERVABILITY})-.*@kubernetes"
 
+  # Alert triage webhook (see ALERTMANAGER_TRIAGE_WEBHOOK_URL above). Optional: with the
+  # variable empty all three variables below are empty and the rendered Alertmanager
+  # config and alerting rules are exactly what they are without it.
+  TRIAGE_ROUTE=""
+  TRIAGE_RECEIVER_BLOCK=""
+  TRIAGE_ALERTS_FRAGMENT=""
+  triage_url_re='^https?://[A-Za-z0-9._:/-]+$'
+  if [[ -n "$ALERTMANAGER_TRIAGE_WEBHOOK_URL" ]]; then
+    if [[ ! "$ALERTMANAGER_TRIAGE_WEBHOOK_URL" =~ $triage_url_re ]]; then
+      err "ALERTMANAGER_TRIAGE_WEBHOOK_URL='${ALERTMANAGER_TRIAGE_WEBHOOK_URL}' is not a plain http(s) URL (no query, no credentials)"
+      exit 1
+    fi
+    info "Alert triage on: firing p1 and p2 alerts also go to ${ALERTMANAGER_TRIAGE_WEBHOOK_URL}"
+    # First route, with continue: every later leg sees the alert as before. The Watchdog
+    # has no p1/p2 severity and does not match. Default timing (repeat 4h) on purpose:
+    # the service investigates a group once per 4 hours anyway.
+    TRIAGE_ROUTE="        - matchers: [severity=~\"p1|p2\"]
+          receiver: alert-triage
+          continue: true"
+    TRIAGE_RECEIVER_BLOCK="      - name: alert-triage
+        webhook_configs:
+          - url: '${ALERTMANAGER_TRIAGE_WEBHOOK_URL}'
+            send_resolved: false
+            max_alerts: 50"
+    TRIAGE_ALERTS_FRAGMENT="${REPO_ROOT}/charts/alert-triage/alerts/alert-triage.yml"
+  fi
+
   # Dead-man's switch (see ALERTMANAGER_DEADMAN_URL above). The Secret must exist
   # before the chart mounts it, so this runs ahead of the values file.
   DEADMAN_ENABLED=false
@@ -1753,6 +1800,9 @@ ${probe_post_target_lines%$'\n'}
   
   cat > "$prometheus_values" <<EOF
 server:
+  image:
+    tag: ${PROMETHEUS_IMAGE_TAG}
+    digest: ${PROMETHEUS_IMAGE_DIGEST}
   # Stamp every alert with the env it came from. When several envs share one
   # Telegram bot and chat, and the notification templates carry no env, an alert
   # from one env is indistinguishable from another's. Alertmanager attaches this
@@ -1967,6 +2017,8 @@ ${BLACKBOX_SCRAPE_JOB_POST}
 
 alertmanager:
   enabled: true
+  image:
+    tag: ${ALERTMANAGER_IMAGE_TAG}@${ALERTMANAGER_IMAGE_DIGEST}
   persistentVolume:
     enabled: true
     size: ${ALERTMANAGER_STORAGE_SIZE}
@@ -2008,6 +2060,7 @@ ${SLACK_SECRET_MOUNT}
       group_interval: 5m
       repeat_interval: 4h
       routes:
+${TRIAGE_ROUTE}
         # The always-firing Watchdog (infra-alerting group) must never reach a human
         # channel: it goes to the dead-man heartbeat when one is configured, else to
         # a null receiver. First route, no continue.
@@ -2061,6 +2114,7 @@ ${SLACK_ROUTES}
               {{ range .Alerts }}{{ .Annotations.summary }}
               {{ if .Annotations.runbook }}runbook: {{ .Annotations.runbook }}{{ end }}
               {{ end }}
+${TRIAGE_RECEIVER_BLOCK}
       - name: watchdog-null
 ${DEADMAN_RECEIVER_BLOCK}
 ${SLACK_RECEIVER_BLOCK}
@@ -2207,16 +2261,48 @@ serverFiles:
                 tools/backup.sh <env> --show-status
           - alert: NasBackupMetricMissing
             expr: |
-              absent(nas_backup_last_success_timestamp_seconds)
+              absent(nas_backup_last_success_timestamp_seconds{repo="${ENV_NAME}"})
+              or absent(nas_backup_last_success_timestamp_seconds{repo="${ENV_NAME}-k3s-storage"})
+              or absent(nas_backup_last_success_timestamp_seconds{repo="${ENV_NAME}-k3s-server-state"})
             for: 1h
             labels: { severity: p2, app: infra }
             annotations:
-              summary: "NAS backup stamp metrics absent"
+              summary: "NAS backup repo {{ \$labels.repo }} has no success stamp"
               description: |
-                No nas_backup_last_success_timestamp_seconds series is being scraped.
-                Either the node-exporter textfile collector lost its config, the stamp
-                files under /var/lib/node_exporter/textfile were removed, or the crontab
-                no longer calls /usr/local/bin/nas-backup-stamp (tools/backup.sh).
+                No nas_backup_last_success_timestamp_seconds series is scraped for repo
+                {{ \$labels.repo }}, so NasBackupStale cannot watch it. If every repo is
+                missing: node-exporter is down, its textfile collector lost its config, or
+                tools/backup.sh was never run here. If only this one is: its stamp file under
+                /var/lib/node_exporter/textfile was removed. Check that the backup itself still
+                runs, then re-run tools/backup.sh <env>.
+          # Free space on the backup host, which node-exporter does not see. Read once an hour by
+          # /usr/local/bin/nas-backup-space (tools/backup.sh). A full backup host fails every
+          # environment that writes to it, and the first sign would be NasBackupStale a day later.
+          - alert: BackupTargetSpaceLow
+            expr: |
+              nas_backup_target_avail_bytes / nas_backup_target_size_bytes * 100 < 15
+            for: 1h
+            labels: { severity: p2, app: infra }
+            annotations:
+              summary: 'Backup host has {{ \$value | printf "%.1f" }}% disk space free'
+              description: |
+                The volume that holds the backup repos is below 15% free. Backups fail when it is
+                full. Look at what grew on the backup host (other data may share the volume),
+                then free space there or shorten BACKUP_RETENTION / BACKUP_USERS_RETENTION.
+          # Over 7 days, so a value that vanished counts as old too. Silent on an environment
+          # whose backup.sh predates the check: it has never had the metric.
+          - alert: BackupTargetSpaceUnknown
+            expr: |
+              time() - max(max_over_time(nas_backup_target_checked_timestamp_seconds[7d])) > 6 * 3600
+            for: 30m
+            labels: { severity: p3, app: infra }
+            annotations:
+              summary: "Free space on the backup host not read for {{ \$value | humanizeDuration }}"
+              description: |
+                BackupTargetSpaceLow works on an old value, or on none. Run
+                /usr/local/bin/nas-backup-space on the node: it prints the error. The usual
+                cause is that its key (id_ed25519_space.pub of backup-user) is not in
+                authorized_keys on the backup host; tools/backup.sh <env> prints the line to add.
 
       # Hardware watchdog: software RAID, NVMe controllers, filesystems remounted
       # read-only, ECC memory, temperatures. All from node-exporter collectors that
@@ -3080,6 +3166,31 @@ serverFiles:
                 get jobs --sort-by=.status.startTime, then logs of the newest one. Rerun with
                 kubectl create job --from=cronjob/{{ \$labels.cronjob }} <name>.
               runbook: "https://github.com/teob-cc/infra-skills/blob/main/docs/ALERTING.md#workloads"
+          # The run that KubeCronJobLastRunFailed does not judge, because it never ends. With
+          # concurrencyPolicy Forbid it also holds back every later run. Measured from the time
+          # the run was due; "for" lets a run finish that starts late, after a node was down.
+          # kube_cronjob_next_schedule_time is no help here: kube-state-metrics reads a schedule
+          # without a timeZone as UTC, the controller reads it in the node's time zone.
+          - alert: KubeCronJobRunStuck
+            expr: |
+              (
+                time() - kube_cronjob_status_last_schedule_time > 2 * 3600
+                unless on (namespace, cronjob)
+                  (kube_cronjob_status_last_successful_time >= kube_cronjob_status_last_schedule_time)
+              )
+              and on (namespace, cronjob) kube_cronjob_status_active > 0
+            for: 30m
+            labels: { severity: p2, app: infra }
+            annotations:
+              summary: "CronJob {{ \$labels.namespace }}/{{ \$labels.cronjob }}: a run does not finish"
+              description: |
+                The run of {{ \$labels.cronjob }} that was due {{ \$value | humanizeDuration }} ago is
+                still active. A backup or dump that hangs leaves no fresh backup, and with
+                concurrencyPolicy Forbid no later run starts. kubectl -n {{ \$labels.namespace }}
+                get pods, then logs or describe of the job's pod (a pod that cannot start counts
+                as active too). Delete the Job to let the next run start, and give the CronJob an
+                activeDeadlineSeconds, so that a hung run ends as a failure by itself.
+              runbook: "https://github.com/teob-cc/infra-skills/blob/main/docs/ALERTING.md#workloads"
           # local-path volumes report the host filesystem, not the PVC (the provisioner
           # does not enforce sizes), so they are left to NodeFilesystemSpace* in
           # infra-disk; these cover every other storage class.
@@ -3920,8 +4031,11 @@ EOF
 
   # Merge env-provided alert groups (fragments with a top-level 'groups:' list)
   # from envs/shared/alerts/ and envs/<env>/alerts/ into the generated values.
+  # The alert triage service's own rules come from its chart, and only when the env has
+  # switched the webhook on (TRIAGE_ALERTS_FRAGMENT is empty otherwise).
   for alerts_fragment in "${ENVS_ROOT}/shared/alerts/"*.yml "${ENVS_ROOT}/shared/alerts/"*.yaml \
-                         "${ENVS_ROOT}/${ENV_NAME}/alerts/"*.yml "${ENVS_ROOT}/${ENV_NAME}/alerts/"*.yaml; do
+                         "${ENVS_ROOT}/${ENV_NAME}/alerts/"*.yml "${ENVS_ROOT}/${ENV_NAME}/alerts/"*.yaml \
+                         "${TRIAGE_ALERTS_FRAGMENT}"; do
     [[ -f "$alerts_fragment" ]] || continue
     info "Merging alert groups from ${alerts_fragment#"${ENVS_ROOT}/"}"
     yq eval-all -i '(select(fileIndex==0).serverFiles."alerting_rules.yml".groups) += (select(fileIndex==1).groups) | select(fileIndex==0)' \

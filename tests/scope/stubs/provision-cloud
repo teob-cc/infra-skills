@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Stand-in for tools/provision-hetzner-cloud.sh (agent B's interface) in tests/scope/run.sh.
+#   <env> --scope-worker <scope>-<n> [--dry-run]   adds the node to STUB_STATE/nodes.json: Ready, both
+#       scope labels, the scope taint, InternalIP 100.64.0.<n>, the private address 10.90.0.<10+n> in an
+#       annotation (none for n >= 3: scope.sh then reads the node's env.properties).
+#       STUB_CLOUD_NO_JOIN=1: adds nothing; STUB_CLOUD_QUARANTINE=1: the node keeps the quarantine taint
+#   <env> --scope-destroy <scope> --confirm <scope> [--dry-run]   removes the scope's nodes
+# --dry-run changes nothing. Every call goes to STUB_LOG.
+set -uo pipefail
+st="${STUB_STATE:?}"
+echo "cloud $*" >>"${STUB_LOG:?}"
+[[ " $* " == *" --dry-run "* ]] && exit 0
+case "${2:-}" in
+  --scope-worker)
+    [[ "${STUB_CLOUD_NO_JOIN:-}" == 1 ]] && exit 0
+    name="$3"; scope="${name%-*}"; n="${name##*-}"
+    jq -c --arg name "$name" --arg s "$scope" --argjson n "$n" --argjson q "$([[ "${STUB_CLOUD_QUARANTINE:-}" == 1 ]] && echo true || echo false)" '
+      .items |= (map(select(.metadata.name != $name)) + [{metadata: {name: $name,
+        labels: {"infra-skills/scope": $s, "node-restriction.kubernetes.io/scope": $s},
+        annotations: (if $n < 3 then {"infra-skills/private-ip": "10.90.0.\(10 + $n)"} else {} end)},
+        spec: {taints: ([{key: "infra-skills/scope", value: $s, effect: "NoSchedule"}]
+          + (if $q then [{key: "infra-skills/quarantine", value: "true", effect: "NoExecute"}] else [] end))},
+        status: {conditions: [{type: "Ready", status: "True"}],
+                 addresses: [{type: "InternalIP", address: "100.64.0.\($n)"}, {type: "Hostname", address: $name}]}}])' \
+      "$st/nodes.json" >"$st/nodes.tmp" && mv "$st/nodes.tmp" "$st/nodes.json" ;;
+  --scope-destroy)
+    jq -c --arg s "$3" '.items |= map(select(((.metadata.labels // {})["infra-skills/scope"] // "") != $s))' \
+      "$st/nodes.json" >"$st/nodes.tmp" && mv "$st/nodes.tmp" "$st/nodes.json" ;;
+esac
+exit 0

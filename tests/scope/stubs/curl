@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stand-in for curl in tests/scope/run.sh: no network; every call fails.
+echo "curl $*" >>"${STUB_LOG:-/dev/null}"
+exit 7

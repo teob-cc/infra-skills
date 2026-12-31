@@ -52,6 +52,9 @@ Then say:
 - **`/migrate-apps <from> <to>`** — the agent moves running apps and their data to another
   environment: a full copy while they keep serving, then a short freeze for the delta, a
   verified row-for-row match, and the DNS switch.
+- **`/publish-macos-app`** — beside the platform, for a desktop app you ship: the agent walks
+  you through Apple's Developer ID certificate and notary key, signs and notarizes the app and
+  its disk image, and sets up signing in GitHub Actions and the Homebrew cask.
 
 The skills can also be installed globally from the plugin marketplace, without being inside the
 checkout:
@@ -74,7 +77,7 @@ bash and take `<env-name>` as their first argument.
 | `images/` | Docker images (CI runner, base builder) |
 | `.github/workflows/` | Reusable CI/CD workflows |
 | `docs/` | Getting started, GitOps delivery, verticals, operations runbooks |
-| `.claude/` | Agent instructions and skills (`/onboard`, `/new-env`, `/provision`, `/migrate-apps`) |
+| `.claude/` | Agent instructions and skills (`/onboard`, `/new-env`, `/provision`, `/migrate-apps`, `/publish-macos-app`) |
 | `.claude-plugin/`, `plugins/` | Plugin marketplace (`/plugin marketplace add teob-cc/infra-skills`) |
 | `.sops.yaml` | SOPS encryption rules template |
 
@@ -130,6 +133,8 @@ The seams and how to add a provider: [docs/VERTICALS.md](docs/VERTICALS.md).
 - [Evaluator key intake](docs/EVALUATOR-KEYS.md)
 - [Kafka-journal operations (Apache Kafka + ScyllaDB)](docs/KAFKA-JOURNAL-OPS.md)
 - [Grafana across clusters (metrics export, remote datasources, framing)](docs/GRAFANA-ACROSS-CLUSTERS.md)
+- [KVM guests (virtual machines on a host: create, back up, boot-test, restore)](docs/KVM-GUESTS.md)
+- [CI pools (a pod per job, rented servers for jobs that wait)](docs/CI-POOL.md)
 
 ## License
 

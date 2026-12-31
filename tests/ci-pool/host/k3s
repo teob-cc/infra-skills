@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Stand-in for k3s on the server: nodes.json (a list), replicas, max (MAX_NODES_TOTAL) and secret.json in STUB_STATE.
+#   no-stop   present: the autoscaler's pod does not go away      rent   present: a server appears while it stops
+set -euo pipefail
+st="${STUB_STATE:?}"; all="$*"
+echo "k3s $*" >>"${STUB_LOG:?}"
+case "$*" in
+  "token create"*) n=$(($(cat "$st/tokens") + 1)); echo "$n" >"$st/tokens"; echo "K10abc::id$n.secret" ;;
+  "kubectl get nodes -o json") jq '{items: .}' "$st/nodes.json" ;;
+  "kubectl taint node "*)
+    jq --arg n "$4" 'map(if .metadata.name == $n then .spec.taints |= map(select(.key != "infra-skills/quarantine")) else . end)' "$st/nodes.json" >"$st/nodes.new"; mv "$st/nodes.new" "$st/nodes.json" ;;
+  "kubectl delete node "*) jq --arg n "$4" 'map(select(.metadata.name != $n))' "$st/nodes.json" >"$st/nodes.new"; mv "$st/nodes.new" "$st/nodes.json" ;;
+  *" scale deployment "*)
+    echo "${all##*--replicas=}" >"$st/replicas"
+    if [[ -f "$st/rent" && "$(cat "$st/replicas")" == 0 ]]; then mv "$st/rent" "$st/servers.json"; fi ;;
+  *" get pods -l app=ci-autoscaler -o name") [[ ! -f "$st/no-stop" ]] || echo pod/ci-autoscaler-x ;;
+  *" get deployment ci-autoscaler -o json") jq -n --argjson r "$(cat "$st/replicas")" --arg m "$(cat "$st/max")" '{spec: {replicas: $r, template: {spec: {containers: [{env: [{name: "MAX_NODES_TOTAL", value: $m}]}]}}}}' ;;
+  *" set env deployment ci-autoscaler MAX_NODES_TOTAL="*) echo "${all##*=}" >"$st/max" ;;
+  "kubectl apply --server-side"*) cat >"$st/secret.json" ;;
+  *) echo "k3s stub: unexpected: $*" >&2; exit 1 ;;
+esac

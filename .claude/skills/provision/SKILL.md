@@ -106,6 +106,11 @@ tools/provision-hetzner-cloud.sh <env> --worker <tenant>-1 --destroy   # remove 
 ```
 Creates billable resources and joins a node to a live cluster: get the user's go first.
 
+#### Entity scope (worker group with its own Kafka and Scylla)
+A group of Hetzner Cloud workers, labelled and tainted `infra-skills/scope=<scope>`, that runs only its
+own Kafka, Scylla and the apps that join it. Not part of provisioning an environment: the `/scope`
+skill and `tools/k3s/scope.sh <env> <scope> up|status|measure|down` (docs/SCOPES.md).
+
 #### k3s server defaults
 Both options write these on a new server before k3s first starts; `tools/doctor.sh` (check
 `k3s-server`) warns where they are missing:
@@ -134,6 +139,11 @@ Both options write these on a new server before k3s first starts; `tools/doctor.
     | ssh root@<server> 'umask 077; cat > /var/lib/rancher/k3s/server/manifests/traefik-config.yaml'
   ```
   Set the same value in env.properties, so a reprovision keeps it.
+  `TRAEFIK_IMAGE_TAG` (default empty = the Traefik k3s bundles) runs an upstream
+  `docker.io/traefik` patch release over the bundled chart, e.g.
+  `v3.7.22@sha256:<index digest>`, when Traefik fixes an advisory before k3s bundles the fix.
+  Only a patch of the bundled minor; remove it once k3s bundles that version or newer. It goes
+  live the same way: rewrite the file on the server (k3s rolls the Traefik Deployment).
 
 #### Tailnet tag
 `TAILSCALE_TAG` in env.properties (one tag, e.g. `tag:env-prod`) is the device's tailnet tag. Every
@@ -154,6 +164,72 @@ or carries another tag. A provisioner never retags a device that is already logg
 instead): retag it in the admin console (Edit ACL tags). By hand, `tailscale up` needs every
 non-default flag again, `--advertise-tags=<tag>` included. Test without a tailnet:
 `tests/tailscale-tag/run.sh` (stubs for curl, ssh and the Tailscale CLI).
+
+#### Host defaults: firewall and sshd
+Every postinstall sets these on a new host:
+- **UFW** denies incoming traffic except over Tailscale and the private networks, and 443/tcp. The
+  bare-metal script also opens 80/udp, because the VPN gateway can listen there (`AWG_HOST_PORT=80`).
+  Two more ports are opt-in in env.properties, `true` or `false`, off by default:
+  `UFW_ALLOW_MINECRAFT` (25565/tcp) and `UFW_ALLOW_WG1` (81/udp, a second WireGuard interface).
+  UFW filters what a process on the host listens to. A NodePort or hostPort is forwarded to a pod
+  and passes it by, so do not read a missing UFW rule as "this port is closed".
+- **sshd** takes keys only: `PasswordAuthentication`, `KbdInteractiveAuthentication` (the other way
+  to type a password) and `X11Forwarding` are off, in `/etc/ssh/sshd_config.d/00-infra-hardening.conf`.
+  sshd keeps the first value it reads, so the file must sort before what the image ships. It is
+  written only once `admin` has a key that sshd accepts, and loaded only when `sshd -t` passes and
+  `sshd -T` shows the values in effect; otherwise the postinstall prints a WARNING and sshd stays as it was.
+
+`provision-gpu-host.sh` has a firewall of its own and does not touch sshd.
+
+#### Kubernetes API audit log
+Off by default. `K3S_AUDIT_LOG=true` in env.properties makes a new server record who changed what
+through the API, who read a Secret, and who opened a shell or a tunnel into a pod. Only metadata:
+request and response bodies are never recorded, so no Secret, ConfigMap or token content gets into
+the log. One exception to know: the command line of a `kubectl exec` is part of its URL, so a password
+typed there does end up in it. Other reads, leases, events and the status updates of the control plane
+are left out. The log is `/var/lib/rancher/k3s/server/logs/audit.log`, readable by root only, at most
+100 MB per file and 9 rotated files (**about 1 GB**), no older than 30 days. Loki does not collect it.
+
+The API server does not start with a policy it cannot parse. The postinstall therefore takes the
+setting out again when the API does not come up, and prints an ERROR; `doctor.sh` (check
+`k3s-server`) warns while `K3S_AUDIT_LOG=true` and the API server runs without the log.
+
+To turn it on for a running server, take a window: k3s restarts and the API is away for a minute or
+two, while running pods carry on. Set `K3S_AUDIT_LOG=true` in env.properties, then:
+```bash
+bash -c 'source tools/provision-common.sh; provision::k3s_audit_files_script' | ssh admin@<server> sudo bash -s
+ssh admin@<server> 'sudo timeout 300 systemctl restart k3s; sudo k3s kubectl get --raw /readyz; echo; sudo ls -l /var/lib/rancher/k3s/server/logs'
+```
+`/readyz` must answer `ok` and `audit.log` must be there (right after the restart it can take a
+minute). If not, this turns it off again, and `journalctl -u k3s | grep -i audit` says why:
+```bash
+ssh admin@<server> 'sudo rm /etc/rancher/k3s/config.yaml.d/20-infra-audit.yaml; sudo timeout 300 systemctl restart k3s'
+```
+
+#### Bring an existing host to the defaults
+A postinstall runs once per host, so a host that is already running keeps the rules and the sshd
+settings it was born with. `tools/doctor.sh` (checks `host:server`, `host:<worker>`) looks over SSH
+for the two firewall rules without their switch, and for a pending reboot. Each step is safe to repeat:
+1. **Firewall.** See whether anything uses the ports, then delete the rules. A rule that is already
+   gone gives "Could not delete non-existent rule", which is fine.
+   ```bash
+   ssh admin@<host> "sudo ss -lntup | grep -E ':(25565|81) '; sudo ufw status numbered"
+   ssh admin@<host> 'sudo ufw delete allow 25565/tcp; sudo ufw delete allow 81/udp'
+   ```
+   Undo: `sudo ufw allow 25565/tcp comment minecraft`, `sudo ufw allow 81/udp comment wireguard-wg1`.
+2. **sshd.** Keep one SSH session open until a second, new one has worked.
+   ```bash
+   bash -c 'source tools/provision-common.sh; provision::sshd_hardening_script admin' | ssh admin@<host> sudo bash -s
+   ssh -o ControlPath=none admin@<host> true && echo "key login works"
+   ssh -o ControlPath=none -o PubkeyAuthentication=no -o BatchMode=yes admin@<host> true   # must say: Permission denied (publickey)
+   ```
+   The argument is the user whose key is checked first. The script changes nothing and exits 1 when
+   that key would not work. Undo: remove `/etc/ssh/sshd_config.d/00-infra-hardening.conf` and
+   `sudo systemctl reload ssh`. Over Tailscale SSH the last command proves nothing, because that
+   does not go through sshd: use `sudo sshd -T | grep -iE 'passwordauth|kbdinteractive|x11forwarding'`.
+3. **Reboot**, if doctor says one is pending: in a window, one host at a time.
+
+Tests: `tests/host-hardening/run.sh` (no server needed).
 
 Both options write `envs/<env>/kubeconfig.yaml` with the Tailscale IP as the API server address,
 and save an encrypted copy to `envs/<env>/secrets.sops/kubeconfig` (commit it). The plaintext
@@ -270,10 +346,11 @@ tools/k3s/argocd.sh <env>
 The GitOps repo URL defaults to `https://github.com/<your-github-org>/infra-envs.git` (org taken
 from `github-oauth-credentials.yaml`). Override with `GITOPS_REPO_URL` in `env.properties` (or a
 `REPO_URL` environment variable) if your envs repo is named or hosted differently.
-ArgoCD comes up on the pinned `ARGOCD_CHART_VERSION`/`ARGOCD_IMAGE_TAG` with the built-in `admin`
-account off: log in with Dex SSO (the org's `admins` team is `role:admin`). Break-glass access and
-the `ARGOCD_FORCE_CONFLICTS` route for a server-side-apply conflict on `argocd-secret` are in
-docs/GITOPS.md.
+ArgoCD comes up on the pinned `ARGOCD_CHART_VERSION`/`ARGOCD_IMAGE_TAG`/`ARGOCD_IMAGE_DIGEST` with the
+built-in `admin` account off: log in with Dex SSO (the org's `admins` team is `role:admin`). On an
+existing install the same command upgrades to the pins: follow docs/GITOPS.md, "Upgrading Argo CD",
+first. Break-glass access and the `ARGOCD_FORCE_CONFLICTS` route for a server-side-apply conflict
+are in docs/GITOPS.md.
 
 ### Step 7 — Observability + MySQL (independent, any order)
 

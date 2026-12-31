@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for ssh in tests/host-hardening/run.sh: no host is contacted. Logs "<user@host> <options>"
+# and the remote command, then prints $STUB_HOSTS/<host> (a canned answer of doctor's probe).
+# $STUB_HOSTS/<host>.user names the only user the host takes; no file: unreachable.
+set -uo pipefail
+cmd="${*: -1}"; target="${*: -2:1}"; host="${target#*@}"; user="${target%@*}"
+printf '%s | %s\n' "$target" "${*:1:$#-2}" >> "${STUB_LOG:?}.ssh"
+printf '%s\n' "$cmd" > "${STUB_LOG}.remote"
+[[ -f "${STUB_HOSTS:?}/$host" ]] || { echo "ssh: connect to host $host port 22: Operation timed out" >&2; exit 255; }
+if [[ -f "$STUB_HOSTS/$host.user" && "$(cat "$STUB_HOSTS/$host.user")" != "$user" ]]; then
+  echo "$target: Permission denied (publickey)." >&2; exit 255
+fi
+cat "$STUB_HOSTS/$host"
