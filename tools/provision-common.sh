@@ -3055,6 +3055,91 @@ provision::require_postinstall() {
   return 1
 }
 
+# Whether a server is in the tailnet, asked on the server itself: a device's name in the tailnet does not tell, an
+# earlier server can have had the same one. Prints one of
+#   <100.x address>   logged in, with this address
+#   absent            Tailscale is not installed, or logged out
+#   unknown           no answer, or Tailscale is in another state (stopped, still starting, its daemon down)
+# Usage: provision::tailscale_state <ssh command, options and user@host...>
+provision::tailscale_state() {
+  local out
+  out="$("$@" 'command -v tailscale >/dev/null 2>&1 || { echo absent; exit 0; }
+    if tailscale status --peers=false >/dev/null 2>&1; then tailscale ip -4; exit; fi
+    tailscale status --json --peers=false 2>/dev/null | grep "\"BackendState\": *\"NeedsLogin\"" >/dev/null && echo absent' \
+    2>/dev/null </dev/null)" || out=""
+  out="${out%%$'\n'*}"
+  if [[ "$out" == absent || "$out" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$out"; else echo unknown; fi
+}
+
+# Before the postinstall runs, also again on an unfinished server: deletes the tailnet devices that earlier servers
+# with this name left, and never the device of the server itself. Sets PROVISION_NEEDS_AUTHKEY: true when the server
+# has to log in, false when it is in the tailnet already. Returns 1, with the reason and the next step, when nobody
+# can tell which device is the server's own; nothing is deleted then.
+# Uses the tailscale:: functions of the provisioner that calls it; they hold the API key, so call it with xtrace off.
+# Usage: provision::tailscale_cleanup <hostname> <ssh command, options and user@host...>
+# shellcheck disable=SC2034  # PROVISION_NEEDS_AUTHKEY is read by the caller
+provision::tailscale_cleanup() {
+  local hostname="$1" own tries=0 tailnet devices id; shift
+  local again="run the provisioner again, without --wipe and --confirm-server-name."
+  PROVISION_NEEDS_AUTHKEY=true
+  while :; do
+    own="$(provision::tailscale_state "$@")"
+    tries=$((tries + 1))
+    [[ "$own" == unknown && $tries -lt 3 ]] || break
+    sleep 5
+  done
+  case "$own" in
+    absent) tailscale::cleanup_stale_devices "$hostname"; return 0 ;;
+    unknown)
+      provision::error "Nobody can tell whether $hostname is in the tailnet already, so none of its devices was deleted and the setup did not start."
+      provision::error "Look on the server: sudo systemctl status tailscaled; tailscale status"
+      provision::error "When it is logged in, or says that it is logged out, $again"
+      return 1 ;;
+  esac
+  PROVISION_NEEDS_AUTHKEY=false
+  tailnet="$(tailscale::get_tailnet)"
+  [[ -n "$tailnet" && "$tailnet" != tailnet ]] || tailnet="-"
+  devices="$(tailscale::api GET "/tailnet/${tailnet}/devices" 2>/dev/null)" || devices=""
+  if ! jq -e '.devices | type == "array"' >/dev/null 2>&1 <<<"$devices"; then
+    provision::warn "$hostname is in the tailnet as $own, but the list of devices cannot be read: devices of earlier servers with this name stay."
+    return 0
+  fi
+  if ! jq -e --arg own "$own" 'any(.devices[]; (.addresses // []) | index($own))' >/dev/null <<<"$devices"; then
+    provision::error "$hostname says it is in the tailnet as $own, but the tailnet has no such device: it was deleted, or the server is in"
+    provision::error "another tailnet than the one of the API key. The setup did not start, and no device was deleted."
+    provision::error "On the server, over its public address: sudo tailscale logout"
+    provision::error "Then $again It logs the server in anew."
+    return 1
+  fi
+  for id in $(jq -r --arg own "$own" --arg h "$hostname" \
+    '.devices[] | select(.hostname == $h) | select((.addresses // []) | index($own) | not) | .id' <<<"$devices"); do
+    tailscale::delete_device "$id" || true
+  done
+  provision::info "$hostname is in the tailnet already, as $own: that device stays, and no auth key is needed."
+}
+
+# The last lines of a provisioning run: silent when the server's firewall is on. The postinstall leaves UFW off when
+# the server is not in the tailnet, because UFW lets SSH in over Tailscale only.
+# Usage: provision::firewall_notice <hostname> <tailscale tag or ""> <ssh command, options and admin@host...>
+provision::firewall_notice() {
+  local hostname="$1" tag="$2" out; shift 2
+  out="$("$@" 'sudo env LC_ALL=C ufw status' 2>/dev/null </dev/null)" || out=""
+  case "$out" in
+    *"Status: active"*) return 0 ;;
+    *"Status: inactive"*)
+      provision::warn "NOT FINISHED: the firewall (UFW) of $hostname is OFF. SSH, the Kubernetes API and whatever else listens there"
+      provision::warn "can be reached from the Internet. It stays off without Tailscale, because it would lock you out. Next:"
+      provision::warn "  1. On the server, unless 'tailscale status' shows that it is logged in:"
+      provision::warn "     sudo tailscale up --ssh --hostname $hostname --accept-routes${tag:+ --advertise-tags=$tag}"
+      provision::warn "  2. On this computer, check that this login works: ssh admin@<the address that 'tailscale ip -4' prints there>"
+      provision::warn "  3. Only then, on the server: sudo ufw --force enable && sudo systemctl enable ufw"
+      provision::warn "The Kubernetes API then answers over Tailscale only: see \"Firewall off\" in .claude/skills/provision/SKILL.md." ;;
+    *)
+      provision::warn "NOT CHECKED: nobody can tell whether the firewall (UFW) of $hostname is on."
+      provision::warn "Look on the server: sudo ufw status. When it is inactive, see \"Firewall off\" in .claude/skills/provision/SKILL.md." ;;
+  esac
+}
+
 # The Kubernetes API audit log (env.properties K3S_AUDIT_LOG=true, off by default).
 # Two levels only, None and Metadata: who did what to which object, when and with what result. The
 # policy never records a request or response body, so no Secret, ConfigMap or token content is ever

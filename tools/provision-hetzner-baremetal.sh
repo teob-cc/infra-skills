@@ -1537,6 +1537,12 @@ else
 fi
 
 # Step 11: Bring up Tailscale with auth key
+# A server that lost its login since that step (its device was deleted, or the login failed) logs in anew, when there
+# is a key for it. Step 13 then writes its new address into the k3s config.
+if is_step_done "11-tailscale-up" && [[ -n "@TAILSCALE_AUTHKEY@" ]] && ! tailscale status --peers=false >/dev/null 2>&1; then
+  echo "[postinstall] Tailscale is not logged in, although an earlier run did that step: doing it again."
+  rm -f "$MARKER_DIR/11-tailscale-up" "$MARKER_DIR/12-tailscale-validate" "$MARKER_DIR/13-k3s-config"
+fi
 if skip_if_done "11-tailscale-up" "Tailscale authentication"; then
   :
 else
@@ -1884,6 +1890,10 @@ else
 fi
 
 # Step 15: Enable UFW after Tailscale is confirmed
+# An earlier run that left it off, for want of Tailscale, does not count.
+if is_step_done "15-ufw-enable" && ! LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+  rm -f "$MARKER_DIR/15-ufw-enable"
+fi
 if skip_if_done "15-ufw-enable" "UFW enablement after Tailscale"; then
   :
 else
@@ -2497,7 +2507,8 @@ if $DEFAULT_RUN_ALL; then
       RUN_FOLLOWUP=false
     else
       err "Cannot establish SSH connectivity to ${EXTERNAL_IP}."
-      err "Use --wipe flag to force rescue mode activation and provisioning."
+      err "Check the state of the server in the Hetzner console (is it on?), the SSH key, and Tailscale on this computer."
+      err "Then run the provisioner again, without --wipe and --confirm-server-name: --wipe erases the server."
       exit 1
     fi
   fi
@@ -2906,17 +2917,13 @@ if $RUN_FOLLOWUP; then
     # Upload unified post-install script and execute it
     POSTINSTALL_CONTENT=$(gen_postinstall)
     
-    # Create Tailscale auth key via API for this host (only if not already provisioned). With
+    # Create Tailscale auth key via API for this host (only if it is not in the tailnet already). With
     # TAILSCALE_TAG set, no key means stop: never an untagged fallback. xtrace stays off from the key
     # on: the substitutions below print the whole postinstall, key included.
     TAILSCALE_AUTHKEY=""
     provision::xtrace_off
-    if [[ "${remote_state}" == "installed" && -n "${TAILSCALE_IP}" ]]; then
-      info "Machine is already provisioned and connected to Tailscale. Skipping auth key creation."
-    else
-      # Clean up stale Tailscale devices with the same hostname before creating a new key
-      tailscale::cleanup_stale_devices "${HOSTNAME}"
-
+    provision::tailscale_cleanup "${HOSTNAME}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" "${PROVISION_USER}@${PROVISION_HOST}" || exit 1
+    if $PROVISION_NEEDS_AUTHKEY; then
       info "Using Tailscale API to create single-use auth key for ${HOSTNAME}..."
       # Create non-ephemeral, preauthorized key (servers are permanent infrastructure)
       TAILSCALE_AUTHKEY=$(tailscale::server_authkey "${HOSTNAME}") || exit 1
@@ -3288,3 +3295,6 @@ AGENT
 fi
 
 ok "Provisioning steps completed for ${ENV_NAME} (${EXTERNAL_IP})"
+if $RUN_FOLLOWUP; then
+  provision::firewall_notice "${HOSTNAME}" "${TAILSCALE_TAG}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
+fi

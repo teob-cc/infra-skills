@@ -293,12 +293,28 @@ that cannot be read there or written here ends it with exit 1 too. After a reboo
 SSH answers before the guard's unit has run. On Hetzner Cloud a rerun finds a finished server over Tailscale, also with
 public SSH closed; it takes a device of that name only when the instance id on the host is the server's id.
 
+A rerun on an unfinished server asks that server for its own Tailscale address. It keeps the device with that address and
+deletes only the devices that earlier servers with the same name left. A server that is logged out logs in anew. When the
+server cannot tell, or the tailnet does not know its device, the run stops, says what to do, and deletes nothing.
+
 Tests: `tests/host-hardening/run.sh` (no server needed) and `tests/host-hardening/live.sh` (the guard with a real nft and
 systemd, in a Docker container without network).
 
 Both options write `envs/<env>/kubeconfig.yaml` with the Tailscale IP as the API server address,
 and save an encrypted copy to `envs/<env>/secrets.sops/kubeconfig` (commit it). The plaintext
 file is gitignored; in a fresh clone run `tools/sops/kubeconfig.sh restore <env>`.
+
+#### Firewall off
+UFW lets SSH in only over Tailscale and the private network, so the postinstall leaves it off on a server that is not in
+the tailnet. The run then ends with "NOT FINISHED: the firewall (UFW) ... is OFF", also with `--skip-tailscale`. Until it
+is on, SSH, the Kubernetes API and whatever else listens on the host can be reached from the Internet:
+
+1. Log the server in with the `tailscale up` command from the message.
+2. From your computer, check the login over Tailscale: `ssh admin@<Tailscale address>`. Do not go on without it.
+3. On the server: `sudo ufw --force enable && sudo systemctl enable ufw`.
+4. `kubectl` now needs the Tailscale address. On the server, add it under `tls-san:` in `/etc/rancher/k3s/config.yaml` and
+   run `sudo systemctl restart k3s`. Then run the provisioner again, without `--wipe` and `--confirm-server-name`: it
+   writes a kubeconfig with that address.
 
 #### Worker nodes (optional)
 An environment may have worker directories `envs/<env>/<worker>/env.properties` with

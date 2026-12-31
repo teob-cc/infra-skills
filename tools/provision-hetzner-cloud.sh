@@ -2034,6 +2034,12 @@ else
 fi
 
 # Step 11: Bring up Tailscale with auth key
+# A server that lost its login since that step (its device was deleted, or the login failed) logs in anew, when there
+# is a key for it. Step 13 then writes its new address into the k3s config.
+if is_step_done "11-tailscale-up" && [[ -n "@TAILSCALE_AUTHKEY@" ]] && ! tailscale status --peers=false >/dev/null 2>&1; then
+  echo "[postinstall] Tailscale is not logged in, although an earlier run did that step: doing it again."
+  rm -f "$MARKER_DIR/11-tailscale-up" "$MARKER_DIR/12-tailscale-validate" "$MARKER_DIR/13-k3s-config"
+fi
 if skip_if_done "11-tailscale-up" "Tailscale authentication"; then
   :
 else
@@ -2279,6 +2285,10 @@ else
 fi
 
 # Step 15: Enable UFW after Tailscale is confirmed
+# An earlier run that left it off, for want of Tailscale, does not count.
+if is_step_done "15-ufw-enable" && ! LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+  rm -f "$MARKER_DIR/15-ufw-enable"
+fi
 if skip_if_done "15-ufw-enable" "UFW enablement after Tailscale"; then
   :
 else
@@ -3559,7 +3569,7 @@ if $PROVISION_SERVER; then
   fi
 
   # Wait for SSH. A finished server may answer over Tailscale only, so look there too. An unfinished one is set up over
-  # its public address: the setup starts by deleting the Tailscale devices of this name.
+  # its public address: that is where root can log in, also when the server is in the tailnet already.
   cleanup_known_hosts
   POSTINSTALL_DONE=false
   TAILSCALE_IP=""
@@ -3614,13 +3624,14 @@ if $PROVISION_SERVER; then
     # xtrace off from here: the cleanup and the mint use the API key, and the substitutions below print
     # the whole postinstall, key included.
     provision::xtrace_off
+    PROVISION_NEEDS_AUTHKEY=false
     if ! $SKIP_TAILSCALE && tailscale::read_api_token 2>/dev/null; then
-      tailscale::cleanup_stale_devices "${HOSTNAME}"
+      provision::tailscale_cleanup "${HOSTNAME}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" || exit 1
     elif ! $SKIP_TAILSCALE && [[ -n "$TAILSCALE_TAG" ]]; then
       err "TAILSCALE_TAG is ${TAILSCALE_TAG} but no Tailscale API key is readable (envs/shared/secrets.plain/tailscale-api-key.txt): stopping, no tagged key can be minted"
       exit 1
     fi
-    if ! $SKIP_TAILSCALE && provision::is_set TS_API_TOKEN; then
+    if $PROVISION_NEEDS_AUTHKEY; then
       TAILSCALE_AUTHKEY=$(tailscale::server_authkey "${HOSTNAME}") || exit 1
     fi
 
@@ -3798,18 +3809,10 @@ AGENT
     exit 1
   fi
 
-  # Configure Tailscale device via API
-  if ! $SKIP_TAILSCALE && tailscale::read_api_token 2>/dev/null; then
-    info "Waiting for device to appear in Tailscale..."
-    DEVICE_ID=""
-    for i in {1..12}; do
-      DEVICE_ID=$(tailscale::get_device_id "${HOSTNAME}" || true)
-      if [[ -n "$DEVICE_ID" ]]; then
-        ok "Device registered in Tailscale: ${DEVICE_ID}"
-        break
-      fi
-      sleep 5
-    done
+  # The device with the address on which this very server answered; another one can have the same name.
+  if [[ -n "$TAILSCALE_IP" ]]; then
+    DEVICE_ID=$(tailscale::devices "${HOSTNAME}" | jq -r --arg ip "$TAILSCALE_IP" 'select((.addresses // []) | index($ip)) | .id' || true)
+    if [[ -n "$DEVICE_ID" ]]; then ok "Device registered in Tailscale: ${DEVICE_ID}"; fi
   fi
 fi
 
@@ -3822,3 +3825,6 @@ info "Next steps:"
 info "  kubectl get nodes                        # Verify K3s is running"
 info "  tools/k3s/identity.sh ${ENV_NAME}        # Set up Dex + Pomerium"
 info "  tools/k3s/argocd.sh ${ENV_NAME}          # Set up ArgoCD"
+if $PROVISION_SERVER; then
+  provision::firewall_notice "${HOSTNAME}" "${TAILSCALE_TAG}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
+fi
