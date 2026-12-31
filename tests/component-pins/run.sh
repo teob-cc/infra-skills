@@ -15,7 +15,8 @@
 #      a generated password survives a failed apply, and is on no command line and in no trace; from
 #      a file with several objects, or a List, only the one Secret is applied, and only when it is
 #      complete; a saved copy is found whatever part of it SOPS encrypted (with the real sops and a
-#      throwaway age key too, when sops and age-keygen are installed);
+#      throwaway age key too, when sops and age-keygen are installed), and a file with YAML that yq
+#      reads in another way than kubectl (merge keys above all) stops the run;
 #   3. mysql.sh: the exporter's user and Secret get one password, a re-run keeps it, a changed one
 #      restarts the exporter; a failed read, SQL statement or write stops the run before the next
 #      step; no password is in a trace (bash -x); one with an unsupported character is refused; the
@@ -81,6 +82,19 @@ cluster_state() {
   if [[ -n "${CLUSTER_AFTER:-}" ]] && grep -qE '^kubectl .*(apply|patch)' "$CALLS"; then echo "$CLUSTER_AFTER"
   else echo "${CLUSTER:-present}"; fi
 }
+# base64 that does not work: fail (cannot encode), decoder (decodes, then fails), newline (encodes one
+# line break more).
+# shellcheck disable=SC2329
+broken_base64() { # <mode> <base64 args...>
+  local mode="$1"; shift
+  case "$mode $*" in
+    fail*-d*|newline*-d*) command base64 "$@" ;;
+    fail*) return 1 ;;
+    decoder*-d*) command base64 "$@"; return 1 ;;
+    newline*) { cat; echo; } | command base64 "$@" ;;
+    *) command base64 "$@" ;;
+  esac
+}
 default_of() { # <file> <VAR>: the default of VAR="${VAR:-default}" or "${VAR-default}"
   sed -nE "s/^$2=\"\\\$\{$2:?-([^}]*)\}\"\$/\1/p" "$1"
 }
@@ -140,7 +154,7 @@ CALLS="$WORK/calls"   # every changing call, one per line
 # the live objects (present, absent, fail) come from OPERATOR, CRD, CERT_MANAGER, PLUGIN, CLUSTER
 # and SECRET (one Secret: SUPERUSER, APP, RO), PODS; OPERATOR_FIELDS, PLUGIN_FIELDS and CLUSTER_FIELDS
 # are the reads of single fields. APPLY=fail and ALTER=fail make a write fail, RO_ROLE is
-# PG_READONLY_ROLE, B64=fail breaks base64, TRACE=1 runs the function under set -x. What was applied is in $WORK/applied.
+# PG_READONLY_ROLE, B64 is the mode of broken_base64, TRACE=1 runs the function under set -x. What was applied is in $WORK/applied.
 CLUSTER_JSON='{"spec":{"managed":{"roles":[]},"plugins":[{"name":"barman","isWALArchiver":true,"parameters":{"barmanObjectName":"store"}}]},
   "status":{"managedRolesStatus":{"byStatus":{"reconciled":["reader"]}},"conditions":[{"type":"ContinuousArchiving","status":"True"}]}}'
 pg() {
@@ -162,7 +176,7 @@ pg() {
         *) echo 'Could not decrypt value: Input string saved-value does not match' >&2; return 1 ;;
       esac
     }
-    [[ "${B64:-ok}" == ok ]] || base64() { return 1; }
+    [[ "${B64:-ok}" == ok ]] || base64() { broken_base64 "$B64" "$@"; }
     helm() { echo "helm $*"; echo "helm $*" >> "$CALLS"; }
     live_chart_label="$1" live_operator_image="$2"
     kubectl() {
@@ -320,7 +334,9 @@ cat > "$WORK/repo/tools/sops/encrypt.sh" <<EOF
 #!/usr/bin/env bash
 sed -E 's/(password|ACCESS_SECRET_KEY): .*/\1: ENC[x]/' "$WORK/envs/\$1/secrets.plain/\$2" > "$WORK/envs/\$1/secrets.sops/\$2"
 EOF
-chmod +x "$WORK/repo/tools/sops/encrypt.sh"
+mkdir -p "$WORK/repo-refuses/tools/sops"
+printf '#!/bin/sh\necho "saved-value in $2 is no good" >&2; exit 1\n' > "$WORK/repo-refuses/tools/sops/encrypt.sh"
+chmod +x "$WORK"/repo*/tools/sops/encrypt.sh
 field() { yq -N '.stringData | (.password // .ACCESS_SECRET_KEY)' "$1"; }
 applied_objects() { yq -N -o=json -I=0 '.' "$WORK/applied" | jq -r '.kind + "/" + .metadata.name' | tr '\n' ' '; }
 # A throwaway key, and no key or setting of the person who runs this.
@@ -348,6 +364,15 @@ for c in "ensure_backup_s3_secret s3" "ensure_pg_readonly_secret ro"; do
   check "$f: the rerun applies the value of the failed run, not a second one" \
     bash -c '[[ -n "$1" && "$1" == "$2" && "$1" == "$3" && "$4" == *rc=0 ]]' _ "$before" "$(field "$WORK/applied")" "$(field "$plain")" "$out"
   check "$f: ... and generates none" not_called '^openssl'
+  fresh_envs
+  out="$(SECRET=absent CASE_REPO="$WORK/repo-refuses" pg x x "$f")"
+  check "$f: failed encryption -> a warning that names the file, without the error; the plaintext stays" \
+    bash -c '[[ "$1" == *"could not SOPS-encrypt"*"secrets.plain/$2.yaml"*"encrypt.sh fake $2.yaml"*rc=0 && "$1" != *saved-value* && -s "$3" ]]' _ "$out" "$name" "$plain"
+  # A name that an earlier version of the script wrote to first, readable for everybody.
+  fresh_envs; mkdir "${plain%/*}"; echo old > "$plain.tmp"; chmod 0644 "$plain.tmp"
+  SECRET=absent pg x x "$f" >/dev/null
+  check "$f: the plaintext has mode 0600, also beside an old .tmp file, and no other file is left" \
+    bash -c '[[ -n "$(find "$1" -perm 0600)" && "$(ls -A "${1%/*}")" == "$2.yaml"$'"'\\n'"'"$2.yaml.tmp" ]]' _ "$plain" "$name"
   fresh_envs
   out="$(SECRET=absent CASE_REPO="$WORK/repo" pg x x "$f")"
   check "$f: encrypted -> the plaintext is gone, the SOPS copy is there" \
@@ -457,6 +482,80 @@ EOF
       done
     done
   fi
+  # YAML that yq's JSON does not show as kubectl reads it. Each case holds the Secret; \n is a line break.
+  vals="stringData: {$other_key: u, $key: saved-value}"
+  while IFS='~' read -r what text; do
+    for v in secrets.sops secrets.plain; do
+      fresh_envs; mkdir -p "$WORK/envs/fake/$v"; printf '%b\n' "$text" > "$WORK/envs/fake/$v/bundle.yml"
+      out="$(COND=1 SECRET=absent pg x x "$f")"
+      check "$f: $what in $v -> failure that names the file and the reason, no new value" \
+        bash -c '[[ "$1" == *"/bundle.yml"*"merge keys (<<)"*rc=1 && "$1" != *saved-value* && ! -s "$2" ]]' _ "$out" "$CALLS"
+    done
+    fresh_envs; v="$WORK/envs/fake/secrets.sops/bundle.yml"
+    printf 'kind: ENC[x]\n' > "$v"; printf '%b\n' "$text" > "$v.clear"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: $what, seen after decryption only -> failure, no new value" \
+      bash -c '[[ "$1" == *"/bundle.yml"*"merge keys (<<)"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+    fresh_envs; mkdir "${plain%/*}"; printf '%b\n' "$text" > "$plain"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: $what in the plaintext of an earlier run -> failure with the reason, nothing applied" \
+      bash -c '[[ "$1" == *"merge keys (<<)"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+  done <<EOF
+a merged name~{kind: Secret, metadata: {namespace: postgres, <<: {name: $name}}, $vals}
+a merged name with the tag that SOPS writes~kind: Secret\nmetadata:\n    namespace: postgres\n    !!merge <<:\n        name: $name\n$vals
+a merged namespace~{kind: Secret, metadata: {name: $name, <<: {namespace: postgres}}, $vals}
+a merged name in a List~{kind: List, items: [{kind: Secret, metadata: {namespace: postgres, <<: {name: $name}}, $vals}]}
+a merged name in a map with a tag~{kind: Secret, metadata: !a {namespace: postgres, <<: {name: $name}}, $vals}
+a merge key in quotes~{kind: Secret, metadata: {namespace: postgres, "<<": {name: $name}}, $vals}
+merged metadata, in the second document~kind: ConfigMap\n---\nkind: Secret\n<<: {metadata: {name: $name, namespace: postgres}}\n$vals
+a merged name, with another document after it~{kind: Secret, metadata: {namespace: postgres, <<: {name: $name}}, $vals}\n---\nkind: ConfigMap
+a name that is there twice~{kind: Secret, metadata: {name: $name, namespace: postgres, name: other}, $vals}
+metadata that is there twice~{kind: Secret, metadata: {name: $name, namespace: postgres}, $vals, metadata: {labels: {a: b}}}
+a !!binary name~{kind: Secret, metadata: {name: !!binary $(printf '%s' "$name" | base64), namespace: postgres}, $vals}
+a !!binary key~{kind: Secret, metadata: {!!binary bmFtZQ==: $name, namespace: postgres}, $vals}
+EOF
+  while IFS='~' read -r what text; do
+    fresh_envs; printf '%b\n' "$text" > "$WORK/envs/fake/secrets.sops/bundle.yml"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: $what -> the saved value is applied, none generated" \
+      bash -c '[[ "$1" == *rc=0 && "$2" == "Secret/$3 " && "$4" == saved-value ]] && ! grep -q "^openssl" "$5"' _ "$out" "$(applied_objects)" "$name" "$(field "$WORK/applied")" "$CALLS"
+  done <<EOF
+values and a comment with <<~# <<: {a: b}\n{kind: Secret, metadata: {name: $name, namespace: postgres, annotations: {a: "<<", b: "x\\n<<: y"}}, $vals}
+another object with a key twice and a !!binary value~{kind: ConfigMap, data: {a: b, a: c}, binaryData: {d: !!binary cm8=}}\n---\n{kind: Secret, metadata: {name: $name, namespace: postgres}, $vals}
+aliases for the metadata, a name and a key~m: &m {name: &n $name, namespace: postgres}\nk: &k kind\n*k : Secret\nmetadata: *m\n$vals
+tags on the kind, the name and the metadata~{kind: !a Secret, metadata: !b {name: !c $name, namespace: !!str postgres}, $vals}
+documents with a directive, an end mark and an empty one~%YAML 1.1\n---\n---\nkind: ConfigMap\n...\n---\n{kind: Secret, metadata: {name: $name, namespace: postgres}, $vals}\n---
+EOF
+  if [[ -n "$age_recipient" ]]; then
+    for regex in '' '^(metadata|data|stringData)$' '^(data|stringData)$'; do
+      while IFS='~' read -r what text; do
+        fresh_envs; v="$WORK/envs/fake/secrets.sops/bundle.yml"; printf '%s\n' "$text" > "$WORK/clear.yaml"
+        command sops --encrypt --age "$age_recipient" ${regex:+--encrypted-regex "$regex"} "$WORK/clear.yaml" > "$v"
+        out="$(COND=1 SECRET=absent SOPS=real pg x x "$f")"
+        check "$f: real sops, encrypted_regex '$regex', $what -> failure with the reason, no new value" \
+          bash -c 'grep -qF "!!merge <<:" "$3" && [[ "$1" == *"/bundle.yml"*"merge keys (<<)"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS" "$v"
+      done <<EOF
+a merged name~{kind: Secret, metadata: {namespace: postgres, <<: {name: $name}}, $vals}
+a merged namespace~{kind: Secret, metadata: {name: $name, <<: {namespace: postgres}}, $vals}
+a merged name in a List~{kind: List, items: [{kind: Secret, metadata: {namespace: postgres, <<: {name: $name}}, $vals}]}
+EOF
+    done
+  fi
+  # base64 with line breaks: the API server takes it, and gets it as it was saved.
+  for b in '"c2F2ZWQt\ndmFsdWU=\n"' '"c2F2ZWQt\r\ndmFsdWU="'; do
+    for file in "$copy" "$plain"; do
+      fresh_envs; mkdir -p "${file%/*}"
+      printf '{kind: Secret, metadata: {name: %s, namespace: postgres}, data: {%s: dQ==, %s: %s}}\n' "$name" "$other_key" "$key" "$b" > "$file"
+      out="$(COND=1 SECRET=absent pg x x "$f")"
+      check "$f: ${file#"$WORK/envs/"} with line breaks in its base64 ($b) -> applied as it is" \
+        bash -c '[[ "$1" == *rc=0 && "$2" == "$3" ]]' _ "$out" "$(yq -N -o=json '.' "$WORK/applied" | jq -c ".data.$key")" "$b"
+    done
+  done
+  fresh_envs
+  printf 'kind: Secret\nmetadata: {name: %s, namespace: postgres}\ndata:\n  %s: dQ==\n  %s: |\n    c2F2ZWQt\n    dmFsdWU=\n' "$name" "$other_key" "$key" > "$copy"
+  out="$(COND=1 SECRET=absent pg x x "$f")"
+  check "$f: a block of base64 -> applied as it is" \
+    bash -c '[[ "$1" == *rc=0 && "$2" == "\"c2F2ZWQt\\ndmFsdWU=\\n\"" ]]' _ "$out" "$(yq -N -o=json '.' "$WORK/applied" | jq -c ".data.$key")"
   for v in secrets.sops secrets.plain; do
     fresh_envs; mkdir -p "$WORK/envs/fake/$v"; ln -s /nonexistent/file "$WORK/envs/fake/$v/bundle.yaml"
     out="$(COND=1 SECRET=absent pg x x "$f")"
@@ -510,9 +609,11 @@ for c in "SUPERUSER postgres-cluster-superuser" "APP postgres-cluster-app"; do
   out="$(export "$v=absent"; APPLY=fail pg x x create_postgres_cluster)"
   check "$name: failed write -> exit 1" contains "$out" "rc=1"
   check "$name: failed write -> kubectl's error, which can hold the password, is not shown" hidden "$out"
-  out="$(export "$v=absent"; B64=fail pg x x create_postgres_cluster)"
-  check "$name: failed base64 -> exit 1, no Secret with an empty password" \
-    bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$WORK/applied"
+  for b in fail decoder newline; do
+    out="$(export "$v=absent"; B64="$b" pg x x create_postgres_cluster)"
+    check "$name: base64 is broken ($b) -> exit 1, no Secret with an empty or another password" \
+      bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$WORK/applied"
+  done
 done
 SUPERUSER=absent APP=absent pg x x create_postgres_cluster >/dev/null
 check "postgres-cluster-app: user, host, port, dbname" \
@@ -605,8 +706,8 @@ chmod +x "$WORK/bin/mysql"
 # CLUSTER, ROOT_SECRET, PODS and OBS_NS are the states of the live objects, STATE is the cluster's status.
 # USER_PW is the password that the user exporter has in MySQL (none: there is no such user), LOGIN_ERROR
 # what its login says instead; HOST=fail|empty: get_mysql_host; RAND=fail|short: openssl rand.
-# SQL=<text>: the statement with that text fails; SECRET_WRITE=fail, APPLY=fail, HELM=fail; B64=fail: base64
-# cannot encode; TRACE=1: set -x. A Secret that kubectl got is in secret.yaml, its values, encoded and
+# SQL=<text>: the statement with that text fails; SECRET_WRITE=fail, APPLY=fail, HELM=fail; B64: the mode
+# of broken_base64; TRACE=1: set -x. A Secret that kubectl got is in secret.yaml, its values, encoded and
 # decoded, in secret-values; every other manifest is in exporter.yaml.
 # shellcheck disable=SC2329  # helpers of the sourced function
 my() {
@@ -632,7 +733,7 @@ my() {
     yq -N '.data[] | (., @base64d)' "$WORK/secret.yaml" > "$WORK/secret-values"
   }
   # shellcheck disable=SC2120  # the script calls it with -d
-  [[ "${B64:-ok}" == ok ]] || base64() { [[ "$*" == *-d* ]] && command base64 "$@"; }
+  [[ "${B64:-ok}" == ok ]] || base64() { broken_base64 "$B64" "$@"; }
   helm() { echo "helm $*" >> "$CALLS"; [[ "${HELM:-ok}" == ok ]]; }
   both() { MYSQL_READY=false; create_mysql_instance; deploy_mysql_exporter; }
   sleep() { :; }
@@ -734,7 +835,8 @@ check "a changed password -> another pod template, so the exporter restarts" [ "
 check "the password itself is not in the manifest" lacks "$(cat "$WORK/exporter.yaml")" "changed"
 out="$(EXPORTER_SECRET=fail my "already-there")"
 check "failed Secret read -> no ALTER USER, no new Secret, no Deployment" changed_nothing
-check "failed Secret read -> exit 1" contains "$out" "rc=1"
+check "failed Secret read -> exit 1, names the Secret, without kubectl's error" \
+  bash -c '[[ "$1" == *"mysql-exporter-credentials (kubectl"*"error is not shown"*rc=1 && "$1" != *"TLS handshake"* ]]' _ "$out"
 for c in "OPERATOR=fail" "OPERATOR=fail CRD=fail"; do
   # shellcheck disable=SC2163
   out="$(for w in $c; do export "$w"; done; my "" install_percona_operator)"
@@ -758,7 +860,7 @@ for c in 'CREATE USER' GRANT; do
     bash -c '[[ "$1" == *rc=1 && "$(sort -u "$2")" == mysql_root ]]' _ "$out" "$CALLS"
   out="$(SQL="$c" EXPORTER_SECRET=absent STATE=initializing my "" both)"
   check "failed $c, no Secret, MySQL still starting (first install) -> skipped, nothing applied" \
-    bash -c '[[ "$1" == *"not ready yet"*rc=0 && "$(sort -u "$2")" == mysql_root ]]' _ "$out" "$CALLS"
+    bash -c '[[ "$1" == *"not ready yet"*"user did not finish"*rc=0 && "$1" != *"not be created"* && "$(sort -u "$2")" == mysql_root ]]' _ "$out" "$CALLS"
   out="$(SQL="$c" EXPORTER_SECRET=absent my "" both)"
   check "failed $c, no Secret, MySQL seen ready in this run -> exit 1" contains "$out" "rc=1"
 done
@@ -784,9 +886,11 @@ for v in $'live-secret-pw\n' $'live-secret\npw' "live-secret'pw" 'live-secret\pw
 done
 my 'aZ09+/=_.:@~-' >/dev/null
 check "every supported character arrives unchanged" [ "$(cat "$WORK/secret-password")" = 'aZ09+/=_.:@~-' ]
-out="$(EXPORTER_SECRET=absent B64=fail my "")"
-check "failed base64, new password -> exit 1, nothing changed, not even the user" \
-  bash -c '[[ "$1" == *"nothing was changed"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+for b in fail decoder newline; do
+  out="$(EXPORTER_SECRET=absent B64="$b" my "")"
+  check "base64 is broken ($b), new password -> exit 1, nothing changed, not even the user" \
+    bash -c '[[ "$1" == *"nothing was changed"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
 out="$(B64=fail my "already-there")"
 check "failed base64, Secret there -> exit 1, nothing changed" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
 out="$(CLUSTER=absent CLUSTER_AFTER=present B64=fail my "" create_mysql_instance)"
