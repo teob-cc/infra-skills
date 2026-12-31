@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stand-in for sysctl: forwarding is what $STUB_HOST/ip_forward says (default 1).
+set -uo pipefail
+printf 'sysctl %s\n' "$*" >> "${STUB_LOG:?}.host"
+[[ "${1:-}" != -n ]] || cat "$STUB_HOST/ip_forward" 2>/dev/null || echo 1

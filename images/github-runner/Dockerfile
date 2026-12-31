@@ -55,8 +55,8 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 # Keep this at GitHub's latest release (gh api /repos/actions/runner/releases/latest): a pod whose
 # runner is behind self-updates before its first job, a ~700 MB download and unpack on EVERY
 # ephemeral pod (measured on prod 2026-11-15 with 2.338.0 against 2.338.2: 150 pods a day).
-ARG ACTIONS_RUNNER_VERSION=2.339.0
-ARG ACTIONS_RUNNER_SHA256=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
+ARG ACTIONS_RUNNER_VERSION=2.339.1
+ARG ACTIONS_RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
 RUN test "$(dpkg --print-architecture)" = amd64 \
     && curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 "https://github.com/actions/runner/releases/download/v${ACTIONS_RUNNER_VERSION}/actions-runner-linux-x64-${ACTIONS_RUNNER_VERSION}.tar.gz" -o /tmp/runner.tgz \
     && echo "${ACTIONS_RUNNER_SHA256}  /tmp/runner.tgz" | sha256sum -c - \
@@ -91,8 +91,8 @@ ENV PATH="${JAVA_HOME}/bin:${PATH}"
 # NodeSource's setup_NN.x installed whatever was current on the rebuild day and lagged upstream
 # security releases (22.23.4, 2026-10-21, was missing there when it shipped).
 # (Node 20 is EOL; the actions themselves run on their own bundled node24.)
-ARG NODE_VERSION=26.13.0
-ARG NODE_SHA256=5848553868b402d3fabb5b09270649977780a390f832155721025a08b5104455
+ARG NODE_VERSION=26.15.1
+ARG NODE_SHA256=1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd
 RUN curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" -o /tmp/node.tgz \
     && echo "${NODE_SHA256}  /tmp/node.tgz" | sha256sum -c - \
     && tar xzf /tmp/node.tgz -C /usr/local --strip-components=1 --no-same-owner \
@@ -105,7 +105,7 @@ RUN curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 
 # runs on this image's Node). Bump here and in those apps together.
 # Not below 1.60.0 while the image is on Node 24.16+ or 26: the browser installer of older versions unpacks
 # Chromium and never returns (microsoft/playwright#41133; the image build hung on 1.58.2 on 2026-11-15).
-ENV PLAYWRIGHT_VERSION=1.65.1
+ENV PLAYWRIGHT_VERSION=1.66.1
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 RUN npm install --global @playwright/test@${PLAYWRIGHT_VERSION} \
     && npx playwright install-deps chromium \
@@ -120,7 +120,7 @@ RUN npm install --global yarn@${YARN_VERSION} pnpm@${PNPM_VERSION} \
 
 # Pin Rust independently of the image rebuild date. Repositories may override it
 # with rust-toolchain.toml; wsgrpc builds inside its own pinned Debian builder.
-ENV RUST_VERSION=1.99.0
+ENV RUST_VERSION=1.100.1
 ARG CARGO_AUDIT_VERSION=0.22.2
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
@@ -162,8 +162,8 @@ RUN mkdir -p /tmp/sbt-warmup/project \
     && rm -rf /tmp/.sbt && mkdir -p /tmp/.sbt && chmod 1777 /tmp/.sbt
 
 # Install Helm (the deploy workflows lint/package charts and push them as OCI)
-ARG HELM_VERSION=v3.19.5
-ARG HELM_SHA256=a0a5e8c592ed3f376ac110715eff214730c7422f9a44d96cf98117d2b8b0e6c0
+ARG HELM_VERSION=v3.22.2
+ARG HELM_SHA256=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
 RUN curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tgz \
     && echo "${HELM_SHA256}  /tmp/helm.tgz" | sha256sum -c - \
     && tar -xzf /tmp/helm.tgz -C /tmp \
@@ -172,14 +172,16 @@ RUN curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" -o 
     && rm -rf /tmp/helm.tgz /tmp/linux-amd64
 
 # Install yq
-ARG YQ_VERSION=v4.44.6
+ARG YQ_VERSION=v4.55.1
+ARG YQ_SHA256=6e92be74575f4a03255b0aff9f7fcba37071a26c955387d4f62ca21ed4e190e9
 RUN curl -fsSL "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" -o /usr/local/bin/yq \
+    && echo "${YQ_SHA256}  /usr/local/bin/yq" | sha256sum -c - \
     && chmod +x /usr/local/bin/yq
 
 # Install the GitHub CLI. Workflows call `gh api` / `gh release create`; GitHub-hosted runners ship it,
 # this image did not, so those steps died with "gh: command not found" once jobs moved to our own runners.
-ARG GH_CLI_VERSION=2.103.3
-ARG GH_CLI_SHA256=4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d
+ARG GH_CLI_VERSION=2.108.0
+ARG GH_CLI_SHA256=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
 RUN curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 "https://github.com/cli/cli/releases/download/v${GH_CLI_VERSION}/gh_${GH_CLI_VERSION}_linux_amd64.tar.gz" -o /tmp/gh.tgz \
     && echo "${GH_CLI_SHA256}  /tmp/gh.tgz" | sha256sum -c - \
     && tar -xzf /tmp/gh.tgz -C /tmp \
@@ -193,10 +195,12 @@ RUN curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 
 # "BuildKit is enabled but the buildx component is missing or broken".
 # Classic `docker build` keeps working exactly as before; this only adds the
 # capability.
-ARG BUILDX_VERSION=v0.36.1
+ARG BUILDX_VERSION=v0.39.1
+ARG BUILDX_SHA256=903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
 RUN mkdir -p /usr/libexec/docker/cli-plugins \
     && curl -fsSL "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/buildx-${BUILDX_VERSION}.linux-amd64" \
        -o /usr/libexec/docker/cli-plugins/docker-buildx \
+    && echo "${BUILDX_SHA256}  /usr/libexec/docker/cli-plugins/docker-buildx" | sha256sum -c - \
     && chmod +x /usr/libexec/docker/cli-plugins/docker-buildx
 
 # Verify installations

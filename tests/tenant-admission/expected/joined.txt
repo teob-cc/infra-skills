@@ -1,0 +1,1 @@
+[tenant-admission] preflight: node worker-9: labelled node-restriction.kubernetes.io/tenant=symbioen but not named symbioen-*

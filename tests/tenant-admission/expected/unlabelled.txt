@@ -1,0 +1,2 @@
+[tenant-admission] preflight: node symbioen-1: tenant node without label node-restriction.kubernetes.io/tenant=symbioen (set it as admin: kubectl label node symbioen-1 node-restriction.kubernetes.io/tenant=symbioen)
+[tenant-admission] preflight: node symbioen-1: tenant node without taint infra-skills/tenant=symbioen:NoExecute

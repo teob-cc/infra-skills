@@ -2261,16 +2261,48 @@ serverFiles:
                 tools/backup.sh <env> --show-status
           - alert: NasBackupMetricMissing
             expr: |
-              absent(nas_backup_last_success_timestamp_seconds)
+              absent(nas_backup_last_success_timestamp_seconds{repo="${ENV_NAME}"})
+              or absent(nas_backup_last_success_timestamp_seconds{repo="${ENV_NAME}-k3s-storage"})
+              or absent(nas_backup_last_success_timestamp_seconds{repo="${ENV_NAME}-k3s-server-state"})
             for: 1h
             labels: { severity: p2, app: infra }
             annotations:
-              summary: "NAS backup stamp metrics absent"
+              summary: "NAS backup repo {{ \$labels.repo }} has no success stamp"
               description: |
-                No nas_backup_last_success_timestamp_seconds series is being scraped.
-                Either the node-exporter textfile collector lost its config, the stamp
-                files under /var/lib/node_exporter/textfile were removed, or the crontab
-                no longer calls /usr/local/bin/nas-backup-stamp (tools/backup.sh).
+                No nas_backup_last_success_timestamp_seconds series is scraped for repo
+                {{ \$labels.repo }}, so NasBackupStale cannot watch it. If every repo is
+                missing: node-exporter is down, its textfile collector lost its config, or
+                tools/backup.sh was never run here. If only this one is: its stamp file under
+                /var/lib/node_exporter/textfile was removed. Check that the backup itself still
+                runs, then re-run tools/backup.sh <env>.
+          # Free space on the backup host, which node-exporter does not see. Read once an hour by
+          # /usr/local/bin/nas-backup-space (tools/backup.sh). A full backup host fails every
+          # environment that writes to it, and the first sign would be NasBackupStale a day later.
+          - alert: BackupTargetSpaceLow
+            expr: |
+              nas_backup_target_avail_bytes / nas_backup_target_size_bytes * 100 < 15
+            for: 1h
+            labels: { severity: p2, app: infra }
+            annotations:
+              summary: 'Backup host has {{ \$value | printf "%.1f" }}% disk space free'
+              description: |
+                The volume that holds the backup repos is below 15% free. Backups fail when it is
+                full. Look at what grew on the backup host (other data may share the volume),
+                then free space there or shorten BACKUP_RETENTION / BACKUP_USERS_RETENTION.
+          # Over 7 days, so a value that vanished counts as old too. Silent on an environment
+          # whose backup.sh predates the check: it has never had the metric.
+          - alert: BackupTargetSpaceUnknown
+            expr: |
+              time() - max(max_over_time(nas_backup_target_checked_timestamp_seconds[7d])) > 6 * 3600
+            for: 30m
+            labels: { severity: p3, app: infra }
+            annotations:
+              summary: "Free space on the backup host not read for {{ \$value | humanizeDuration }}"
+              description: |
+                BackupTargetSpaceLow works on an old value, or on none. Run
+                /usr/local/bin/nas-backup-space on the node: it prints the error. The usual
+                cause is that its key (id_ed25519_space.pub of backup-user) is not in
+                authorized_keys on the backup host; tools/backup.sh <env> prints the line to add.
 
       # Hardware watchdog: software RAID, NVMe controllers, filesystems remounted
       # read-only, ECC memory, temperatures. All from node-exporter collectors that
@@ -3133,6 +3165,31 @@ serverFiles:
                 CronJobs, so this can mean no fresh backup. kubectl -n {{ \$labels.namespace }}
                 get jobs --sort-by=.status.startTime, then logs of the newest one. Rerun with
                 kubectl create job --from=cronjob/{{ \$labels.cronjob }} <name>.
+              runbook: "https://github.com/teob-cc/infra-skills/blob/main/docs/ALERTING.md#workloads"
+          # The run that KubeCronJobLastRunFailed does not judge, because it never ends. With
+          # concurrencyPolicy Forbid it also holds back every later run. Measured from the time
+          # the run was due; "for" lets a run finish that starts late, after a node was down.
+          # kube_cronjob_next_schedule_time is no help here: kube-state-metrics reads a schedule
+          # without a timeZone as UTC, the controller reads it in the node's time zone.
+          - alert: KubeCronJobRunStuck
+            expr: |
+              (
+                time() - kube_cronjob_status_last_schedule_time > 2 * 3600
+                unless on (namespace, cronjob)
+                  (kube_cronjob_status_last_successful_time >= kube_cronjob_status_last_schedule_time)
+              )
+              and on (namespace, cronjob) kube_cronjob_status_active > 0
+            for: 30m
+            labels: { severity: p2, app: infra }
+            annotations:
+              summary: "CronJob {{ \$labels.namespace }}/{{ \$labels.cronjob }}: a run does not finish"
+              description: |
+                The run of {{ \$labels.cronjob }} that was due {{ \$value | humanizeDuration }} ago is
+                still active. A backup or dump that hangs leaves no fresh backup, and with
+                concurrencyPolicy Forbid no later run starts. kubectl -n {{ \$labels.namespace }}
+                get pods, then logs or describe of the job's pod (a pod that cannot start counts
+                as active too). Delete the Job to let the next run start, and give the CronJob an
+                activeDeadlineSeconds, so that a hung run ends as a failure by itself.
               runbook: "https://github.com/teob-cc/infra-skills/blob/main/docs/ALERTING.md#workloads"
           # local-path volumes report the host filesystem, not the PVC (the provisioner
           # does not enforce sizes), so they are left to NodeFilesystemSpace* in

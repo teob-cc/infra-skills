@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stand-in for awg on the gate: peers is "<public key><tab><address>/32" per line in STUB_STATE.
+set -euo pipefail
+st="${STUB_STATE:?}"
+case "$*" in
+  genkey) n=$(($(cat "$st/keys-made") + 1)); echo "$n" >"$st/keys-made"; echo "private-$n" ;;
+  pubkey) sed 's/private/public/' ;;
+  "show gate0 public-key") cat "$st/gate-key" ;;
+  "show gate0 allowed-ips") cat "$st/peers" ;;
+  "set gate0 peer "*" remove") awk -v k="$4" '$1 != k' "$st/peers" >"$st/peers.new"; mv "$st/peers.new" "$st/peers" ;;
+  "set gate0 peer "*" allowed-ips "*) printf '%s\t%s\n' "$4" "$6" >>"$st/peers" ;;
+  *) echo "awg stub: unexpected: $*" >&2; exit 1 ;;
+esac

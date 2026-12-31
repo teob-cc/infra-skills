@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Stand-in for modprobe and, under the name insmod, for insmod (tests/gate/peer-run.sh). modprobe
+# knows the modules named in $STUB_HOST/modprobe-has; insmod loads a file that exists. Loading
+# "tun" puts the driver into $GATE_PEER_ROOT/proc/misc and, unless $STUB_HOST/no-node exists, makes
+# the device node, as a kernel with devtmpfs does. Every other module is noted in
+# $STUB_HOST/modules.
+set -uo pipefail
+me="$(basename "$0")"
+printf '%s %s\n' "$me" "$*" >> "${STUB_LOG:?}.host"
+root="${GATE_PEER_ROOT:?}"
+if [[ "$me" == insmod ]]; then
+  [[ -f "${1:-}" ]] || exit 1
+  m="$(basename "$1" .ko)"
+else
+  m="${*: -1}"
+  grep -qxF "$m" "$STUB_HOST/modprobe-has" 2>/dev/null || exit 1
+fi
+if [[ "$m" == tun ]]; then
+  mkdir -p "$root/proc"; echo "200 tun" >> "$root/proc/misc"
+  # A symbolic link to a character device passes for the node.
+  [[ -f "$STUB_HOST/no-node" ]] || { mkdir -p "$root/dev/net"; ln -sf /dev/null "$root/dev/net/tun"; }
+else
+  echo "$m" >> "$STUB_HOST/modules"
+fi
