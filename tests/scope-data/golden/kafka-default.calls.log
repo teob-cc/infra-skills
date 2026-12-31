@@ -26,9 +26,8 @@ kubectl -n kafka get secret admin
 kubectl apply -f -
 kubectl -n kafka rollout status deployment/kafbat-ui --timeout=300s
 kubectl apply -f -
-kubectl -n sso get secret pomerium-config --ignore-not-found -o jsonpath={.data.config\.yaml}
-kubectl apply -f -
-kubectl -n sso create secret generic pomerium-config --from-file=config.yaml=<mktemp> --dry-run=client -o yaml
+kubectl -n sso get secret pomerium-config --ignore-not-found -o json
+kubectl -n sso apply -f -
 kubectl -n sso get deploy pomerium-proxy --ignore-not-found -o name
 kubectl get ns observability
 kubectl apply -f -

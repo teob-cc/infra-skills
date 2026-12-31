@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The runners have GNU sed. BSD sed (macOS) wants an argument after -i.
+if [ "${1:-}" = -i ] && ! /usr/bin/sed --version >/dev/null 2>&1; then shift; exec /usr/bin/sed -i '' "$@"; fi
+exec "$(PATH=/usr/bin:/bin command -v sed)" "$@"

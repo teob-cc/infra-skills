@@ -159,8 +159,10 @@ jobs:
           # Test authenticated access to maven-public
           echo ""
           echo "Testing authenticated access to maven-public repository..."
-          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 \
-            -u "${NEXUS_USERNAME}:${NEXUS_PASSWORD}" \
+          # The credentials go in through stdin: an argument is readable in the process list.
+          AUTH=$(printf '%s:%s' "${NEXUS_USERNAME}" "${NEXUS_PASSWORD}" | base64 -w0)
+          HTTP_CODE=$(printf 'Authorization: Basic %s\n' "$AUTH" | curl -s -o /dev/null -w "%{http_code}" --max-time 10 \
+            -H @- \
             "${NEXUS_URL}/repository/maven-public/")
           
           if [[ "$HTTP_CODE" == "200" ]]; then

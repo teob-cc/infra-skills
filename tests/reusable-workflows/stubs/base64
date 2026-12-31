@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# `base64 -w0` of GNU coreutils, also where base64 has no -w.
+"$(PATH=/usr/bin:/bin command -v base64)" | tr -d '\n'
