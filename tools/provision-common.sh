@@ -2049,7 +2049,8 @@ SSHD_HARDENING_SCRIPT
 #   /usr/local/sbin/infra-nodeport-guard-check   the one check: the loaded rules are right for the public
 #                                                interfaces the host has now (provision::nodeport_guard_check)
 #   /etc/infra-nodeport-guard.nft                the rules
-#   infra-nodeport-guard.service                 loads the rules at boot, then runs the check, and fails with it
+#   infra-nodeport-guard.service                 loads the rules unless the loaded ones pass the check, and fails
+#                                                when they do not pass it after that
 #   k3s.service.d, k3s-agent.service.d           a drop-in each: k3s starts after that unit, and only when the
 #                                                check passes (ExecStartPre)
 # When the check fails, k3s stays down and nothing else does: SSH, Tailscale and the network do not wait for it.
@@ -2068,7 +2069,7 @@ SSHD_HARDENING_SCRIPT
 # .claude/skills/provision/SKILL.md.
 # Usage: provision::nodeport_guard_script ["<interface> ..."]   (separated by spaces or commas)
 provision::nodeport_guard_script() {
-  local given="${1:-}" dev named=""
+  local given="${1:-}" dev named="" text
   given="${given//,/ }"
   if [[ ! "$given" =~ ^[A-Za-z0-9._\ -]*$ ]]; then
     provision::error "PUBLIC_INTERFACES must be interface names; got '${1}'"; return 1
@@ -2083,7 +2084,15 @@ provision::nodeport_guard_script() {
     fi
     named="${named:+$named }${dev}"
   done
-  cat <<'NODEPORT_GUARD_SCRIPT'
+  # All of it or nothing: a part of the script must not reach a host.
+  text="$(provision::nodeport_guard_text "$named")" || { provision::error "The NodePort guard's script cannot be put together"; return 1; }
+  printf '%s\n' "$text"
+}
+
+# The text of that script. Fails when a part of it is missing.
+# Usage: provision::nodeport_guard_text "<interface> ..."
+provision::nodeport_guard_text() {
+  cat <<'NODEPORT_GUARD_SCRIPT' || return 1
 check=/usr/local/sbin/infra-nodeport-guard-check
 rules=/etc/infra-nodeport-guard.nft
 unit=/etc/systemd/system/infra-nodeport-guard.service
@@ -2107,20 +2116,22 @@ write() {
   chmod "$2" "$new" || refuse "cannot set the mode of $new"
 }
 
-[ "$(id -u)" = 0 ] || refuse "must run as root"
+user=$(id -u) && [ "$user" = 0 ] || refuse "must run as root"
 # Here and not in a package list: an installation that an older version began has its package step behind it.
 if ! command -v nft >/dev/null; then
   say "Installing nftables"
   export DEBIAN_FRONTEND=noninteractive
   apt-get -o DPkg::Lock::Timeout=600 update </dev/null || refuse "apt-get update failed, and nft is not installed"
+  state="The package nftables may be installed now. Nothing else changed."
   apt-get -o DPkg::Lock::Timeout=600 install -y nftables </dev/null || refuse "nftables cannot be installed"
+  state="The package nftables was installed. Nothing else changed."
 fi
 nft_bin=$(command -v nft) || refuse "nft is not installed (package nftables)"
 
 # 1. The check, and from it the public interfaces.
 write "$check" 0755 <<'NODEPORT_GUARD_CHECK' || refuse "cannot write the check"
 NODEPORT_GUARD_SCRIPT
-  provision::nodeport_guard_check "$named"
+  provision::nodeport_guard_check "$1" || return 1
   cat <<'NODEPORT_GUARD_SCRIPT'
 NODEPORT_GUARD_CHECK
 new_check=$new
@@ -2146,7 +2157,8 @@ NODEPORT_RULES
 new_rules=$new
 write "$unit" 0644 <<NODEPORT_UNIT || refuse "cannot write the unit"
 # Managed by infra-skills (provision::nodeport_guard_script).
-# It fails when the loaded rules are not right for the public interfaces. Stopping it leaves the rules in place.
+# It loads $rules only when the loaded rules do not pass the check, and fails when they do not
+# pass it after that. Stopping it leaves the rules in place.
 [Unit]
 Description=Close the Kubernetes NodePort range on the public interfaces
 Wants=network-online.target
@@ -2156,10 +2168,8 @@ After=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=60
-ExecStart=$nft_bin -f $rules
-ExecStart=$check
-ExecReload=$nft_bin -f $rules
-ExecReload=$check
+ExecStart=$check load
+ExecReload=$check load
 
 [Install]
 WantedBy=multi-user.target
@@ -2192,7 +2202,7 @@ systemctl daemon-reload || refuse "systemctl daemon-reload failed"
 systemctl enable --quiet infra-nodeport-guard.service || refuse "the unit cannot be enabled"
 # Reloads an active unit and starts any other. A plain start does nothing when the unit is active.
 systemctl reload-or-restart infra-nodeport-guard.service \
-  || refuse "the unit did not load the rules (see: systemctl status infra-nodeport-guard)"
+  || refuse "the unit's check does not pass (see: systemctl status infra-nodeport-guard)"
 systemctl is-enabled --quiet infra-nodeport-guard.service || refuse "the unit is not enabled"
 
 # 4. Report what is loaded, not what was asked for.
@@ -2208,20 +2218,43 @@ NODEPORT_GUARD_SCRIPT
 # named in PUBLIC_INTERFACES, which must include the former. Whatever cannot be read is a failure, never an answer.
 # Usage: provision::nodeport_guard_check "<interface> ..."   (names that provision::nodeport_guard_script accepted)
 provision::nodeport_guard_check() {
-  cat <<'NODEPORT_GUARD_CHECK_HEAD'
+  cat <<'NODEPORT_GUARD_CHECK_HEAD' || return 1
 #!/bin/bash
-# Managed by infra-skills (provision::nodeport_guard_check). Usage: infra-nodeport-guard-check [interfaces]
+# Managed by infra-skills (provision::nodeport_guard_check). Usage: infra-nodeport-guard-check [interfaces|load]
 # Succeeds only when new connections to the Kubernetes NodePorts are dropped on every public interface this host
 # has now. k3s does not start while it fails. With "interfaces" it prints those interfaces and checks no rules.
+# With "load" it first loads the rules of /etc/infra-nodeport-guard.nft, unless the loaded ones pass.
 # The way back: NodePorts in .claude/skills/provision/SKILL.md of infra-skills.
 NODEPORT_GUARD_CHECK_HEAD
-  printf "public_interfaces='%s'\n" "$1"
+  printf "public_interfaces='%s'\n" "$1" || return 1
   cat <<'NODEPORT_GUARD_CHECK_BODY'
 set -uf -o pipefail
 export LC_ALL=C
 say() { echo "[nodeport-guard] $*" >&2; }
 fail() { say "ERROR: $*"; exit 1; }
-[ "$(id -u)" = 0 ] || fail "must run as root"
+user=$(id -u) && [ "$user" = 0 ] || fail "must run as root"
+
+# 0. "load", for the guard's unit: loaded rules that pass stay as they are, because the file may be older than they
+#    are. Any others are replaced by the file's, and then the check decides. No rules yet is normal at boot.
+if [ "${1:-}" = load ]; then
+  rules=/etc/infra-nodeport-guard.nft
+  if said=$("$0" 2>&1); then
+    printf '%s\n' "$said" >&2
+    exit 0
+  fi
+  tables=$(nft list tables inet 2>&1) || fail "the loaded tables cannot be read: $tables"
+  if [[ $'\n'"$tables"$'\n' != *$'\ntable inet infra_nodeports\n'* ]]; then
+    say "No rules are loaded yet. Loading $rules"
+  elif "$0" interfaces >/dev/null 2>&1; then
+    say "The loaded rules do not pass (${said#*ERROR: }). Loading $rules"
+  else
+    # Nobody can tell now whether the loaded rules are right, so the file does not replace them either.
+    printf '%s\n' "$said" >&2
+    exit 1
+  fi
+  problem=$(nft -f "$rules" 2>&1) || fail "$rules does not load: $problem"
+  exec "$0"
+fi
 
 # 1. The public interfaces: a default route leaves there, and they have a public address.
 routes=""
@@ -2305,17 +2338,19 @@ while IFS= read -r line; do
   part=$((part + 1))
 done <<<"$loaded"
 [ "$part" = 6 ] || fail "the loaded table is not complete: $loaded"
-form='^iifname (\{ )?("[^{}]*")( \})? ct state new meta l4proto \{ ([^{}]*) \} th dport 30000-32767 counter packets [0-9]+ bytes [0-9]+ drop$'
+# nft lists a set of one without braces, and protocols as numbers where it knows no names. A name is what the
+# installer accepts, in quotes of its own: "eth0,eth1" is one name, and no interface has it.
+name='"[A-Za-z0-9._-]+"'
+protocol='(tcp|udp|sctp|6|17|132)'
+form="^iifname ($name|\{ $name(, $name)* \}) ct state new meta l4proto \{ ($protocol(, $protocol)*) \}"
+form="$form th dport 30000-32767 counter packets [0-9]+ bytes [0-9]+ drop\$"
 [[ "$rule" =~ $form ]] || fail "the loaded rule is not the guard's: $rule"
-names=${BASH_REMATCH[2]}
-protocols=${BASH_REMATCH[4]}
+names=${BASH_REMATCH[1]}
+protocols=${BASH_REMATCH[3]}
 closed=""
-for name in ${names//,/ }; do
-  name=${name#\"}
-  closed="$closed ${name%\"}"
-done
+for name in ${names//[\{\}\",]/}; do closed="$closed $name"; done
 covered=""
-for protocol in ${protocols//,/ }; do
+for protocol in ${protocols//,/}; do
   case "$protocol" in 6) protocol=tcp ;; 17) protocol=udp ;; 132) protocol=sctp ;; esac
   covered="$covered $protocol"
 done
@@ -2402,10 +2437,13 @@ provision::require_postinstall() {
       provision::error "Fix the cause and run this command again: it continues at the step that failed. When SSH is"
       provision::error "open over Tailscale only by then, run on the host: sudo bash /root/postinstall.sh (or /tmp/postinstall.sh)" ;;
     unguarded)
-      provision::error "The NodePort guard does not hold on $host: ports 30000-32767 may answer on its public address, and"
-      provision::error "k3s does not start there. The reason, on the host: sudo /usr/local/sbin/infra-nodeport-guard-check"
-      provision::error "Rules gone: sudo systemctl reload-or-restart infra-nodeport-guard. Interfaces changed: install the"
-      provision::error "guard again (NodePorts in .claude/skills/provision/SKILL.md). Then run the check again." ;;
+      provision::error "The NodePort guard does not hold on $host: ports 30000-32767 may answer on its public address, now or"
+      provision::error "after a reboot, and k3s may not start there. The reason, on the host:"
+      provision::error "  sudo /usr/local/sbin/infra-nodeport-guard-check; systemctl is-enabled infra-nodeport-guard"
+      provision::error "Rules gone or unit disabled:"
+      provision::error "  sudo systemctl enable infra-nodeport-guard; sudo systemctl reload-or-restart infra-nodeport-guard"
+      provision::error "Interfaces changed or a file gone: install the guard again (NodePorts in"
+      provision::error ".claude/skills/provision/SKILL.md). Then run this command again." ;;
     *)
       provision::error "$host does not answer over SSH, so nobody can tell whether its postinstall completed: NOT counted as provisioned."
       provision::error "Run this command again when the host can be reached." ;;

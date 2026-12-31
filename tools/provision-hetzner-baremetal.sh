@@ -3266,7 +3266,14 @@ AGENT
       fetch_kubeconfig "${SSH_HOST}" "${TAILSCALE_IP}"
     fi
   else
-    warn "admin@${SSH_HOST}:${SSH_PORT_FINAL} is not reachable yet."
+    if $WORKER_MODE; then
+      err "Not done, because admin cannot log in: ${HOSTNAME} has NOT joined the cluster of ${MASTER_HOSTNAME}."
+    else
+      err "Not done, because admin cannot log in: the kubeconfig was NOT fetched, so ${ENV_DIR}/kubeconfig.yaml is missing or old."
+    fi
+    err "Next: make this login work: ssh -p ${SSH_PORT_FINAL} admin@${SSH_HOST}"
+    err "Then run: tools/provision-hetzner-baremetal.sh ${ENV_NAME}"
+    exit 1
   fi
 fi
 

@@ -239,11 +239,12 @@ for the two firewall rules without their switch, and for a pending reboot. Each 
    (TCP, UDP, SCTP) on every interface with a default route and a public address; Tailscale, VLAN and private
    networks keep them, and ingress on 443 is not affected. A pod's `hostPort` outside that range is still public.
    ```bash
-   bash -c 'source tools/provision-common.sh; provision::nodeport_guard_script' | ssh admin@<host> sudo bash -s
+   guard=$(bash -c 'source tools/provision-common.sh; provision::nodeport_guard_script') && ssh admin@<host> sudo bash -s <<<"$guard"
    ssh admin@<host> sudo /usr/local/sbin/infra-nodeport-guard-check   # what is really loaded, against the interfaces of now
    ssh admin@<host> sudo nft list table inet infra_nodeports          # the counter shows what was dropped
    ```
-   It changes nothing when it cannot tell which interfaces are public; name them then:
+   The first line sends the script only when all of it is there. The script says what it changed when it stops. It
+   writes no file and no rule when it cannot tell which interfaces are public; name them then:
    `provision::nodeport_guard_script "eth0 eth1"`. Running it again replaces the rules in one step. A running k3s is
    not touched, but from now on it starts only while the check passes. Do not enable Ubuntu's `nftables.service`:
    its default configuration flushes the rules of k3s and UFW.
@@ -268,8 +269,13 @@ on every public interface the host has now, and it says what is wrong otherwise.
 agent) stays down; SSH, Tailscale and the network do not wait for it. systemd tries k3s again every 5 seconds, so k3s
 comes up by itself after the repair:
 
-- the rules are gone or changed: `sudo systemctl reload-or-restart infra-nodeport-guard`. A plain `systemctl start`
-  does nothing while the unit counts as active;
+- the rules are gone or changed: `sudo systemctl reload-or-restart infra-nodeport-guard`. It loads
+  `/etc/infra-nodeport-guard.nft` only when the loaded rules do not pass the check, and then checks again; rules that
+  pass stay as they are, also when the file is older than they are. A plain `systemctl start` does nothing while the
+  unit counts as active;
+- the check passes, but a provisioner says that the guard does not hold: the unit is disabled, so the rules would not
+  come back after a reboot. `systemctl is-enabled infra-nodeport-guard` says so, and
+  `sudo systemctl enable infra-nodeport-guard` repairs it;
 - the interfaces changed (another uplink, IPv6 on a second one): install the guard again as in step 3 above, with the
   names in `PUBLIC_INTERFACES` when env.properties has them;
 - then run the check again.
@@ -280,8 +286,9 @@ to the network. A public address on an interface without a default route has to 
 is restarted and held back, the pods and port redirects of the earlier k3s stay until a reboot or `k3s-killall.sh`.
 
 The provisioners ask the server the same question over SSH at the end of every run, on a finished server too. So a
-finished server that does not answer over SSH, or whose admin login fails, now ends the run with exit 1: its state
-is unknown. After a reboot they ask for up to 3 minutes, because SSH answers before the guard's unit has run.
+finished server that does not answer over SSH, or whose admin login fails, now ends the run with exit 1, also when root
+still answers: without admin no worker is joined and no kubeconfig is fetched, and the last lines say which. After a
+reboot they ask for up to 3 minutes, because SSH answers before the guard's unit has run.
 
 Tests: `tests/host-hardening/run.sh` (no server needed) and `tests/host-hardening/live.sh` (the guard with a real nft and
 systemd, in a Docker container without network).

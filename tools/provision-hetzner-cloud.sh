@@ -2734,7 +2734,7 @@ function tenant::provision(){
     info "Postinstall already applied; skipping."
   else
     local content
-    content=$(gen_postinstall)
+    content=$(gen_postinstall) || return 1
     content=${content//@NODE_ROLE@/${NODE_ROLE}}
     content=${content//@PRIVATE_IP_ADDR@/${SCOPE_PRIVATE_IP:-}}
     content=${content//@SCOPE_UFW_RANGE@/${SCOPE_UFW_RANGE}}
@@ -2759,7 +2759,8 @@ function tenant::provision(){
     if $DRY_RUN; then
       plan "upload postinstall ($(printf '%s\n' "$content" | wc -l | tr -d ' ') lines, role ${NODE_ROLE}) to admin@${TAILSCALE_IP}:/root/postinstall.sh and run it with sudo; it reboots"
     else
-      printf '%s\n' "$content" | tenant::ssh "${TAILSCALE_IP}" 'sudo sh -c "umask 077; cat > /root/postinstall.sh"'
+      printf '%s\n' "$content" | tenant::ssh "${TAILSCALE_IP}" 'sudo sh -c "umask 077; cat > /root/postinstall.sh"' \
+        || { err "The postinstall could not be uploaded to ${NODE_NAME}, so it was not run. Rerun with --provision-only"; return 1; }
       tenant::ssh "${TAILSCALE_IP}" 'sudo env TERM=xterm bash /root/postinstall.sh' || true
       info "Waiting for the reboot..."
       local i
@@ -3755,9 +3756,17 @@ AGENT
     fi
   else
     warn "admin SSH not available on ${SSH_HOST}:${SSH_PORT}"
-    # No admin login: the postinstall may still have stopped before step 4, or finished and be out of reach. That
-    # is an error too, on a server that was finished long ago as well: nobody can tell whether its guard holds.
-    provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
+    # No admin login: the postinstall may have stopped before step 4, or finished and be out of reach. Ask, to say
+    # which; whatever the answer is, the steps that need admin have not run, so this is an error.
+    provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || true
+    if $WORKER_MODE; then
+      err "Not done, because admin cannot log in: ${HOSTNAME} has NOT joined the cluster of ${MASTER_HOSTNAME}."
+    else
+      err "Not done, because admin cannot log in: the kubeconfig was NOT fetched, so ${ENV_DIR}/kubeconfig.yaml is missing or old."
+    fi
+    err "Next: make this login work: ssh -p ${SSH_PORT} admin@${SSH_HOST}"
+    err "Then run: tools/provision-hetzner-cloud.sh ${ENV_NAME} --provision-only"
+    exit 1
   fi
 
   # Configure Tailscale device via API
