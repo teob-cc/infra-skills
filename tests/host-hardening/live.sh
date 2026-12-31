@@ -36,7 +36,8 @@ within() { # <seconds> <command>: it succeeds within that time
   local i; for ((i = 0; i < $1; i++)); do ! holds "$2" || return 0; sleep 1; done; return 1
 }
 install_guard() { # [interfaces]: as the skill says for a server that is already there: over standard input
-  local rc=0; out="$(provision::nodeport_guard_script "${1:-}" | docker exec -i "$C" bash -s 2>&1)" || rc=$?
+  local rc=0 guard; guard="$(provision::nodeport_guard_script "${1:-}")" || return 1
+  out="$(docker exec -i "$C" bash -s 2>&1 <<<"$guard")" || rc=$?
   return "$rc"
 }
 booted() { within 60 '[[ "$(systemctl is-active multi-user.target)" == active ]]'; }
@@ -139,6 +140,27 @@ UNIT
   check "reboot: k3s runs, the guard's unit is active" within 20 'systemctl is-active -q k3s && systemctl is-active -q infra-nodeport-guard'
   check "reboot: the NodePort is closed, SSH answers" bash -c '[[ "$1" == yes ]]' _ "$(silent 30080 && answers 22 && echo yes)"
 
+  check "reboot: the guard's unit says that it loads the rules, and no ERROR" \
+    holds 'journalctl -b -u infra-nodeport-guard --no-pager > /tmp/log; grep -q "No rules are loaded yet" /tmp/log && grep -q "are closed on eth0" /tmp/log && ! grep -q ERROR /tmp/log'
+
+  echo "-- an outdated rules file on disk, and good rules loaded"
+  within 10 'systemctl is-active -q k3s' || fail "k3s does not run"
+  pid="$(pid_of)"; in_c 'cp /etc/infra-nodeport-guard.nft /root/good.nft; sed -i "s/\"eth0\"/\"vlan4000\"/" /etc/infra-nodeport-guard.nft'
+  check "the file is outdated (sanity)" holds 'grep -q "iifname { \"vlan4000\" }" /etc/infra-nodeport-guard.nft && nft -c -f /etc/infra-nodeport-guard.nft'
+  for verb in reload restart reload-or-restart; do
+    check "$verb: succeeds, the good rules stay loaded" \
+      holds "systemctl $verb infra-nodeport-guard && nft list table inet infra_nodeports | grep -q 'iifname \"eth0\"' && /usr/local/sbin/infra-nodeport-guard-check"
+    check "$verb: the NodePort stays closed, the same k3s process" bash -c '[[ "$1" == yes && "$2" == "$3" ]]' _ "$(silent 30080 && echo yes)" "$pid" "$(pid_of)"
+  done
+  in_c 'ip route del default'
+  check "no default route for a moment: a reload fails, and the good rules stay loaded" \
+    holds '! systemctl reload infra-nodeport-guard && nft list table inet infra_nodeports | grep -q "iifname \"eth0\""'
+  in_c 'ip route add default via 192.0.2.1 dev eth0; nft delete table inet infra_nodeports'
+  check "no rules loaded: the unit loads the outdated file, and fails" \
+    holds '! systemctl reload infra-nodeport-guard && nft list table inet infra_nodeports | grep -q "iifname \"vlan4000\""'
+  in_c 'mv /root/good.nft /etc/infra-nodeport-guard.nft; systemctl reload-or-restart infra-nodeport-guard'
+  check "the right file again: the unit replaces rules that do not pass" holds /usr/local/sbin/infra-nodeport-guard-check
+
   echo "-- the uplink has another name after a reboot (eth0 -> eth1)"
   in_c 'echo eth1 > /etc/uplink'; docker restart -t 20 "$C" >/dev/null
   check "the boot finishes" booted
@@ -181,6 +203,14 @@ UNIT
     'chain inet infra_nodeports other'; do
     in_c "nft 'add $change'"; check "changed by hand (add $change): the check fails" fails /usr/local/sbin/infra-nodeport-guard-check
     install_guard "eth1 vlan4000" || fail "repair: $out"
+  done
+  # One name with a comma in it, which no interface has: it closes the range on neither of the two.
+  for one in '"eth1,vlan4000"' '{ "eth1,vlan4000" }' '{ "vlan4000", "eth1,d1" }'; do
+    in_c "sed 's/iifname { .* } ct/iifname $one ct/' /etc/infra-nodeport-guard.nft > /tmp/one.nft && nft -f /tmp/one.nft"
+    check "a rule for $one: loaded, the NodePort is open, and the check fails" \
+      holds 'nft list table inet infra_nodeports | grep -qE "\"eth1,(vlan4000|d1)\"" && ip netns exec internet timeout 2 nc -z 192.0.2.10 30080 && ! /usr/local/sbin/infra-nodeport-guard-check'
+    in_c 'systemctl reload-or-restart infra-nodeport-guard'
+    check "a rule for $one: a reload repairs it" silent 30080
   done
   in_c 'nft "flush table inet infra_nodeports"'; check "an empty chain: the check fails" fails /usr/local/sbin/infra-nodeport-guard-check
   install_guard "eth1 vlan4000" || fail "repair: $out"

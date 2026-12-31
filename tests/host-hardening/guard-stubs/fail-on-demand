@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Stand-in for the commands that write files (cat, chmod, install, mktemp, mv) in tests/host-hardening/run.sh:
-# linked under their names. Runs the real command, unless $G/fail/<name> exists: then it fails like a full
-# disk. A number in that file means: only that call.
+# linked under their names, and for awk and sort. Runs the real command, unless $G/fail/<name> exists: then it fails
+# like a full disk. A number in that file means: only that call. awk and sort give their right answer first and then
+# fail, so that only their exit code tells.
 name="$(basename "$0")"
 count="$G/count.$name"
 if [[ -e "$G/fail/$name" ]]; then
   n=$(($(command -p cat "$count" 2>/dev/null || echo 0) + 1)); echo "$n" > "$count"
   only="$(command -p cat "$G/fail/$name")"
-  if [[ -z "$only" || "$only" == "$n" ]]; then echo "$name: No space left on device" >&2; exit 1; fi
+  if [[ -z "$only" || "$only" == "$n" ]]; then
+    case "$name" in awk|sort) command -p "$name" "$@" ;; esac
+    echo "$name: No space left on device" >&2; exit 1
+  fi
 fi
 command -p "$name" "$@"

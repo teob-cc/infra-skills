@@ -340,7 +340,7 @@ cp "$HERE/guard-stubs/ip" "$HERE/guard-stubs/systemctl" "$HERE/guard-stubs/apt-g
 cp "$HERE/guard-stubs/nft" "$GUARD_BIN/nft.package"
 # shellcheck disable=SC2016  # their text, not expansions
 {
-  printf '#!/bin/sh\necho "${FAKE_UID:-0}"\n' > "$GUARD_BIN/id"
+  printf '#!/bin/sh\necho "${FAKE_UID:-0}"; exit "${FAKE_ID_RC:-0}"\n' > "$GUARD_BIN/id"
   printf '#!/bin/sh\n' > "$GUARD_BIN/sleep"
   printf '#!/bin/sh\necho reboot >> "$G/calls"\n' > "$GUARD_BIN/reboot"
   printf '#!/bin/sh\nexec "$@"\n' > "$GUARD_BIN/sudo"
@@ -487,6 +487,10 @@ packages() { # nftables is missing
   for v in update install; do
     host "nonft-$v"; rm "${g:?}/bin/nft"; breaks "apt-$v"; guard; check "apt-get $v fails: refused, nothing written" untouched
   done
+  check "apt-get install fails: says that the package may be there" bash -c '[[ "$1" == *"nftables may be installed now. Nothing else changed."* && "$1" != *"Nothing changed."* ]]' _ "$out"
+  host nonft-routes; rm "${g:?}/bin/nft"; routes "" ""; guard
+  check "nftables installed, then refused: says that it was installed" bash -c '[[ "$1" == *"nftables was installed. Nothing else changed."* && "$1" != *"Nothing changed."* ]]' _ "$out"
+  guard; check "the next run, with nft there: nothing changed" says "Nothing changed."
 }
 
 interfaces() { # which interfaces are closed
@@ -547,6 +551,40 @@ refusals() { # what fails alike in both ways
   host link; touch "$g/net/link.eth0.fails"; guard eth0; refuses "ip link prints the name and fails" "has no such interface"
   host rejects; breaks nft-check; guard; refuses "nft rejects the rules" "nft rejects the rules"
   host user; export FAKE_UID=1000; guard; unset FAKE_UID; refuses "not root" "must run as root"
+  host id; export FAKE_ID_RC=1; guard; unset FAKE_ID_RC; refuses "id prints 0 and fails" "must run as root"
+  host id-nonft; rm "${g:?}/bin/nft"; export FAKE_ID_RC=1; guard; unset FAKE_ID_RC
+  check "id prints 0 and fails, no nft: refused before a package is installed" [ "$(says "must run as root" && lacks "$(cat "$g/calls")" apt-get && echo yes)" = yes ]
+  host id-check; guard; export FAKE_ID_RC=1; verify; unset FAKE_ID_RC; check "the check, id prints 0 and fails: fails" says "must run as root"
+  # The rules are lost after the unit's own check: only the installer's last look can tell.
+  host lost; breaks rules-lost; guard; check "the rules are gone at the very end: exit code says so" says "the check does not pass"
+}
+
+generated() { # the generators: all of the script or nothing
+  echo "-- a script that is not complete is not printed"
+  local n run='source "$1"
+    count="$3"; echo 0 > "$count"; at="$2"
+    cat() { local n; n=$(($(command cat "$count") + 1)); echo "$n" > "$count"; command cat "$@"; [[ "$n" != "$at" ]]; }
+    printf() { builtin printf "$@"; [[ "$at" != printf || "$1" != public_interfaces* ]]; }
+    if [[ "$4" == check ]]; then provision::nodeport_guard_check eth0; else provision::nodeport_guard_script eth0; fi'
+  for n in 1 2 3 4 printf; do
+    rc=0; out="$(bash -c "$run" _ "$REPO/tools/provision-common.sh" "$n" "$WORK/count-$PART" script 2>/dev/null)" || rc=$?
+    check "the script, a write fails ($n): exit code says so, nothing printed" [ "$rc" != 0 -a -z "$out" ]
+  done
+  rc=0; out="$(bash -c "$run" _ "$REPO/tools/provision-common.sh" 5 "$WORK/count-$PART" script 2>/dev/null)" || rc=$?
+  check "the script: there is no fifth write (the list is complete)" [ "$rc" = 0 -a -n "$out" ]
+  for n in 1 2 printf; do
+    rc=0; bash -c "$run" _ "$REPO/tools/provision-common.sh" "$n" "$WORK/count-$PART" check >/dev/null 2>&1 || rc=$?
+    check "the check, a write fails ($n): exit code says so" [ "$rc" != 0 ]
+  done
+  # The command of the skill, as it stands there.
+  local command; command="$(sed -n '/provision::nodeport_guard_script.)/s/<host>/h/p' "$REPO/.claude/skills/provision/SKILL.md")"
+  mkdir -p "$WORK/no-cat"; printf '#!/bin/sh\nexit 1\n' > "$WORK/no-cat/cat"; chmod +x "$WORK/no-cat/cat"
+  for n in works fails; do
+    rm -f "$WORK/sent"
+    (cd "$REPO" && SENT="$WORK/sent" bash -c 'ssh() { command -p cat > "$SENT"; }; [[ "$1" == works ]] || PATH="$2:$PATH"; eval "$3"' _ "$n" "$WORK/no-cat" "$command") >/dev/null 2>&1 || true
+    if [[ $n == works ]]; then check "the skill's command sends the whole script" cmp -s "$WORK/sent" "$WORK/guard.sh"
+    else check "the skill's command sends nothing when the script is not complete" [ -n "$command" -a ! -e "$WORK/sent" ]; fi
+  done
 }
 
 tables() { # the installed check
@@ -577,6 +615,45 @@ tables() { # the installed check
   edit "cut off at the end" '$d'
   cp "$g/good" "$g/kernel/table"; breaks nft-list; verify; check "nft prints the table and fails: fails" says "not loaded"
   breaks; verify; check "the table as it was: passes" [ "$rc" = 0 ]
+  host pair; routes "default via 192.0.2.1 dev eth0" "default via fe80::1 dev eth1"; guard; cp "$g/kernel/table" "$g/good"
+  verify; check "two interfaces: passes" [ "$rc" = 0 ]
+  odd() { edit "$1" "$2"; check "loaded table, $1: says why" says "the loaded rule is not the guard's"; }
+  odd 'one name "eth0,eth1"' 's/{ "eth0", "eth1" }/"eth0,eth1"/'
+  odd 'one name "eth0,eth1" in braces' 's/"eth0", "eth1"/"eth0,eth1"/'
+  odd 'one name "eth0, eth1"' 's/{ "eth0", "eth1" }/"eth0, eth1"/'
+  odd 'one name "eth0 eth1"' 's/{ "eth0", "eth1" }/"eth0 eth1"/'
+  odd "names without a space between them" 's/"eth0", "eth1"/"eth0","eth1"/'
+  odd "two names without braces" 's/{ "eth0", "eth1" }/"eth0", "eth1"/'
+  odd "a brace that does not close" 's/"eth1" }/"eth1"/'
+  odd "a name with a wildcard beside the two" 's/"eth1" }/"eth1", "eth*" }/'
+  odd "protocols without a comma" 's/{ tcp, udp, sctp }/{ tcp udp sctp }/'
+  odd "protocols without a space" 's/{ tcp, udp, sctp }/{ tcp,udp,sctp }/'
+  odd "protocols in one name" 's/{ tcp, udp, sctp }/{ "tcp, udp, sctp" }/'
+  odd "a protocol more" 's/{ tcp, udp, sctp }/{ icmp, tcp, udp, sctp }/'
+}
+
+keeps() { # the unit: loaded rules that pass are never replaced
+  echo "-- an outdated rules file on disk"
+  unit() { : > "$g/calls"; rc=0; out="$(in_host systemctl "$1" infra-nodeport-guard 2>&1)" || rc=$?; }
+  host old; guard; with_k3s; boot; pid="$(cat "$g/systemd/k3s.pid")"; cp "$g/$RULES" "$g/good.nft"
+  sed 's/{ "eth0" }/{ "vlan4000" }/' "$g/good.nft" > "$g/$RULES"
+  for verb in reload restart reload-or-restart; do
+    unit "$verb"
+    check "$verb with good rules loaded: succeeds, they stay, the file is not loaded" [ "$rc" = 0 -a "$(closed_on)" = eth0 -a "$(grep -c '^nft -f' "$g/calls")" = 0 ]
+    check "$verb with good rules loaded: the same k3s process" [ "$(cat "$g/systemd/k3s.pid")" = "$pid" ]
+  done
+  routes "" ""; unit reload
+  check "no default route for a moment: a reload fails and says why, the loaded rules stay" [ "$(says "ERROR: no default route" && closed_on)" = eth0 ]
+  routes "default via 192.0.2.1 dev eth0"; breaks nft-list; unit reload; breaks
+  check "the loaded rules cannot be read: a reload fails, they stay" [ "$(says "cannot be read" && closed_on)" = eth0 ]
+  rm "${g:?}/kernel/table"; unit reload
+  check "no rules loaded: the unit loads the outdated file and fails" [ "$(says "closes the range on: vlan4000; wanted: eth0" && closed_on)" = vlan4000 ]
+  cp "$g/good.nft" "$g/$RULES"; unit reload
+  check "loaded rules that do not pass, a good file: replaced, and says so without an ERROR" \
+    [ "$rc" = 0 -a "$(closed_on)" = eth0 -a "$(contains "$out" "The loaded rules do not pass (" && lacks "$out" ERROR && echo yes)" = yes ]
+  rm -f "${g:?}/kernel/table" "${g:?}/systemd/active.infra-nodeport-guard"; unit start
+  check "a normal boot: says that it loads the rules, no ERROR" [ "$rc" = 0 -a "$(closed_on)" = eth0 -a "$(contains "$out" "No rules are loaded yet" && lacks "$out" ERROR && echo yes)" = yes ]
+  rm -f "${g:?}/kernel/table" "${g:?}/$RULES"; unit reload; check "no rules and no file: fails, says why" says "does not load"
 }
 
 waits() { # <k3s|k3s-agent>
@@ -603,7 +680,7 @@ waits() { # <k3s|k3s-agent>
 
 parts rules replaced "writes mkdir:1 mktemp:1 mktemp:2 mktemp:3 mktemp:4 mktemp:5" "writes cat:1 cat:2 cat:3 cat:4 cat:5" \
   "writes chmod:1 chmod:2 chmod:3 chmod:4 chmod:5" "writes mv:1 mv:2 mv:3 mv:4 mv:5" units packages interfaces \
-  "reads detected" "reads eth0,eth1" refusals tables "waits k3s" "waits k3s-agent"
+  "reads detected" "reads eth0,eth1" refusals generated tables keeps "waits k3s" "waits k3s-agent"
 
 # --- 5b. completion marker ----------------------------------------------------------------------
 echo "== 5b. the postinstall never completes, and never starts k3s, without the guard"
@@ -679,12 +756,15 @@ parts "completes bm-default" "completes cloud-default" "completes tenant" "start
 
 # --- 5c. the operator's side --------------------------------------------------------------------
 echo "== 5c. a provisioner never reports a server as finished without its marker and its guard"
-flow() { # <bm|cloud|tenant>: the script's own text, from the run of the postinstall to what follows it
+flow() { # <bm|bm-end|cloud|tenant>: the script's own text, from the run of the postinstall to what follows it
   case "$1" in
     bm) echo 'if true; then if [[ $MARKED == 1 ]]; then SSH_HOST_AFTER_REBOOT=100.100.0.9; else'
       awk '/^    # Upload and execute postinstall script/ { on = 1 } /^# Post-provisioning: Configure Tailscale/ { exit } on' "$BM" ;;
     cloud) echo 'if true; then if [[ $MARKED == 0 ]]; then'
       awk '/^    # Upload and execute$/ { on = 1 } /^  # Configure Tailscale device via API/ { exit } on' "$CLOUD"; echo 'fi' ;;
+    # The last block of the script, which needs admin, to the script's end.
+    bm-end) echo 'SSH_HOST_AFTER_REBOOT=100.100.0.9 TAILSCALE_IP_AFTER_REBOOT=100.100.0.9 DEFAULT_RUN_ALL=true'
+      awk '/^if \$DEFAULT_RUN_ALL; then$/ { text = "" } { text = text $0 "\n" } END { printf "%s", text }' "$BM" ;;
     tenant) awk '/^function tenant::provision\(\)\{/ { on = 1 } on { print } on && /^}/ { exit }' "$CLOUD"; echo 'tenant::provision || exit 1' ;;
   esac
 }
@@ -714,16 +794,16 @@ cat > "$WORK/far-ssh.sh" <<'FAR'
 ssh() {
   local command="${*: -1}" user=root; case "$*" in *admin@*) user=admin ;; esac
   case "$command" in
-    *cat*postinstall.sh*) cat > /dev/null ;;
+    *cat*postinstall.sh*) cat > /dev/null; return "${UPLOAD:-0}" ;;
     *infra-postinstall.done*)
       [[ ! -e "$G/unreachable" || ! -e "$G/etc/infra-postinstall.done" ]] || return 255
-      # Root login is off on a finished server.
-      [[ "$user" == admin ]] || return 255
+      # Root login is off on a finished server. ANSWERS=root: there it is the only one that works.
+      [[ "$user" == "${ANSWERS:-admin}" ]] || return 255
       if [[ -e "$G/booting" ]]; then
         echo $(($(cat "$G/booting") - 1)) > "$G/booting"; [[ "$(cat "$G/booting")" != 0 ]] || mv "$G/late" "$G/kernel/table"
       fi
       PATH="$G/bin:$GUARD_BIN:$PATH" sh -c "$(printf '%s' "$command" | sed -e "s#/etc/#$G/etc/#g" -e "s#/usr/local/sbin/#$G/usr/local/sbin/#g")" ;;
-    *bash*postinstall.sh*) [[ ! -e "$G/pending" ]] || : > "$G/etc/infra-postinstall.done"; return "$RUN" ;;
+    *bash*postinstall.sh*) echo "postinstall runs" >> "$G/calls"; [[ ! -e "$G/pending" ]] || : > "$G/etc/infra-postinstall.done"; return "$RUN" ;;
     true) return 255 ;;
   esac
 }
@@ -737,10 +817,11 @@ provisioner() { # <flow> <exit code of the ssh that runs the postinstall> <state
     info() { :; }; ok() { echo "OK $*"; }; warn() { :; }; dbg() { :; }; err() { echo "ERR $*"; }
     detect_tailscale_ip() { return 1; }; wait_for_ssh() { return 0; }; show_system_info() { :; }
     wait_for_ssh_user() { return "${ADMIN:-0}"; }; tailscale::read_api_token() { return 1; }; fetch_kubeconfig() { :; }
-    tailscale::get_device_ip() { echo 100.100.0.9; }; env_set() { :; }; gen_postinstall() { echo "echo postinstall"; }
+    tailscale::get_device_ip() { echo 100.100.0.9; }; env_set() { :; }; gen_postinstall() { echo "echo postinstall"; return "${GEN:-0}"; }
     tenant::lookup_server() { :; }; tenant::verify() { :; }; tenant::ssh() { shift; ssh admin@tenant "$@"; }
     HOSTNAME=fake.example.com EXTERNAL_IP=192.0.2.10 PROVISION_HOST=192.0.2.10 PROVISION_USER=root POSTINSTALL_CONTENT=x
-    ACTIVE_SSH_PORT=22 SSH_PORT_FINAL=22 SSH_PORT=22 SSH_OPTS=(-o BatchMode=yes) TAILSCALE_IP="" SKIP_TAILSCALE=true WORKER_MODE=false
+    ACTIVE_SSH_PORT=22 SSH_PORT_FINAL=22 SSH_PORT=22 SSH_OPTS=(-o BatchMode=yes) TAILSCALE_IP="" SKIP_TAILSCALE=true WORKER_MODE="${WORKER:-false}"
+    MASTER_HOSTNAME=master.example.com MASTER_VLAN_IP=192.168.100.1 ENV_NAME=fake ENV_DIR=/envs/fake
     DRY_RUN=false NODE_NAME=acme-1 NODE_ROLE=tenant-worker TAILSCALE_TAG=tag:tenant-acme SCOPE_UFW_RANGE=""
     source "$2"; echo REPORTED-AS-FINISHED' _ "$REPO/tools/provision-common.sh" "$WORK/flow-$PART.sh" "$WORK/far-ssh.sh" 2>&1)" || rc=$?
 }
@@ -773,10 +854,42 @@ reports() { # <bm|cloud|tenant>
 rest() { # what only one of them does
   provisioner tenant 255 complete; check "tenant: the success message comes with the check" goes_on "OK Postinstall complete"
   export ADMIN=1; provisioner cloud 0 unreachable 1; check "cloud, a finished server without an admin login: stops with an error" stops "NOT counted as provisioned"
-  provisioner cloud 0 complete 1; check "cloud, wait_for_ssh_user gave up, but the server answers and the guard holds: goes on" goes_on ""; unset ADMIN
+  # Without admin nothing was joined or fetched, whatever root says about the postinstall.
+  export ANSWERS WORKER
+  for ANSWERS in admin root; do
+    for state in complete older incomplete gone unreachable; do
+      for WORKER in false true; do
+        what="NOT fetched"; [[ $WORKER == false ]] || what="fake.example.com has NOT joined the cluster of master.example.com"
+        provisioner cloud 0 "$state" "$([[ $state == incomplete ]] || echo 1)"
+        check "cloud, worker $WORKER, no admin login, $ANSWERS answers '$state': stops, says what was not done" stops "$what"
+        check "cloud, worker $WORKER, no admin login, $ANSWERS answers '$state': says what to do next" stops "ssh -p 22 admin@192.0.2.10"
+      done
+    done
+  done
+  for WORKER in false true; do
+    what="NOT fetched"; [[ $WORKER == false ]] || what="fake.example.com has NOT joined the cluster of master.example.com"
+    provisioner bm-end 0 complete 1; check "bare metal, worker $WORKER, no admin login: stops, says what was not done" stops "$what"
+    check "bare metal, worker $WORKER, no admin login: says what to do next, no word of success" [ "$(stops "ssh -p 22 admin@100.100.0.9" && lacks "$out" "OK " && echo yes)" = yes ]
+  done
+  unset ADMIN ANSWERS WORKER
+  provisioner bm-end 0 complete 1; check "bare metal, admin can log in: goes on to its end" goes_on "OK Provisioning steps completed"
+  # A failed upload leaves the script of an earlier attempt there.
+  for f in bm cloud tenant; do
+    UPLOAD=255 provisioner "$f" 255 complete
+    check "$f, the upload of the postinstall fails: stops, and runs none" [ "$(stops "" && ! grep -q "postinstall runs" "$g/calls" && echo yes)" = yes ]
+  done
+  check "tenant, the upload of the postinstall fails: says so" stops "could not be uploaded"
+  GEN=1 provisioner tenant 255 complete; check "tenant, the postinstall cannot be put together: stops, and runs none" [ "$(stops "" && ! grep -q "postinstall runs" "$g/calls" && echo yes)" = yes ]
   hint="$(bash -c 'source "$1"; ssh() { return 4; }; sleep() { :; }; provision::require_postinstall h ssh' _ "$REPO/tools/provision-common.sh" 2>&1 || true)"
-  check "the advice names what works on an active unit (reload, then the check)" \
-    bash -c '[[ "$1" == *"reload-or-restart infra-nodeport-guard"*"check"* && "$1" != *"systemctl start"* ]]' _ "$hint"
+  check "the advice names what works on an active unit (reload, then this command again), and how to see a disabled one" \
+    bash -c '[[ "$1" == *"is-enabled infra-nodeport-guard"*"reload-or-restart infra-nodeport-guard"*"run this command again"* && "$1" != *"systemctl start"* ]]' _ "$hint"
+  # The advice, as it stands there, on the hosts it is for.
+  repair="$(sed -n 's/.*\(sudo systemctl enable .*reload-or-restart infra-nodeport-guard\).*/\1/p' <<<"$hint")"
+  for state in disabled gone; do
+    far "$state"; touch "$g/etc/infra-postinstall.done"; in_host bash -c "$repair" >/dev/null 2>&1 || true
+    said="$(G="$g" GUARD_BIN="$GUARD_BIN" bash -euo pipefail -c 'source "$1"; source "$2"; provision::postinstall_state 192.0.2.10 ssh -p 22 admin@192.0.2.10' _ "$REPO/tools/provision-common.sh" "$WORK/far-ssh.sh" 2>/dev/null || true)"
+    check "the advice repairs a host that is '$state' ($said)" [ -n "$repair" -a "$said" = complete ]
+  done
 }
 parts states "reports bm" "reports cloud" "reports tenant" rest
 

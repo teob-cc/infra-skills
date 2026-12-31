@@ -8,7 +8,7 @@
 #                         Wants= (its failure does not count) or Requires= (it does), then runs every
 #                         ExecStartPre=, and only then writes "<unit> runs" to $G/calls and a new $G/systemd/<unit>.pid.
 #                         Stopping or restarting a unit does the same to those that name it under Requires=.
-# $G/fail/systemctl-<verb>: that call fails.
+# $G/fail/systemctl-<verb>: that call fails. $G/fail/rules-lost: is-enabled answers, and the loaded table is gone.
 echo "systemctl $*" >> "$G/calls"
 s="$G/systemd"
 args=()
@@ -63,7 +63,9 @@ known "$unit" || { echo "Unit $unit.service not found." >&2; exit 5; }
 case "$verb" in
   enable) [[ "$unit" != infra-nodeport-guard || "$(lines "$unit" WantedBy)" =~ ^(multi-user|sysinit)\.target$ ]] && : > "$s/enabled.$unit" ;;
   disable) command -p rm -f "$s/enabled.$unit"; [[ "$*" != *--now* ]] || stop "$unit" ;;
-  is-enabled) [[ -e "$s/enabled.$unit" ]] ;;
+  is-enabled)
+    [[ ! -e "$G/fail/rules-lost" ]] || command -p rm -f "$G/kernel/table"
+    [[ -e "$s/enabled.$unit" ]] ;;
   is-active) [[ -e "$s/active.$unit" ]] ;;
   start) start "$unit" ;;
   stop) stop "$unit" ;;

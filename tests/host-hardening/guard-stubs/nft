@@ -33,6 +33,11 @@ case "$1" in
       printf '\t\tiifname %s ct state new meta l4proto { %s } th dport %s counter packets 0 bytes 0 drop\n\t}\n}\n' "$names" "$protocols" "$range"
     } > "$state.new" && command -p mv "$state.new" "$state" ;;
   list)
+    if [[ "$2" == tables ]]; then
+      echo "table inet filter"; [[ ! -e "$state" ]] || echo "table inet infra_nodeports"
+      [[ ! -e "$G/fail/nft-list" ]] || { echo "Error: Interrupted system call"; exit 1; }
+      exit 0
+    fi
     [[ -e "$state" ]] || missing
     command -p cat "$state"
     [[ ! -e "$G/fail/nft-list" ]] || { echo "Error: Interrupted system call"; exit 1; } ;;
