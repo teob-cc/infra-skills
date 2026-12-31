@@ -3,6 +3,7 @@
 # format. Every change is logged to $STUB_HOST/events. STUB_UFW_REJECT: a rule text it refuses.
 # As ufw 0.36.2 does: an allow for something that has a deny or reject takes the place of that rule,
 # and addresses are rewritten (here: the host bits of an IPv4 /24, a /32, and one IPv6 spelling).
+# `rules` has the order in which the rules apply; `show added` lists those with an IPv6 address last.
 set -uo pipefail
 S=${STUB_HOST:?}
 case "$*" in
@@ -10,7 +11,8 @@ case "$*" in
     if [[ -e "$S/on" ]]; then
       printf 'Status: active\nLogging: on (low)\nDefault: %s (incoming), allow (outgoing), disabled (routed)\n' "$(cat "$S/default")"
     else echo "Status: inactive"; fi; exit 0 ;;
-  "show added") echo "Added user rules (see 'ufw status' for running firewall):"; cat "$S/rules"; exit 0 ;;
+  "show added") echo "Added user rules (see 'ufw status' for running firewall):"
+    v6=' (from|to) [0-9a-fA-F]*:'; grep -vE "$v6" "$S/rules"; grep -E "$v6" "$S/rules"; exit 0 ;;
 esac
 echo "ufw $*" >> "$S/events"
 case "$*" in

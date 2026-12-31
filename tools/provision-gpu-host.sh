@@ -329,6 +329,9 @@ opens_ssh_everywhere() { # opens_ssh_everywhere <rule>: this rule admits 22/tcp 
   [[ "$1" =~ ^ufw\ (allow|limit)\ (in\ )?(log\ |log-all\ )?(ssh|OpenSSH|([0-9][0-9,:]*)(/tcp)?)$ ]] || return 1
   [ -z "${BASH_REMATCH[5]}" ] || has22 "${BASH_REMATCH[5]}"
 }
+names_ipv6() { # names_ipv6 <rule>: this rule has an IPv6 address, so it exists for IPv6 only
+  [[ "$1" =~ \ (from|to)\ [0-9a-fA-F]*:[0-9a-fA-F:.]*(/[0-9]+)?(\ |$) ]]
+}
 SCRIPT
 }
 
@@ -339,28 +342,32 @@ SCRIPT
 # A firewall that is off can have saved rules, and the rules added here go behind them. The first
 # match decides, so a saved deny can shut this login out the moment the firewall goes on: then nothing
 # is changed and the firewall stays off. The order of an operator's rules is the operator's decision.
+# A deny behind a rule that admits SSH is harmless, except one with an IPv6 address: `ufw show added`
+# lists those after all others, whatever their real order.
+#
+# Prints the script; fails when a part of it could not be printed.
 ufw_script() {
-  printf "ssh_from='%s'\n" "${SSH_FROM[*]:-}"
+  local over_tailnet=false
   # A login to a tailnet address (100.64.0.0/10) comes in on tailscale0; any other can come from anywhere.
   if [[ "$SSH_HOST" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+$ ]]; then
-    echo "over_tailnet=true"
-  else
-    echo "over_tailnet=false"
+    over_tailnet=true
   fi
-  ufw_rule_functions
-  cat <<'SCRIPT'
+  printf "ssh_from='%s'\nover_tailnet=%s\n" "${SSH_FROM[*]:-}" "$over_tailnet" && ufw_rule_functions && cat <<'SCRIPT'
 set -euo pipefail
 export LC_ALL=C
-status=$(ufw status verbose)
-if ! grep -q '^Status: active' <<<"$status"; then
+nl=$'\n'
+status=$nl$(ufw status verbose)
+if [[ "$status" != *"${nl}Status: active"* ]]; then
   saved=$(ufw show added)
+  admitted=false
   while IFS= read -r line; do
     rule=${line%% comment \'*}
-    if opens_ssh_everywhere "$rule"; then break; fi
-    if $over_tailnet && [ "$rule" = "ufw allow in on tailscale0" ]; then break; fi
+    if opens_ssh_everywhere "$rule" || { $over_tailnet && [ "$rule" = "ufw allow in on tailscale0" ]; }; then admitted=true; fi
     case "$rule" in
       "ufw deny "*|"ufw reject "*)
         if spares_ssh "$rule" || { $over_tailnet && spares_tailnet_ssh "$rule"; }; then continue; fi
+        # A login over the tailnet is IPv4, so there the listed order holds.
+        if $admitted && { $over_tailnet || ! names_ipv6 "$rule"; }; then continue; fi
         echo "[ufw] ERROR: UFW is off, and this saved rule could block the SSH login in use once it is on:" >&2
         echo "$line" >&2
         echo "[ufw] No rule was changed, UFW stays off. Delete the rule on the host, then re-run:" >&2
@@ -368,13 +375,13 @@ if ! grep -q '^Status: active' <<<"$status"; then
         echo "[ufw] If it is still wanted, add it again afterwards: it then comes behind the rules that admit SSH." >&2
         exit 1 ;;
     esac
-  done <<<"$saved"
+  done <<<"$saved" || exit 1 # set -e does not see a loop whose input fails
 fi
 ufw allow in on tailscale0 comment 'Tailscale'
 for cidr in $ssh_from; do
   ufw allow from "$cidr" to any port 22 proto tcp comment 'SSH from UFW_ALLOW_SSH_FROM'
 done
-if ! grep -qE '^Default: (deny|reject) \(incoming\)' <<<"$status"; then ufw allow 22/tcp comment 'SSH'; fi
+if [[ "$status" != *"${nl}Default: deny (incoming)"* && "$status" != *"${nl}Default: reject (incoming)"* ]]; then ufw allow 22/tcp comment 'SSH'; fi
 ufw default deny incoming
 ufw default allow outgoing
 ufw --force enable
@@ -383,7 +390,8 @@ SCRIPT
 
 if ! $SKIP_UFW; then
   info "Step 3/5: Configuring UFW firewall..."
-  remote_script "$(ufw_script)" || { err "Could not configure UFW (see the message above)"; exit 1; }
+  # Built on its own first: a failure inside the argument would send an empty script, which succeeds.
+  { step_script=$(ufw_script) && remote_script "$step_script"; } || { err "Could not configure UFW (see the message above)"; exit 1; }
   ok "UFW configured (deny incoming, allow Tailscale${SSH_FROM[*]:+, SSH from ${SSH_FROM[*]}})"
 else
   info "Step 3/5: Skipping UFW (--skip-ufw)"
@@ -537,17 +545,16 @@ tailscale_ssh_works() {
 
 # Removes the rule that opens 22/tcp on every interface; tailscale0 and UFW_ALLOW_SSH_FROM stay.
 # Exit code 0: SSH is open on tailscale0 and for UFW_ALLOW_SSH_FROM only; 3: the rule is gone, but
-# others may still open SSH (they are named, and stay); anything else: nothing was changed.
+# others may still open SSH (they are named, and stay); anything else: SSH is not known to be closed.
 #
 # UFW applies the first rule that matches, so the tailscale0 rule proves access only when nothing in
 # front of it can stop a login over the tailnet. The login seen before does not prove it either: the
 # open rule may have let it in. Whatever this script cannot rule out counts as in the way.
 close_open_ssh_script() {
-  printf "ssh_from='%s'\n" "${SSH_FROM[*]:-}"
-  ufw_rule_functions
-  cat <<'SCRIPT'
+  printf "ssh_from='%s'\n" "${SSH_FROM[*]:-}" && ufw_rule_functions && cat <<'SCRIPT'
 set -euo pipefail
 export LC_ALL=C
+nl=$'\n'
 rules=$(ufw show added)
 admitted=false
 while IFS= read -r rule; do
@@ -566,7 +573,7 @@ if ! $admitted; then
   echo "[ssh-access] ERROR: no UFW rule admits tailscale0; 22/tcp stays open" >&2
   exit 1
 fi
-if grep -qE "^ufw allow 22/tcp( |$)" <<<"$rules"; then
+if [[ "$nl$rules$nl" == *"${nl}ufw allow 22/tcp"[\ $nl]* ]]; then
   ufw delete allow 22/tcp
   rules=$(ufw show added)
 fi
@@ -587,9 +594,9 @@ while IFS= read -r line; do
   case "$rule" in
     "ufw allow in on tailscale0"|"ufw allow in on tailscale0 "*|"ufw limit in on tailscale0"|"ufw limit in on tailscale0 "*) ;;
     "ufw allow "*|"ufw limit "*)
-      if ! spares_ssh "$rule" && ! grep -qxF -- "$rule" <<<"$expected"; then left+="$line"$'\n'; fi ;;
+      if ! spares_ssh "$rule" && [[ "$nl$expected" != *"$nl$rule$nl"* ]]; then left+="$line"$'\n'; fi ;;
   esac
-done <<<"$rules"
+done <<<"$rules" || exit 1
 if [ -n "$left" ]; then
   echo "[ssh-access] WARNING: these rules may still open SSH to more than Tailscale; delete what is not wanted:" >&2
   printf '%s' "$left" >&2
@@ -606,7 +613,9 @@ else
   # with the open rule. With --skip-tailscale the host may be on the tailnet already.
   TS_IP=$(tailscale0_ip) || TS_IP=""
   if tailscale_ssh_works; then
-    close_rc=0; remote_script "$(close_open_ssh_script)" >&2 || close_rc=$?
+    # Built on its own first, as in step 3.
+    close_rc=0
+    if step_script=$(close_open_ssh_script); then remote_script "$step_script" >&2 || close_rc=$?; else close_rc=1; fi
     case "$close_rc" in
       0) ok "SSH over Tailscale works (${SSH_USER}@${TS_IP}); UFW no longer opens 22/tcp on every interface${SSH_FROM[*]:+ (the rules for ${SSH_FROM[*]} stay)}" ;;
       3) warn "SSH over Tailscale works (${SSH_USER}@${TS_IP}), but other rules may still open SSH (see above); it is not closed" ;;

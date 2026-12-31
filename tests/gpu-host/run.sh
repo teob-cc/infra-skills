@@ -14,8 +14,10 @@
 #   5. an sshd that cannot be hardened is a warning; --skip-ufw leaves the firewall alone; another
 #      rule that may open SSH is reported, and then the script does not call SSH closed; a rule in
 #      front of the tailscale0 rule that can block SSH over Tailscale keeps the open rule; a firewall
-#      that is off, with a saved rule that could block the login in use, is not switched on;
-#   6. --nvidia-driver reaches the script sent to the host; a value that is no driver branch is refused.
+#      that is off, with a saved rule that could block the login in use, is not switched on, also when
+#      ufw lists that rule behind an allow because it is for IPv6;
+#   6. --nvidia-driver reaches the script sent to the host; a value that is no driver branch is refused;
+#   7. a tool that fails, here or on the host, is not taken for an answer.
 # Usage: tests/gpu-host/run.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -209,6 +211,19 @@ for r in "ufw allow 22/tcp" "ufw limit OpenSSH"; do
   n=$((n+1)); fresh "savedfirst$n"; saved "$r" "ufw deny 22"; STUB_TAILNET=down run "savedfirst$n"
   check "saved '$r' in front of a deny: the firewall goes on, reachable over the LAN" bash -c '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@192.0.2.20 true' _ "$(rc "savedfirst$n")" "$STUB_HOST"
 done
+for r in "ufw deny from 2001:db8::/32" "ufw reject from 2001:db8::7 to any port 22 proto tcp" "ufw deny to 2001:db8::20 port 22 proto tcp" "ufw deny in on eth0 from 2001:db8::/32"; do
+  n=$((n+1)); fresh "saved6$n" 'EXTERNAL_IP=2001:db8::20'; saved "$r" "ufw allow 22/tcp"; run "saved6$n"
+  check "saved '$r', listed behind an allow: the firewall stays off, the rule is named" stays_off "saved6$n" "$r"
+  check "saved '$r', listed behind an allow: the host is still reachable over IPv6" reach 2001:db8::20
+done
+for r in "ufw deny from 2001:db8::/32 to any port 443 proto tcp" "ufw deny from 192.0.2.0/24" "ufw deny in on eth0"; do
+  n=$((n+1)); fresh "savedbehind$n" 'EXTERNAL_IP=2001:db8::20'; saved "ufw allow 22/tcp" "$r"; STUB_TAILNET=down run "savedbehind$n"
+  check "saved '$r' behind an allow: harmless, the firewall goes on, reachable over IPv6 and the LAN" bash -c \
+    '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@2001:db8::20 true && ssh stub@192.0.2.20 true' _ "$(rc "savedbehind$n")" "$STUB_HOST"
+done
+fresh savedts6 'EXTERNAL_IP=100.100.0.2'; saved "ufw allow in on tailscale0" "ufw deny to 2001:db8::20 port 22 proto tcp"; run savedts6
+check "saved IPv6 deny, login over Tailscale, which is IPv4: the firewall goes on, still reachable" bash -c \
+  '[[ $1 == 0 && -e "$2/on" ]] && ssh stub@100.100.0.2 true' _ "$(rc savedts6)" "$STUB_HOST"
 
 echo "== 6. --nvidia-driver"
 nvidia() { # nvidia <tag> [flags]: like run, with the driver step
@@ -230,6 +245,29 @@ for bad in '' server 580-foo '580 ' '580;reboot' '$(id)' '580/x' '580,amdgpu'; d
     bash -c '[[ $1 != 0 && ! -s "$2/events" && ! -e "$2/nvidia.sh" ]] && grep -q -- "--nvidia-driver: " "$3"' _ "$(rc bad)" "$STUB_HOST" "$WORK/bad.out"
   rm -rf "$STUB_HOST" "$INFRA_ENVS_ROOT"
 done
+
+echo "== 7. a tool that fails is not an answer"
+hostgrep() { # hostgrep <text in its arguments>: grep on the host fails when called with it
+  mkdir -p "$STUB_HOST/bin"
+  printf '#!/bin/bash\n[[ "$*" != *%q* ]] || { echo "grep: killed" >&2; exit 2; }\nexec %q "$@"\n' "$1" "$(command -v grep)" >"$STUB_HOST/bin/grep"
+  chmod +x "$STUB_HOST/bin/grep"
+}
+fresh nodefault; running "$TS"; hostgrep incoming; run nodefault
+check "the default policy cannot be told: 22/tcp is not opened on a closed host" hasnt "^ufw allow 22/tcp" "$STUB_HOST/events"
+fresh nostatus; running "ufw allow from 192.0.2.0/24" "ufw deny 22" "$TS"; hostgrep active; run nostatus
+check "on or off cannot be told: a firewall that is on is not called off" bash -c '[[ $1 == 0 ]] && ! grep -q "UFW is off" "$2"' _ "$(rc nostatus)" "$WORK/nostatus.out"
+mkdir "$WORK/shims" # a cat that fails, without output, when its input has the text $BROKEN_CAT
+# shellcheck disable=SC2016  # the text of the stand-in
+printf '#!/bin/bash\n[[ $# == 0 ]] || exec /bin/cat "$@"\nt=$(/bin/cat; echo x)\n[[ -z "${BROKEN_CAT:-}" || "$t" != *"$BROKEN_CAT"* ]] || { echo "cat: killed" >&2; exit 5; }\nprintf %%s "${t%%x}"\n' >"$WORK/shims/cat"
+chmod +x "$WORK/shims/cat"
+for text in "has22()" "ufw --force enable"; do
+  n=$((n+1)); fresh "build$n"; BROKEN_CAT=$text PATH="$WORK/shims:$PATH" run "build$n"
+  check "the firewall script cannot be built ($text): the run stops, nothing changed" bash -c \
+    '[[ $1 != 0 ]] && ! grep -q "^ufw" "$2/events" && ! grep -q "UFW configured" "$3"' _ "$(rc "build$n")" "$STUB_HOST" "$WORK/build$n.out"
+done
+fresh buildclose; BROKEN_CAT="can block SSH over Tailscale" PATH="$WORK/shims:$PATH" run buildclose
+check "the closing script cannot be built: the open rule stays, SSH is not called closed" bash -c \
+  '[[ $1 == 0 ]] && grep -qE "$2" "$3" && ! grep -q "no longer opens" "$4" && grep -q "Could not close 22/tcp" "$4"' _ "$(rc buildclose)" "$OPEN" "$STUB_HOST/rules" "$WORK/buildclose.out"
 
 echo
 if (( fails )); then echo "$fails check(s) failed" >&2; exit 1; fi
