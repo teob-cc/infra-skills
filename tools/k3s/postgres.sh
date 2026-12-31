@@ -2605,12 +2605,43 @@ live_primary_pod() {
   printf '%s' "${pods%% *}"
 }
 
-# secret_in_file <file> <namespace> <name>: true when the YAML file (plain or SOPS, which leaves
-# kind and metadata readable) holds that Secret. Returns 1 when it does not, 2 when yq cannot tell.
+# secret_in_file <file> <namespace> <name>: true when the YAML file holds that Secret. Returns 1 when
+# it does not, 2 when that cannot be told. SOPS leaves kind and metadata readable, but not without an
+# encrypted_regex in .sops.yaml; such a file is decrypted to look. yq's errors can quote a value.
 secret_in_file() {
-  local found
-  found=$(NS="$2" NAME="$3" yq eval 'select(.kind == "Secret" and .metadata.name == strenv(NAME) and .metadata.namespace == strenv(NS)) | .metadata.name' "$1") || return 2
+  local found kinds query='select(tag == "!!map") | select(.kind == "Secret" and .metadata.name == strenv(NAME) and .metadata.namespace == strenv(NS)) | .metadata.name'
+  kinds=$(yq eval 'select(tag == "!!map") | .kind // ""' "$1" 2>/dev/null) || return 2
+  if [[ "$kinds" == *'ENC['* ]]; then
+    found=$(sops -d "$1" | NS="$2" NAME="$3" yq eval "$query" - 2>/dev/null) || return 2
+  else
+    found=$(NS="$2" NAME="$3" yq eval "$query" "$1" 2>/dev/null) || return 2
+  fi
   [[ -n "$found" ]]
+}
+
+# saved_copy <folder> <namespace> <name>: prints the YAML file of an environment's secrets.sops or
+# secrets.plain (the names that tools/sops/apply.sh takes) that holds that Secret; nothing when none
+# does, or when there is no such folder. Returns 1, after an error, when it cannot tell: a folder
+# that cannot be listed, or a file that cannot be read, must never pass for "no saved copy".
+saved_copy() {
+  local folder="$1" f rc
+  if [[ ! -e "$folder" && ! -L "$folder" && -x "${folder%/*}" ]]; then return 0; fi
+  # Without x on the folder its files look as if they were not there.
+  if [[ ! -d "$folder" || ! -x "$folder" ]] || ! ls "$folder/" >/dev/null; then
+    err "Could not list ${folder#"${ENVS_ROOT}/"}, which may hold the saved copy of secret $2/$3; not generating a new one"
+    return 1
+  fi
+  for f in "$folder/"*.y*ml; do
+    [[ -e "$f" || -L "$f" ]] || continue   # the pattern itself: no such file
+    [[ ! -d "$f" ]] || continue
+    rc=0; secret_in_file "$f" "$2" "$3" || rc=$?
+    case "$rc" in
+      0) printf '%s\n' "$f"; return 0 ;;
+      1) ;;
+      *) err "Could not read ${f#"${ENVS_ROOT}/"} (no permission, no YAML, or not to be decrypted), which may be the saved copy of secret $2/$3; not generating a new one"
+         return 1 ;;
+    esac
+  done
 }
 
 # only_secret <namespace> <name> <key>...: reads YAML on stdin and prints that one Secret, without
@@ -2661,7 +2692,7 @@ secret_manifest() {
 # writes says so itself. Call it through provision::without_xtrace.
 ensure_generated_secret() {
   local label="$1" secret="$2" file="$3" key="$4" manifest_fn="$5"; shift 5
-  local ns="$NAMESPACE_POSTGRES" dir="${ENVS_ROOT}/${ENV_NAME}" live f rc sops_copy="" manifest
+  local ns="$NAMESPACE_POSTGRES" dir="${ENVS_ROOT}/${ENV_NAME}" live sops_copy other manifest
   local plain="${dir}/secrets.plain/${file}"
 
   live=$(read_live "Secret ${ns}/${secret}" -n "$ns" get secret "$secret" -o name) || return 1
@@ -2674,24 +2705,16 @@ ensure_generated_secret() {
     return 0
   fi
 
-  for f in "${dir}/secrets.sops/"*.yaml; do
-    [[ -f "$f" ]] || continue
-    rc=0; secret_in_file "$f" "$ns" "$secret" || rc=$?
-    case "$rc" in
-      0) sops_copy="$f"; break ;;
-      1) ;;
-      *) err "Could not read ${f#"${ENVS_ROOT}/"}, which may be the saved copy of secret ${ns}/${secret}; not generating a new one"
-         return 1 ;;
-    esac
-  done
+  sops_copy=$(saved_copy "${dir}/secrets.sops" "$ns" "$secret") || return 1
   if [[ -n "$sops_copy" ]]; then
     info "${label}: applying ${secret} from ${sops_copy#"${ENVS_ROOT}/"}"
-    if ! command -v sops >/dev/null 2>&1 || ! manifest=$(sops -d "$sops_copy") || [[ -z "$manifest" ]]; then
+    # The dot keeps the line breaks at the end, which $(...) drops: they can belong to a value.
+    if ! command -v sops >/dev/null 2>&1 || ! manifest=$(sops -d "$sops_copy" && printf .) || [[ "$manifest" == . ]]; then
       err "Could not decrypt ${sops_copy#"${ENVS_ROOT}/"} (sops and the age key are needed);"
       err "apply the env's secrets first: tools/sops/apply.sh ${ENV_NAME}"
       return 1
     fi
-    manifest=$(printf '%s\n' "$manifest" | only_secret "$ns" "$secret" "$key" "$@") || {
+    manifest=$(printf '%s' "${manifest%.}" | only_secret "$ns" "$secret" "$key" "$@") || {
       err "${sops_copy#"${ENVS_ROOT}/"} does not hold secret ${ns}/${secret} exactly once with a value for each of: ${key} $*"
       err "Nothing was applied, and no new value was generated; correct the file and re-run."
       return 1
@@ -2712,6 +2735,12 @@ ensure_generated_secret() {
     # An earlier run wrote it and then could not apply it. A second value would disagree with it.
     info "${label}: using the value that an earlier run left in ${plain#"${ENVS_ROOT}/"}"
   else
+    other=$(saved_copy "${plain%/*}" "$ns" "$secret") || return 1
+    if [[ -n "$other" ]]; then
+      err "Secret ${ns}/${secret} is in ${other#"${ENVS_ROOT}/"} and not in secrets.sops; not generating another value"
+      err "Encrypt that file (tools/sops/encrypt.sh ${ENV_NAME} ${other##*/}) and re-run, or remove the Secret from it."
+      return 1
+    fi
     manifest=$("$manifest_fn") || { err "Could not generate secret ${ns}/${secret}"; return 1; }
     # Written beside it and renamed: a half-written file must not pass for the value.
     ( umask 077
@@ -2883,15 +2912,6 @@ install_barman_plugin() {
     err "Run tools/k3s/identity.sh ${ENV_NAME} first."
     exit 1
   fi
-  local minor
-  minor=$(cnpg_operator_minor) || exit 1
-  if [[ -z "$minor" ]]; then
-    warn "No CloudNativePG operator version found in ${CNPG_NAMESPACE}; the plugin needs 1.30 or later"
-  elif (( ${minor%%.*} == 1 && ${minor#*.} < 30 )); then
-    err "CloudNativePG operator ${minor} is too old for the Barman Cloud plugin (needs 1.30+)."
-    err "Upgrade the operator first (see the CNPG_VERSION note above), or unset PG_WAL_ARCHIVE."
-    exit 1
-  fi
 
   # The Deployment decides, not its chart label: one without the label is installed all the same.
   local live_plugin live_chart
@@ -2909,6 +2929,17 @@ install_barman_plugin() {
       warn "  helm upgrade plugin-barman-cloud cnpg/plugin-barman-cloud -n ${CNPG_NAMESPACE} --version ${BARMAN_PLUGIN_CHART_VERSION} --wait"
     fi
     return 0
+  fi
+
+  # The minimum belongs to this chart's version: a plugin that runs already is not touched by it.
+  local minor
+  minor=$(cnpg_operator_minor) || exit 1
+  if [[ -z "$minor" ]]; then
+    warn "No CloudNativePG operator version found in ${CNPG_NAMESPACE}; the plugin needs 1.30 or later"
+  elif (( ${minor%%.*} == 1 && ${minor#*.} < 30 )); then
+    err "CloudNativePG operator ${minor} is too old for the Barman Cloud plugin (needs 1.30+)."
+    err "Upgrade the operator first (see the CNPG_VERSION note above), or unset PG_WAL_ARCHIVE."
+    exit 1
   fi
 
   if ! helm repo list 2>/dev/null | grep -q cloudnative-pg; then
