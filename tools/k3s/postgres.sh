@@ -2613,16 +2613,54 @@ secret_in_file() {
   [[ -n "$found" ]]
 }
 
-# ensure_generated_secret <label> <name> <file> <key> <manifest function>: a Secret in
+# only_secret <namespace> <name> <key>...: reads YAML on stdin and prints that one Secret, without
+# the other objects of the file. Returns 1 when it is not there exactly once, or when one of the keys
+# is missing or empty. Says nothing else: the errors of yq and jq can quote a value.
+only_secret() {
+  local ns="$1" name="$2" docs; shift 2
+  docs=$(yq eval -o=json -I=0 '.' - 2>/dev/null) || return 1
+  printf '%s\n' "$docs" | jq -cse --arg ns "$ns" --arg name "$name" --arg keys "$*" '
+    [.[] | select(type == "object" and .kind == "Secret")
+         | select(.metadata.name? == $name and .metadata.namespace? == $ns)]
+    | if length == 1 then .[0] else error("not exactly one") end
+    | . as $s
+    | if all($keys | split(" ")[]; . as $k
+        | if ($s.stringData // {} | has($k)) then $s.stringData[$k]
+          elif ($s.data[$k] | type) == "string" then $s.data[$k] | @base64d
+          else null end   # @base64d takes a missing key for the text "null"
+        | type == "string" and length > 0)
+      then $s else error("a required key is missing or empty") end' 2>/dev/null
+}
+
+# secret_manifest <namespace> <name> <key> <value> [<key> <value> ...]: prints an Opaque Secret. The
+# whole manifest is built before anything is printed, and each value is decoded again and compared:
+# a failed or cut encoding must not reach the cluster as an empty or another password. Returns 1
+# then, and for an empty value. printf is a builtin, so no value is on a command line.
+# (mysql.sh has the same helper.)
+secret_manifest() {
+  local out encoded
+  printf -v out 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\ntype: Opaque\ndata:' "$2" "$1"
+  shift 2
+  while [[ $# -ge 2 ]]; do
+    encoded=$(printf '%s' "$2" | base64 | tr -d '\n') || return 1
+    [[ -n "$2" && "$(printf '%s' "$encoded" | base64 -d)" == "$2" ]] || return 1
+    out+=$'\n'"  $1: ${encoded}"
+    shift 2
+  done
+  printf '%s\n' "$out"
+}
+
+# ensure_generated_secret <label> <name> <file> <key> <manifest function> [<key>...]: a Secret in
 # NAMESPACE_POSTGRES whose value this script makes up once. Kept when the cluster has it; applied
 # from the envs repo's SOPS copy when there is one; otherwise generated, applied, and encrypted into
 # secrets.sops/<file> (the plaintext is removed). The value is never printed.
 #   <key> is the field that must be encrypted before the plaintext goes; <manifest function> prints
-#   the manifest with a new value.
+#   the manifest with a new value; the last keys are the other fields that the Secret must have.
+# From a file, only this Secret is applied (only_secret), whatever else the file holds.
 # Returns 1 on every failure. Callers use it before ||, where set -e is off, so each step that
 # writes says so itself. Call it through provision::without_xtrace.
 ensure_generated_secret() {
-  local label="$1" secret="$2" file="$3" key="$4" manifest_fn="$5"
+  local label="$1" secret="$2" file="$3" key="$4" manifest_fn="$5"; shift 5
   local ns="$NAMESPACE_POSTGRES" dir="${ENVS_ROOT}/${ENV_NAME}" live f rc sops_copy="" manifest
   local plain="${dir}/secrets.plain/${file}"
 
@@ -2653,6 +2691,11 @@ ensure_generated_secret() {
       err "apply the env's secrets first: tools/sops/apply.sh ${ENV_NAME}"
       return 1
     fi
+    manifest=$(printf '%s\n' "$manifest" | only_secret "$ns" "$secret" "$key" "$@") || {
+      err "${sops_copy#"${ENVS_ROOT}/"} does not hold secret ${ns}/${secret} exactly once with a value for each of: ${key} $*"
+      err "Nothing was applied, and no new value was generated; correct the file and re-run."
+      return 1
+    }
     printf '%s\n' "$manifest" | kubectl apply -f - >/dev/null || {
       err "Could not apply secret ${ns}/${secret} from ${sops_copy#"${ENVS_ROOT}/"} (kubectl's error is above)"
       return 1
@@ -2667,10 +2710,6 @@ ensure_generated_secret() {
   provision::assert_plaintext_ignored "$plain" || return 1
   if [[ -e "$plain" ]]; then
     # An earlier run wrote it and then could not apply it. A second value would disagree with it.
-    secret_in_file "$plain" "$ns" "$secret" || {
-      err "${plain#"${ENVS_ROOT}/"} is there but does not hold secret ${ns}/${secret}; not overwriting it with a new one"
-      return 1
-    }
     info "${label}: using the value that an earlier run left in ${plain#"${ENVS_ROOT}/"}"
   else
     manifest=$("$manifest_fn") || { err "Could not generate secret ${ns}/${secret}"; return 1; }
@@ -2680,8 +2719,12 @@ ensure_generated_secret() {
     ) || { rm -f "${plain}.tmp"; err "Could not write ${plain#"${ENVS_ROOT}/"}"; return 1; }
     info "${label}: generated a value for secret ${ns}/${secret}"
   fi
-  unset manifest
-  kubectl apply -f "$plain" >/dev/null || {
+  manifest=$(only_secret "$ns" "$secret" "$key" "$@" < "$plain") || {
+    err "${plain#"${ENVS_ROOT}/"} does not hold secret ${ns}/${secret} exactly once with a value for each of: ${key} $*"
+    err "Nothing was applied, and the file was not overwritten with a new value; correct it and re-run."
+    return 1
+  }
+  printf '%s\n' "$manifest" | kubectl apply -f - >/dev/null || {
     err "Could not apply secret ${ns}/${secret} (kubectl's error is above)."
     err "Its value stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}; the next run applies that one and generates none."
     return 1
@@ -2703,19 +2746,16 @@ ensure_generated_secret() {
 # meanwhile, wins. The password goes to kubectl on stdin; the arguments here are no secrets.
 # Returns 1 on every failure. Call it through provision::without_xtrace.
 ensure_cluster_login_secret() {
-  local name="$1" user="$2" ns="$NAMESPACE_POSTGRES" live pw; shift 2
+  local name="$1" user="$2" ns="$NAMESPACE_POSTGRES" live pw manifest; shift 2
   live=$(read_live "Secret ${ns}/${name}" -n "$ns" get secret "$name" -o name) || return 1
   [[ -z "$live" ]] || return 0
   warn "Secret ${ns}/${name} missing - creating it manually"
   pw=$(openssl rand -base64 24 | tr -d '\n') && [[ -n "$pw" ]] || { err "Could not generate a password for ${ns}/${name}"; return 1; }
-  {
-    printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\ntype: Opaque\ndata:\n' "$name" "$ns"
-    set -- username "$user" password "$pw" "$@"
-    while [[ $# -ge 2 ]]; do
-      printf '  %s: %s\n' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"
-      shift 2
-    done
-  } | kubectl create -f - || { err "Could not create Secret ${ns}/${name} (kubectl's error is above)"; return 1; }
+  manifest=$(secret_manifest "$ns" "$name" username "$user" password "$pw" "$@") || {
+    err "Could not build Secret ${ns}/${name} (a value is empty or could not be encoded); it was not created"
+    return 1
+  }
+  printf '%s\n' "$manifest" | kubectl create -f - || { err "Could not create Secret ${ns}/${name} (kubectl's error is above)"; return 1; }
 }
 
 # ============================================================================
@@ -2725,7 +2765,7 @@ ensure_cluster_login_secret() {
 # instance (a single-instance cluster has no switchover), so it is a planned step,
 # not a side effect of re-running this script. Say so when the live chart or image differs.
 warn_cnpg_chart_drift() {
-  local live_chart live_image live_tag set_tag=""
+  local live_chart live_image live_tag live_digest="" pin_digest="" set_tag=""
   live_chart=$(read_live "the operator's chart label" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
     -o jsonpath='{.metadata.labels.helm\.sh/chart}') || exit 1
   live_image=$(read_live "the operator's image" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
@@ -2734,10 +2774,14 @@ warn_cnpg_chart_drift() {
   live_tag="${live_image%%@*}"
   live_tag="${live_tag##*/}"
   live_tag="${live_tag##*:}"
+  # A digest counts when both have one: the same tag can be another build.
+  [[ "$live_image" != *@* ]] || live_digest="@${live_image#*@}"
+  [[ "$CNPG_IMAGE_TAG" != *@* ]] || pin_digest="@${CNPG_IMAGE_TAG#*@}"
   if [[ -n "$live_chart" && "$live_chart" != "cloudnative-pg-${CNPG_VERSION}" ]] \
-     || [[ -n "$live_image" && -n "$CNPG_IMAGE_TAG" && "$live_tag" != "${CNPG_IMAGE_TAG%%@*}" ]]; then
+     || [[ -n "$live_image" && -n "$CNPG_IMAGE_TAG" && "$live_tag" != "${CNPG_IMAGE_TAG%%@*}" ]] \
+     || [[ -n "$live_digest" && -n "$pin_digest" && "$live_digest" != "$pin_digest" ]]; then
     [[ -n "$CNPG_IMAGE_TAG" ]] && set_tag=" --set image.tag=${CNPG_IMAGE_TAG}"
-    warn "CloudNativePG operator runs ${live_chart:-an unknown chart}, image tag ${live_tag:-unknown}; the pins are chart ${CNPG_VERSION}, image tag ${CNPG_IMAGE_TAG:-from the chart}. Not upgrading it here."
+    warn "CloudNativePG operator runs ${live_chart:-an unknown chart}, image tag ${live_tag:-unknown}${live_digest}; the pins are chart ${CNPG_VERSION}, image tag ${CNPG_IMAGE_TAG:-from the chart}. Not upgrading it here."
     warn "  Read the CNPG release notes, back up, then (restarts every instance):"
     warn "  helm upgrade cnpg cnpg/cloudnative-pg -n ${CNPG_NAMESPACE} --version ${CNPG_VERSION}${set_tag} --reset-values --wait"
     warn "  (--reuse-values fails across chart versions: the new templates need values the old chart lacks)"
@@ -2903,7 +2947,7 @@ YAML
 }
 ensure_backup_s3_secret() {
   provision::without_xtrace ensure_generated_secret "Backup S3 key" "$PG_BACKUP_S3_SECRET" \
-    "$PG_BACKUP_SOPS_FILE" ACCESS_SECRET_KEY pg_backup_s3_manifest
+    "$PG_BACKUP_SOPS_FILE" ACCESS_SECRET_KEY pg_backup_s3_manifest ACCESS_KEY_ID
 }
 
 # Bucket, bucket-scoped policy and the plugin's user, made with the mc that ships in the
@@ -3091,7 +3135,7 @@ YAML
 }
 ensure_pg_readonly_secret() {
   provision::without_xtrace ensure_generated_secret "Read-only login" "$PG_READONLY_SECRET" \
-    "$PG_READONLY_SOPS_FILE" password pg_readonly_manifest
+    "$PG_READONLY_SOPS_FILE" password pg_readonly_manifest username
 }
 
 # The managed role on an existing cluster (a new cluster gets it from its manifest),
