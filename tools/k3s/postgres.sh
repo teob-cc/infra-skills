@@ -2608,11 +2608,20 @@ live_primary_pod() {
 
 # yaml_objects: prints the objects of the YAML on stdin as JSON, one on a line; a List gives its items.
 # Returns 1 when it cannot be read, and says nothing: the errors of yq and jq can quote a value.
+# It also returns 1 when yq's JSON can hide which object it is: merge keys (yq drops what comes through
+# <<, with or without the tag !!merge that SOPS writes), a kind or name that is there twice, or as
+# !!binary. For each document yq gives [document, merge tags, [key, its tag, tag of the value] per map].
+# jq reads them as one input (-s): else only the last document decides its exit code.
 yaml_objects() {
   local docs
-  docs=$(yq eval -o=json -I=0 '.' - 2>/dev/null) || return 1
-  printf '%s\n' "$docs" | jq -c 'def flat: if type != "object" then empty
-    elif (.items | type) == "array" then .items[] | flat else . end; flat' 2>/dev/null
+  docs=$(yq eval -o=json -I=0 '[., [... | select(tag == "!!merge") | tag], [.. | select(tag == "!!map") |
+    [to_entries | .[] | [.key, (.key | tag), (.value | tag)]]]]' - 2>/dev/null) || return 1
+  printf '%s\n' "$docs" | jq -c -s 'def flat: if type != "object" then empty
+      elif (.items | type) == "array" then .items[] | flat else . end;
+    def ours: map(select(.[0] | IN("kind", "metadata", "name", "namespace", "items")));
+    .[] | if .[1] != [] or any(.[2][]; any(.[]; .[0] == "<<" or .[1] == "!!binary")
+      or (ours | any(.[]; .[2] == "!!binary") or length != (unique_by(.[0]) | length)))
+    then error("cannot be told") else .[0] | flat end' 2>/dev/null
 }
 
 # secret_in_file <file> <namespace> <name>: true when the YAML file holds that Secret. Returns 1 when
@@ -2649,7 +2658,8 @@ saved_copy() {
     case "$rc" in
       0) printf '%s\n' "$f"; return 0 ;;
       1) ;;
-      *) err "Could not read ${f#"${ENVS_ROOT}/"} (no permission, no YAML, or not to be decrypted), which may be the saved copy of secret $2/$3; not generating a new one"
+      *) err "Could not read ${f#"${ENVS_ROOT}/"}, which may be the saved copy of secret $2/$3; not generating a new one"
+         err "Possible reasons: no permission, no YAML, not to be decrypted, or it has merge keys (<<), or a kind, name or namespace twice or as !!binary text, which this script does not read (write them out)."
          return 1 ;;
     esac
   done
@@ -2668,8 +2678,8 @@ only_secret() {
     | . as $s
     | if all($keys | split(" ")[]; . as $k
         | if ($s.stringData // {} | has($k)) then $s.stringData[$k]
-          elif ($s.data[$k] | type) == "string" then $s.data[$k] | @base64d
-          else null end   # @base64d takes a missing key for the text "null"
+          elif ($s.data[$k] | type) == "string" then $s.data[$k] | gsub("[\r\n]"; "") | @base64d
+          else null end   # @base64d takes a missing key for the text "null", and no line breaks
         | type == "string" and length > 0)
       then $s else error("a required key is missing or empty") end' 2>/dev/null
 }
@@ -2685,7 +2695,8 @@ secret_manifest() {
   shift 2
   while [[ $# -ge 2 ]]; do
     encoded=$(printf '%s' "$2" | base64 | tr -d '\n') || return 1
-    [[ -n "$2" && "$(printf '%s' "$encoded" | base64 -d)" == "$2" ]] || return 1
+    # The dot shows a decoder that failed, and keeps a line break that the encoder added.
+    [[ -n "$2" && "$(printf '%s' "$encoded" | base64 -d && printf .)" == "$2." ]] || return 1
     out+=$'\n'"  $1: ${encoded}"
     shift 2
   done
@@ -2703,7 +2714,7 @@ secret_manifest() {
 # writes says so itself. Call it through provision::without_xtrace.
 ensure_generated_secret() {
   local label="$1" secret="$2" file="$3" key="$4" manifest_fn="$5"; shift 5
-  local ns="$NAMESPACE_POSTGRES" dir="${ENVS_ROOT}/${ENV_NAME}" live sops_copy other manifest
+  local ns="$NAMESPACE_POSTGRES" dir="${ENVS_ROOT}/${ENV_NAME}" live sops_copy other manifest tmp
   local plain="${dir}/secrets.plain/${file}"
 
   live=$(read_live "Secret ${ns}/${secret}" -n "$ns" get secret "$secret" -o name) || return 1
@@ -2753,14 +2764,19 @@ ensure_generated_secret() {
       return 1
     fi
     manifest=$("$manifest_fn") || { err "Could not generate secret ${ns}/${secret}"; return 1; }
-    # Written beside it and renamed: a half-written file must not pass for the value.
-    ( umask 077
-      mkdir -p "${plain%/*}" && printf '%s\n' "$manifest" > "${plain}.tmp" && mv -f "${plain}.tmp" "$plain"
-    ) || { rm -f "${plain}.tmp"; err "Could not write ${plain#"${ENVS_ROOT}/"}"; return 1; }
+    # Written beside it and renamed: a half-written file must not pass for the value. The file is new,
+    # with mode 0600, and its name is not that of a YAML file.
+    if ! tmp=$(umask 077; mkdir -p "${plain%/*}" && mktemp "${plain%/*}/.${file%.y*ml}.XXXXXX") \
+       || ! printf '%s\n' "$manifest" > "$tmp" || ! mv -f "$tmp" "$plain"; then
+      [[ -z "$tmp" ]] || rm -f "$tmp"
+      err "Could not write ${plain#"${ENVS_ROOT}/"}"
+      return 1
+    fi
     info "${label}: generated a value for secret ${ns}/${secret}"
   fi
   manifest=$(only_secret "$ns" "$secret" "$key" "$@" < "$plain") || {
     err "${plain#"${ENVS_ROOT}/"} does not hold secret ${ns}/${secret} exactly once with a value for each of: ${key} $*"
+    err "(or it has merge keys (<<), or a kind, name or namespace twice or as !!binary text, which this script does not read)."
     err "Nothing was applied, and the file was not overwritten with a new value; correct it and re-run."
     return 1
   }
@@ -2770,12 +2786,12 @@ ensure_generated_secret() {
     return 1
   }
   if command -v sops >/dev/null 2>&1 && \
-     "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$file" >/dev/null && \
+     "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$file" >/dev/null 2>&1 && \
      grep -q "${key}: ENC\\[" "${dir}/secrets.sops/${file}"; then
     rm -f "$plain"
     info "  encrypted to ${ENV_NAME}/secrets.sops/${file} - commit it in the envs repo"
   else
-    warn "  could not SOPS-encrypt it; the plaintext stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}:"
+    warn "  could not SOPS-encrypt it (the error is not shown, it can quote a value); the plaintext stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}:"
     warn "  tools/sops/encrypt.sh ${ENV_NAME} ${file}, then delete the plaintext"
   fi
 }

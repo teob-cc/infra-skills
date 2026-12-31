@@ -239,7 +239,8 @@ secret_manifest() {
   shift 2
   while [[ $# -ge 2 ]]; do
     encoded=$(printf '%s' "$2" | base64 | tr -d '\n') || return 1
-    [[ -n "$2" && "$(printf '%s' "$encoded" | base64 -d)" == "$2" ]] || return 1
+    # The dot shows a decoder that failed, and keeps a line break that the encoder added.
+    [[ -n "$2" && "$(printf '%s' "$encoded" | base64 -d && printf .)" == "$2." ]] || return 1
     out+=$'\n'"  $1: ${encoded}"
     shift 2
   done
@@ -1153,7 +1154,11 @@ deploy_mysql_exporter() {
   local exporter_pass live_exporter login=1 sql=""
   live_exporter=$(read_live "Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials" \
     -n "$NAMESPACE_MYSQL" get secret mysql-exporter-credentials \
-    -o jsonpath='{.metadata.name}/{.data.MYSQL_PASSWORD}') || exit 1
+    -o jsonpath='{.metadata.name}/{.data.MYSQL_PASSWORD}' 2>/dev/null) || {
+    err "Could not read Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials (kubectl's error is not shown, it can hold the password)."
+    err "Nothing was changed; re-run when the cluster answers."
+    exit 1
+  }
   if [[ -n "$live_exporter" ]]; then
     exporter_pass=$(printf '%s' "${live_exporter#*/}" | base64 -d) || {
       err "MYSQL_PASSWORD in Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials is not base64; nothing was changed"
@@ -1226,7 +1231,7 @@ EOF
     "${sql}GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'%'; FLUSH PRIVILEGES;" | mysql_root "$mysql_pod" 2>/dev/null; then
     if [[ -z "$live_exporter" && "${MYSQL_READY:-false}" != "true" ]]; then
       # First install, MySQL still starting (create_mysql_instance lets the run go on to Adminer).
-      warn "MySQL is not ready yet, so the exporter user could not be created - skipping mysqld-exporter deployment"
+      warn "MySQL is not ready yet, so the setup of the exporter's user did not finish - skipping mysqld-exporter deployment"
       warn "Run provisioning again after cluster is ready"
       provision::xtrace_restore
       return 0
