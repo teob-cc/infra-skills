@@ -16,8 +16,8 @@ USER root
 
 # Node.js from the official tarball: UBI minimal has no nodejs package. Node 26 links libatomic.so.1,
 # which the minimal image does not ship.
-ENV NODE_VERSION=26.13.0
-ARG NODE_SHA256=5848553868b402d3fabb5b09270649977780a390f832155721025a08b5104455
+ENV NODE_VERSION=26.15.1
+ARG NODE_SHA256=1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd
 RUN microdnf install -y tar gzip findutils libatomic && \
     curl -fsSL --retry 5 --retry-all-errors "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" -o /tmp/node.tgz && \
     echo "${NODE_SHA256}  /tmp/node.tgz" | sha256sum -c - && \

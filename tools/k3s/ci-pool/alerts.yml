@@ -1,0 +1,121 @@
+# Alerts for the CI pools (docs/CI-POOL.md). Not loaded by itself: copy it to envs/<env>/alerts/ci-pool.yml and run
+# tools/k3s/observability.sh <env>. An environment that rents no servers gets no series infra_ci_pool_*, so only
+# CIPoolWithoutListener can fire there. Tests with synthetic series: tests/ci-pool/alerts-test.yml.
+#
+# CIPoolWithoutListener takes every namespace named ci-* for a pool: that is how runner-scale-sets.sh names them.
+groups:
+  - name: ci-pool
+    interval: 1m
+    rules:
+      - alert: CIPoolWithoutListener
+        expr: |
+          label_replace(kube_namespace_status_phase{namespace=~"ci-.+",phase="Active"} == 1, "pool", "$1", "namespace", "ci-(.+)")
+          unless on (pool)
+          label_replace(kube_pod_status_ready{namespace="arc-systems",condition="true"} == 1, "pool", "$1", "pod", ".+?-ci-(.+)-[0-9a-f]+-listener")
+        for: 15m
+        labels:
+          app: ci-pool
+          severity: p2
+        annotations:
+          summary: "CI pool {{ $labels.pool }} takes no jobs: its listener is not running"
+          description: |
+            The scale set of pool {{ $labels.pool }} has no ready listener pod in namespace arc-systems for 15 minutes.
+            Jobs for its labels stay queued. Look at the log of the controller in arc-systems and at the GitHub App's
+            Secret in namespace {{ $labels.namespace }}. The way back to the old pool:
+            tools/k3s/runner-scale-sets.sh <env> back {{ $labels.pool }}. Runbook: docs/CI-POOL.md.
+
+      - alert: CIKeeperNotRunning
+        expr: time() - infra_ci_pool_last_run_seconds > 900
+        for: 5m
+        labels:
+          app: ci-pool
+          severity: p1
+        annotations:
+          summary: "Nobody watches the rented CI servers of {{ $labels.env }}"
+          description: |
+            The keeper last finished a run {{ $value | humanizeDuration }} ago; it should run every minute. Until it runs
+            again no rented server is let in, no forgotten server is deleted and the monthly limit is not kept.
+            On the k3s server: systemctl status infra-ci-keeper.timer infra-ci-keeper.service. To stop the cost by hand:
+            tools/k3s/ci-autoscaler.sh {{ $labels.env }} down --confirm {{ $labels.env }}.
+
+      - alert: CIKeeperProblems
+        expr: infra_ci_pool_problems > 0
+        for: 15m
+        labels:
+          app: ci-pool
+          severity: p2
+        annotations:
+          summary: "The CI keeper of {{ $labels.env }} reports {{ $value }} problem(s)"
+          description: |
+            Each problem is one line in the log: journalctl -u infra-ci-keeper.service -n 50 on the k3s server.
+
+      - alert: CIServerWithoutNode
+        expr: infra_ci_pool_servers_without_node > 0
+        for: 45m
+        labels:
+          app: ci-pool
+          severity: p1
+        annotations:
+          summary: "{{ $value }} rented CI server(s) of {{ $labels.env }} cost money and run no jobs"
+          description: |
+            A rented server that never became a node is deleted by the keeper after 30 minutes. This one was not.
+            tools/k3s/ci-autoscaler.sh {{ $labels.env }} status shows it.
+
+      - alert: CINodeInQuarantine
+        expr: infra_ci_pool_nodes_quarantined > 0
+        for: 15m
+        labels:
+          app: ci-pool
+          severity: p2
+        annotations:
+          summary: "{{ $value }} CI node(s) of {{ $labels.env }} are not let in"
+          description: |
+            A node with the label of the CI pool registered, but its name, provider id and address do not belong to one
+            rented server, so the keeper leaves it in quarantine. If nobody is testing: the join token may have leaked.
+            Delete the node, then run the keeper with a new token (docs/CI-POOL.md, "When a join token leaked").
+
+      - alert: CIServerRunsTooLong
+        expr: infra_ci_pool_oldest_server_seconds > 43200
+        for: 10m
+        labels:
+          app: ci-pool
+          severity: p2
+        annotations:
+          summary: "A rented CI server of {{ $labels.env }} is {{ $value | humanizeDuration }} old"
+          description: |
+            Rented servers are given back when they stand idle. This one has not been idle for half a day, or nobody
+            gives it back: is the autoscaler paused, is a pod stuck on the node?
+
+      - alert: CIAutoscalerPausedWithServers
+        expr: infra_ci_pool_paused == 1 and infra_ci_pool_servers > 0
+        for: 1h
+        labels:
+          app: ci-pool
+          severity: p2
+        annotations:
+          summary: "The CI autoscaler of {{ $labels.env }} is paused while servers are rented"
+          description: |
+            While it is paused no server is given back. tools/k3s/ci-autoscaler.sh {{ $labels.env }} resume, or down.
+
+      - alert: CIBudgetStop
+        expr: infra_ci_pool_budget_stop == 1
+        labels:
+          app: ci-pool
+          severity: p2
+        annotations:
+          summary: "No more CI servers are rented for {{ $labels.env }} this month"
+          description: |
+            The cost of this month came near CI_BURST_MONTHLY_LIMIT. Jobs wait for the permanent nodes until the month
+            ends or the limit is raised in envs/{{ $labels.env }}/ci-autoscaler.properties.
+
+      - alert: CIJoinTokenOld
+        expr: infra_ci_pool_join_token_age_seconds > 129600
+        for: 10m
+        labels:
+          app: ci-pool
+          severity: p2
+        annotations:
+          summary: "The join token for rented CI servers of {{ $labels.env }} is not renewed"
+          description: |
+            It is {{ $value | humanizeDuration }} old, is renewed every 24 hours and expires after 48. After that a
+            rented server cannot join and is deleted again half an hour later.

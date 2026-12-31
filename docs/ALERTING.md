@@ -33,13 +33,13 @@ release, so Grafana, Loki and the log shipper stay untouched.
 | Hardware | NodeDiskReadLatencyHigh, NodeDiskWriteLatencyHigh | | MdRaidDegraded, MdRaidDiskFailed, MdRaidInactive, NvmeControllerNotLive, NodeFilesystemReadOnly, NodeMemory(Un)CorrectableErrors | NodeHardwareTemperatureCritical, MdRaidRebuildStuck |
 | Node | NodeClockSkew, NodeClockNotSynchronising | | NodeNetworkErrors, NodeOOMKills, NodeExporterDown, NodeTextfileScrapeError | NodeCPUSaturated, NodeCPUUtilisationHigh, NodeMemoryLow/Critical, NodeMemoryPressureStalls, NodeIOStalled, NodeConntrackNearLimit, NodeFileDescriptorsNearLimit, NodeFilesystemSpace*/InodesLow/FillingUp |
 | Control plane | KubeAPIServerLatencyHigh, KubeAPIServerListLatencyHigh, K3sDatastoreLatencyHigh, KubeletPLEGSlow | | KubeAPIServerDown, KubeAPIServerErrorsHigh, K3sDatastoreErrors, KubeletDown, KubeNodeNotReady, KubeStateMetricsDown | KubeAPIServerThrottling, K3sDatastoreLarge, KubeletTooManyPods, KubeNodePressure, KubeNodeUnschedulable |
-| Workloads | | | KubePodCrashLooping, KubePodImagePullFailing, KubeContainerOOMKilled, KubeDeploymentReplicasUnavailable, KubeDeploymentRolloutStuck, KubeStatefulSetReplicasNotReady, KubeDaemonSetUnavailable, KubeJobFailed, KubeCronJobLastRunFailed, PodNotReady, PodContainerRestarting | KubePodUnschedulable, KubePersistentVolumeFillingUp/Full, KubePersistentVolumeClaimPending |
+| Workloads | | | KubePodCrashLooping, KubePodImagePullFailing, KubeContainerOOMKilled, KubeDeploymentReplicasUnavailable, KubeDeploymentRolloutStuck, KubeStatefulSetReplicasNotReady, KubeDaemonSetUnavailable, KubeJobFailed, KubeCronJobLastRunFailed, KubeCronJobRunStuck, PodNotReady, PodContainerRestarting | KubePodUnschedulable, KubePersistentVolumeFillingUp/Full, KubePersistentVolumeClaimPending |
 | DNS | CoreDNSLatencyHigh | | CoreDNSDown, CoreDNSErrorsHigh, CoreDNSForwardFailing | CoreDNSForwardFailing (concurrency limit) |
 | Certificates | | | CertManagerCertificateNotReady, CertManagerAbsent | CertManagerCertificateExpiringSoon/ExpiryCritical, K3sCertificateExpiringSoon/ExpiryCritical, K3sCACertificateExpiring |
 | Edge (Traefik) | TraefikSlowRequests | TraefikTrafficStopped | TraefikHighErrorRate, TraefikMetricsMissing, PlatformServiceErrorsHigh | |
 | Platform services | | | PlatformWorkloadDown (Traefik, CoreDNS, cert-manager, Pomerium, Dex, Harbor, Argo CD, CNPG operator), DexErrors, DexMetricsMissing, ArgoCDAppUnhealthy, ArgoCDAppSyncFailing, ArgoCDAppOutOfSync, ArgoCDMetricsMissing | |
 | Postgres (CNPG) | CNPGReplicationLagHigh | | CNPGInstanceDown, CNPGArchivingFailing, CNPGLastBackupFailed, CNPGFenced | CNPGConnectionsNearLimit, CNPGTransactionIDAgeHigh, CNPGLongRunningTransaction, CNPGWALArchiveBacklog, CNPGBackupStale |
-| Backups | | | NasBackupStale, NasBackupMetricMissing, KubeCronJobLastRunFailed | |
+| Backups | | | NasBackupStale, NasBackupMetricMissing, KubeCronJobLastRunFailed, KubeCronJobRunStuck, BackupTargetSpaceUnknown | BackupTargetSpaceLow |
 | Alerting pipeline | | Watchdog (dead-man heartbeat) | AlertmanagerDown, AlertmanagerScrapeMissing, AlertmanagerNotificationsFailing, AlertmanagerEmailNotificationsFailing, AlertmanagerConfigReloadFailed, PrometheusAlertmanagerUnreachable, PrometheusNotificationErrors, PrometheusRuleEvaluationFailures, PrometheusConfigReloadFailed, PrometheusTSDBFailing, ScrapeTargetDown | |
 
 Each cell that is empty is a gap on purpose:
@@ -147,6 +147,27 @@ the cause. CronJobs are judged by their latest run only. A failed Job that a Cro
 created stays in its history long after the next run succeeded, so KubeJobFailed skips
 those Jobs. local-path volumes report the host filesystem rather than the claim,
 so the PVC rules skip the `local-path` class and leave it to NodeFilesystemSpace*.
+
+KubeCronJobRunStuck covers the run that never ends, 2.5 hours after it was due. Give every
+CronJob an `activeDeadlineSeconds` as well: the hung run then ends as a failure, and the next
+one can start. A CronJob whose good runs take longer than 2.5 hours needs a silence. Neither
+rule notices a CronJob that is suspended or gone. For a backup, add a rule on the age of
+`kube_cronjob_status_last_successful_time`, and one on its absence, to `envs/<env>/alerts/`.
+
+### Backups
+
+`tools/backup.sh` copies the node's data to the backup host and leaves metrics in
+node-exporter's textfile directory:
+
+- **NasBackupStale**: a repo had no good run for 26 hours. A run that hangs or fails leaves no
+  stamp, so both end up here.
+- **NasBackupMetricMissing**: one of the three repos (`<env>`, `<env>-k3s-storage`,
+  `<env>-k3s-server-state`) has no stamp at all.
+- **BackupTargetSpaceLow**: the backup host's volume is below 15% free.
+- **BackupTargetSpaceUnknown** (p3): the free space was not read for 6 hours.
+
+A fresh stamp says that the files were copied, not that they are new. The dumps among them are
+CronJobs, with their own rules above.
 
 ### DNS
 

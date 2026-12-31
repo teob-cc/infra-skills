@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stand-in for ip: address, MTU and routes of the tunnel come from $STUB_HOST/addr, mtu, routes.
+set -uo pipefail
+printf 'ip %s\n' "$*" >> "${STUB_LOG:?}.host"
+case "$*" in
+  "-4 -o address show dev "*) [[ ! -f "$STUB_HOST/addr" ]] || echo "7: ${*: -1}    inet $(cat "$STUB_HOST/addr") scope global ${*: -1}" ;;
+  "-o link show dev "*) echo "7: ${*: -1}: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu $(cat "$STUB_HOST/mtu" 2>/dev/null || echo 1420) qdisc fq state UNKNOWN" ;;
+  "link show dev "*" up") [[ ! -f "$STUB_HOST/port" ]] || echo "7: gate: <UP>" ;;
+  "-4 route show dev "*) cat "$STUB_HOST/routes" 2>/dev/null || true ;;
+esac

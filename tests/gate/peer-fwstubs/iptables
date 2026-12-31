@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Stand-in for iptables and, under the name iptables-restore, for iptables-restore on the peer's
+# machine (tests/gate/peer-run.sh). INPUT is the file $STUB_HOST/ipt-input, a rule a line; a chain
+# NAME is the file $STUB_HOST/ipt-chain.NAME. Only what the peer's helper calls is known; anything
+# else fails. iptables-restore fails while $STUB_HOST/ipt-needs-modules exists and the modules it
+# names are not all in $STUB_HOST/modules, as on a kernel that loads nothing by itself.
+set -uo pipefail
+me="$(basename "$0")"
+printf '%s %s\n' "$me" "$*" >> "${STUB_LOG:?}.host"
+input="$STUB_HOST/ipt-input"; touch "$input"
+if [[ "$me" == iptables-restore ]]; then
+  [[ "$*" == "-w --noflush" ]] || { echo "iptables-restore stand-in: unknown: $*" >&2; exit 2; }
+  text="$(cat)"
+  if [[ -f "$STUB_HOST/ipt-needs-modules" ]]; then
+    while read -r m; do grep -qxF "$m" "$STUB_HOST/modules" 2>/dev/null || { echo "iptables-restore stand-in: no module $m" >&2; exit 1; }; done < "$STUB_HOST/ipt-needs-modules"
+  fi
+  [[ "$(head -n 1 <<<"$text")" == "*filter" && "$(tail -n 1 <<<"$text")" == COMMIT ]] || exit 1
+  # A chain that is declared is made, or emptied when it was there; then its rules, all at once.
+  while read -r c; do : > "$STUB_HOST/ipt-chain.$c"; done <<<"$(sed -n 's/^:\([A-Z-]*\) - .*/\1/p' <<<"$text")"
+  while read -r _ c rule; do
+    [[ -f "$STUB_HOST/ipt-chain.$c" ]] || { echo "iptables-restore stand-in: no chain $c" >&2; exit 1; }
+    echo "$rule" >> "$STUB_HOST/ipt-chain.$c"
+  done <<<"$(grep '^-A ' <<<"$text")"
+  exit 0
+fi
+[[ "${1:-}" == -w ]] || { echo "iptables stand-in: called without -w: $*" >&2; exit 2; }
+shift
+case "${1:-} ${2:-}" in
+  "-S INPUT") echo "-P INPUT ACCEPT"; sed 's/^/-A INPUT /' "$input" ;;
+  "-C INPUT") grep -qxF -- "${*:3}" "$input" ;;
+  "-I INPUT") [[ "${3:-}" == 1 ]] || exit 2; { echo "${*:4}"; cat "$input"; } > "$input.new"; mv "$input.new" "$input" ;;
+  "-D INPUT")
+    grep -qxF -- "${*:3}" "$input" || { echo "iptables stand-in: no such rule: ${*:3}" >&2; exit 1; }
+    awk -v r="${*:3}" '$0 == r && !done { done = 1; next } { print }' "$input" > "$input.new"; mv "$input.new" "$input" ;;
+  "-S "*) [[ -f "$STUB_HOST/ipt-chain.$2" ]] || exit 1; echo "-N $2"; sed "s/^/-A $2 /" "$STUB_HOST/ipt-chain.$2" ;;
+  "-F "*) [[ -f "$STUB_HOST/ipt-chain.$2" ]] || exit 1; : > "$STUB_HOST/ipt-chain.$2" ;;
+  "-X "*)
+    [[ -f "$STUB_HOST/ipt-chain.$2" && ! -s "$STUB_HOST/ipt-chain.$2" ]] || exit 1
+    ! grep -q -- "-j $2\$" "$input" || { echo "iptables stand-in: $2 is still jumped to" >&2; exit 1; }
+    rm -f "$STUB_HOST/ipt-chain.$2" ;;
+  *) echo "iptables stand-in: unknown: $*" >&2; exit 2 ;;
+esac
