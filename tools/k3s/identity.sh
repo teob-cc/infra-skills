@@ -1459,11 +1459,11 @@ validate_deployment() {
   if [[ "$SKIP_DEX" != "true" ]]; then
     info "Validating Dex SSO..."
     
-    # Check the Dex Deployment (no pod label needed, holds for any replica count)
-    if kubectl -n "$NAMESPACE_SSO" rollout status deploy/dex --timeout=120s >/dev/null 2>&1; then
+    # Check the Dex Deployment (no pod label needed, holds for any replica count but zero)
+    if provision::deployment_ready "$NAMESPACE_SSO" dex 120s; then
       info "  ✓ Dex is ready"
     else
-      warn "  ✗ Dex not ready after 120s (kubectl -n ${NAMESPACE_SSO} get pods -l app.kubernetes.io/name=dex)"
+      warn "  ✗ Dex not ready: no finished rollout within 120s, or no available replica (kubectl -n ${NAMESPACE_SSO} get pods -l app.kubernetes.io/name=dex)"
       validation_failed=true
     fi
     

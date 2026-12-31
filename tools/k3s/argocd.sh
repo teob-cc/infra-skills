@@ -158,8 +158,9 @@ validate_prerequisites() {
     err "Dex deployment not found in ${NAMESPACE_SSO}. Run identity.sh first."
     validation_failed=true
   else
-    # The Deployment says when it is ready; that needs no pod label and holds for any replica count.
-    if kubectl -n "$NAMESPACE_SSO" rollout status deploy/dex --timeout=60s >/dev/null 2>&1; then
+    # The Deployment says when it is ready; that needs no pod label and holds for any replica count
+    # but zero.
+    if provision::deployment_ready "$NAMESPACE_SSO" dex 60s; then
       info "  ✓ Dex is running and ready"
     else
       warn "  ⚠ Dex is deployed but not ready (kubectl -n ${NAMESPACE_SSO} get pods -l app.kubernetes.io/name=dex)"
@@ -237,6 +238,8 @@ register_dex_client() {
   local redirect_uris="https://${ARGOCD_HOST}/api/dex/callback,https://${ARGOCD_HOST}/auth/callback"
   local dex_client_secret
   
+  # bash -x would print the assignments
+  provision::xtrace_off
   dex_client_secret=$(provision::dex_register_client "argocd" "Argo CD" "$redirect_uris" "$NAMESPACE_SSO") || {
     err "Failed to register Dex client for Argo CD"
     exit 1
@@ -244,6 +247,7 @@ register_dex_client() {
   
   # Export for use in Argo CD configuration
   export DEX_CLIENT_SECRET="$dex_client_secret"
+  provision::xtrace_restore
   
   info "✓ Dex client registered for Argo CD"
   info "  Redirect URIs: ${redirect_uris}"
@@ -327,7 +331,7 @@ provision_argocd() {
   local dex_issuer="https://${DEX_HOST}"
   
   # Use Dex client secret from registration phase
-  if [[ -z "${DEX_CLIENT_SECRET:-}" ]]; then
+  if ! provision::is_set DEX_CLIENT_SECRET; then
     err "DEX_CLIENT_SECRET not set. Dex client registration may have failed."
     exit 1
   fi
@@ -737,6 +741,16 @@ configure_argocd_resources
 # Phase 6: Validation
 # ============================================================================
 
+# The client secret Argo CD logs in with is the one the live Dex configuration has. Call it through
+# provision::without_xtrace.
+# shellcheck disable=SC2329  # invoked through provision::without_xtrace
+oidc_secret_matches_dex() {
+  local ours dex
+  ours=$(kubectl -n "$NAMESPACE_ARGOCD" get secret argocd-secret -o jsonpath='{.data.oidc\.default\.clientSecret}' 2>/dev/null | base64 -d 2>/dev/null) || return 1
+  dex=$(provision::dex_client_secret argocd "$NAMESPACE_SSO") || return 1
+  [[ -n "$ours" && "$ours" == "$dex" ]]
+}
+
 validate_deployment() {
   log "=== Phase 6: Validation ==="
   
@@ -748,10 +762,10 @@ validate_deployment() {
   # A bounded wait on the rollout, not one look at the pods: the server was restarted above, and
   # while the old pod terminates (or with more than one replica) the pod list holds several
   # Ready conditions.
-  if kubectl -n "$NAMESPACE_ARGOCD" rollout status deploy/argocd-server --timeout=120s >/dev/null 2>&1; then
+  if provision::deployment_ready "$NAMESPACE_ARGOCD" argocd-server 120s; then
     info "  ✓ Argo CD server is ready"
   else
-    warn "  ✗ Argo CD server not ready after 120s (kubectl -n ${NAMESPACE_ARGOCD} get pods -l app.kubernetes.io/name=argocd-server)"
+    warn "  ✗ Argo CD server not ready: no finished rollout within 120s, or no available replica (kubectl -n ${NAMESPACE_ARGOCD} get pods -l app.kubernetes.io/name=argocd-server)"
     validation_failed=true
   fi
   
@@ -774,13 +788,10 @@ validate_deployment() {
   # Check OIDC configuration
   info "Validating OIDC configuration..."
   
-  local oidc_client_secret
-  oidc_client_secret=$(kubectl -n "$NAMESPACE_ARGOCD" get secret argocd-secret -o jsonpath='{.data.oidc\.default\.clientSecret}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-  
-  if [[ -n "$oidc_client_secret" ]]; then
-    info "  ✓ OIDC client secret configured"
+  if provision::without_xtrace oidc_secret_matches_dex; then
+    info "  ✓ OIDC client secret configured, the same as in Dex"
   else
-    warn "  ✗ OIDC client secret not found in argocd-secret"
+    warn "  ✗ argocd-secret (oidc.default.clientSecret) does not hold the secret of Dex's client 'argocd': SSO login fails"
     validation_failed=true
   fi
   

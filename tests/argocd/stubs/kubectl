@@ -3,6 +3,14 @@
 # config.yaml) and secrets/<name> (the value of one key). Calls go to $STUB_LOG, applied objects to
 # $STUB_LOG.applied.
 #   STUB_ROLLOUT_FAIL  a Deployment whose rollout never finishes
+#   STUB_NO_REPLICAS   a Deployment scaled to zero: its rollout is finished, no pod is available
+#   STUB_READ_FAIL     config | secret: reading Dex's ConfigMap (its existence is still seen) or a
+#                      dex-client Secret fails
+#   STUB_APPLY_FAIL    Secret | ConfigMap: the API server rejects an apply of this kind
+#   STUB_APPLY_LOST    Secret | ConfigMap: the apply succeeds, but the object keeps its old value
+#   STUB_APPLY_HANG    Secret | ConfigMap: the apply takes a second ($STUB_STATE/hanging exists then)
+#   STUB_RESTART_FAIL  1: rollout restart fails
+#   STUB_ARGOCD_OIDC   the client secret in argocd-secret (default: the one in the Helm values)
 #   A pod list answers like a Deployment in the middle of a restart: two pods, one not ready.
 set -uo pipefail
 S=${STUB_STATE:?}
@@ -13,13 +21,21 @@ case "$*" in
   "rollout status "*)
     [[ "$*" == *--timeout=* ]] || { echo "kubectl stub: rollout status without --timeout" >&2; exit 1; }
     [[ -z "${STUB_ROLLOUT_FAIL:-}" || "$*" != *"/${STUB_ROLLOUT_FAIL} "* ]] || { echo "error: timed out waiting for the condition" >&2; exit 1; } ;;
-  "rollout restart "*) ;;
+  "rollout restart "*) [[ -z "${STUB_RESTART_FAIL:-}" ]] || { echo "error: forbidden" >&2; exit 1; } ;;
+  "get deploy "*availableReplicas*) [[ "$3" == "${STUB_NO_REPLICAS:-}" ]] || printf 1 ;;
+  "get deploy dex "*"-o name") echo deployment.apps/dex ;;
   "get pods "*) printf 'True False' ;;
-  "get configmap dex-config -o yaml") C=$(cat "$S/dex-config.yaml") yq -n '.data."config.yaml" = strenv(C)' ;;
+  "get configmap dex-config -o yaml")
+    [[ "${STUB_READ_FAIL:-}" != config ]] || { echo "Unable to connect to the server" >&2; exit 1; }
+    C=$(cat "$S/dex-config.yaml") yq -n '.data."config.yaml" = strenv(C)' ;;
   "get secret dex-client-"*)
-    f="$S/secrets/$3"; [[ -f "$f" ]] || exit 1
+    [[ "${STUB_READ_FAIL:-}" != secret ]] || { echo "Unable to connect to the server" >&2; exit 1; }
+    f="$S/secrets/$3"; [[ -f "$f" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
     [[ "$*" != *jsonpath* ]] || base64 < "$f" | tr -d '\n' ;;
   "get secret harbor-node-pull "*) exit 1 ;;
+  "get secret argocd-secret "*clientSecret*)
+    v=${STUB_ARGOCD_OIDC-$(yq '.configs.secret.extra."oidc.default.clientSecret"' "$S/values.yaml")}
+    printf %s "$v" | base64 ;;
   "get secret argocd-secret "*) printf 'stub-value' | base64 ;;
   "get certificate "*jsonpath*) printf True ;;
   get\ *) ;;
@@ -30,8 +46,16 @@ case "$*" in
     if [[ "$3" == - ]]; then doc=$(cat); else doc=$(cat "$3"); fi
     printf -- '---\n%s\n' "$doc" >> "$STUB_LOG.applied"
     name=$(yq '.metadata.name' <<<"$doc")
-    case "$(yq '.kind' <<<"$doc")/$name" in
-      Secret/dex-client-*) mkdir -p "$S/secrets"; yq '.stringData.secret' <<<"$doc" | tr -d '\n' > "$S/secrets/$name" ;;
+    kind=$(yq '.kind' <<<"$doc")
+    if [[ "$name" == dex-c* ]]; then
+      [[ "$kind" != "${STUB_APPLY_FAIL:-}" ]] || { echo "Error from server (Forbidden): $kind $name" >&2; exit 1; }
+      [[ "$kind" != "${STUB_APPLY_HANG:-}" ]] || { touch "$S/hanging"; exec /bin/sleep 1; }
+      [[ "$kind" != "${STUB_APPLY_LOST:-}" ]] || { echo "$kind/$name configured"; exit 0; }
+    fi
+    case "$kind/$name" in
+      Secret/dex-client-*)
+        mkdir -p "$S/secrets"
+        yq '.stringData.secret // (.data.secret | @base64d)' <<<"$doc" | tr -d '\n' > "$S/secrets/$name" ;;
       ConfigMap/dex-config) yq '.data."config.yaml"' <<<"$doc" > "$S/dex-config.yaml" ;;
     esac ;;
   "delete "*) ;;

@@ -4,13 +4,17 @@
 #
 #   1. provision::dex_register_client: the secret in Dex's config wins, is returned and copied to the
 #      Kubernetes Secret, without a warning; a client without one gets the Secret's value and the
-#      warning; a new client is added (yq is the real one);
-#   2. argocd.sh runs end to end while the old pods are still around; a rollout that never finishes
-#      fails the validation; a Dex that is not ready is only a warning;
+#      warning; a new client is added (yq is the real one); nothing is written after a failed read or
+#      over a configuration that is not Dex's; a rejected write is an error; each object is written at
+#      most once; no secret in arguments, in the xtrace output or in a file left behind;
+#   2. argocd.sh runs end to end while the old pods are still around; a rollout that never finishes,
+#      a server with zero replicas, a rejected write, or an argocd-secret with another client secret
+#      than Dex fails the run; a Dex that is not ready is only a warning;
 #   3. the Helm values have no key the chart does not know; the repo server keeps its git settings;
 #   4. lint: no script selects Dex pods by a label the Dex chart does not set; no yq call uses `empty`,
 #      which only jq has;
-#   5. identity.sh counts the ready cert-manager pods as one number, also when none is ready.
+#   5. identity.sh counts the ready cert-manager pods as one number, also when none is ready, and does
+#      not call a Dex with zero replicas ready.
 # Usage: tests/argocd/run.sh   (needs yq, jq; one check of 4 needs the real helm, skipped without it)
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -54,11 +58,23 @@ register() { # register <client> <uris>: the returned secret in $WORK/reg.out, m
   bash -euo pipefail -c 'source "$1/tools/provision-common.sh"; provision::dex_register_client "$2" "$2" "$3"' \
     _ "$REPO" "$1" "$2" >"$WORK/reg.out" 2>"$WORK/reg.err" </dev/null
 }
+refused() { ! register "$@"; }
 argocd() { # argocd <tag>: output in $WORK/<tag>.out, exit code in $WORK/<tag>.rc
   local rc=0; bash "$REPO/tools/k3s/argocd.sh" fake >"$WORK/$1.out" 2>&1 </dev/null || rc=$?; echo "$rc" >"$WORK/$1.rc"
 }
 out() { cat "$WORK/reg.out"; }
 k8s() { cat "$STUB_STATE/secrets/dex-client-$1"; }
+writes() { # writes <kind>/<name>: how often it was applied
+  O=$1 yq -N 'select(.kind + "/" + .metadata.name == strenv(O)) | .kind' "$STUB_LOG.applied" | grep -c . || true
+}
+restarts() { grep -c "rollout restart" "$STUB_LOG" || true; }
+keep() { cp "$STUB_STATE/dex-config.yaml" "$STUB_STATE/before.yaml"; }
+untouched() { # since keep: Dex's configuration is the same, nothing was applied, Dex not restarted
+  cmp -s "$STUB_STATE/before.yaml" "$STUB_STATE/dex-config.yaml" && [[ ! -s "$STUB_LOG.applied" && "$(restarts)" == 0 ]]
+}
+in_step() { # in_step <client>: the printed secret is the one in Dex's config and in the Kubernetes Secret
+  [[ -n "$(out)" && "$(dex "$1" .secret)" == "$(out)" && "$(k8s "$1")" == "$(out)" ]]
+}
 dex() { C=$1 yq ".staticClients[] | select(.id == strenv(C)) | $2" "$STUB_STATE/dex-config.yaml"; }
 
 echo "== 1. provision::dex_register_client"
@@ -79,6 +95,121 @@ fresh added; register app https://app.fake.example.com/callback
 check "new client: in Dex's config with the returned secret" test "$(dex app .secret)" = "$(out)"
 check "new client: Kubernetes Secret with the same value" test "$(k8s app)" = "$(out)"
 
+URI=https://argocd.fake.example.com/auth/callback NEW=https://argocd.fake.example.com/new BARE=https://bare.fake.example.com
+fresh again; printf secret-in-dex >"$STUB_STATE/secrets/dex-client-argocd"; keep
+check "nothing to change: runs" register argocd "$URI"
+check "nothing to change: nothing written, Dex not restarted" untouched
+
+echo "-- reads that fail, configurations that are not Dex's"
+for id in argocd app; do
+  fresh "noread-$id"; keep
+  STUB_READ_FAIL=config check "$id, the configuration cannot be read: an error" refused "$id" "$NEW"
+  check "$id, the configuration cannot be read: nothing written" untouched
+done
+fresh nosecretread; keep
+STUB_READ_FAIL=secret check "the Kubernetes Secret cannot be read: an error" refused bare "$BARE/callback"
+check "the Kubernetes Secret cannot be read: nothing written" untouched
+n=0
+for bad in null '' '{}' '{staticClients: []}' '{issuer: ""}' '[a, b]' text '{issuer: [' '{issuer: https://x, staticClients: {a: b}}' \
+  '{issuer: https://x, staticClients: [{id: app, secret: a}, {id: app, secret: b}]}'; do
+  n=$((n+1)); fresh "bad$n"; printf '%s\n' "$bad" >"$STUB_STATE/dex-config.yaml"; keep
+  check "configuration '$bad': an error" refused app https://app.fake.example.com/callback
+  check "configuration '$bad': nothing written" untouched
+done
+for kind in 'public: true' 'secretEnv: BARE_SECRET'; do
+  fresh "kind-${kind%%:*}"; K="{$kind}" yq -i '.staticClients[1] += env(K)' "$STUB_STATE/dex-config.yaml"; keep
+  check "a client that has no secret on purpose ($kind): an error" refused bare "$BARE/callback"
+  check "a client that has no secret on purpose ($kind): nothing written" untouched
+done
+
+echo "-- a client without a secret in Dex: both places get the same one"
+for c in "k8s callback" "k8s other" "none callback" "none other"; do
+  have=${c% *} uri=${c#* }; fresh "both-$have-$uri"
+  [[ "$have" == none ]] || printf from-k8s >"$STUB_STATE/secrets/dex-client-bare"
+  register bare "$BARE/$uri" || true
+  check "Secret: $have, URI: $uri: Dex and the Kubernetes Secret have the returned one" in_step bare
+  [[ "$have" == none ]] || check "Secret: $have, URI: $uri: it is the Secret's value" test "$(out)" = from-k8s
+  check "Secret: $have, URI: $uri: Dex restarted once, the other client unchanged" \
+    test "$(restarts) $(dex argocd .secret)" = "1 secret-in-dex"
+done
+check "the requested URI was added, the old one kept" \
+  test "$(dex bare '.redirectURIs | sort | join(" ")')" = "$BARE/callback $BARE/other"
+fresh digits; printf 0123456789 >"$STUB_STATE/secrets/dex-client-bare"; register bare "$BARE/callback" || true
+check "a secret of digits stays a string in Dex's config" test "$(dex bare '.secret | tag')" = '!!str'
+
+echo "-- one write, with the authoritative value"
+fresh once; register argocd "$NEW" || true
+check "Kubernetes Secret missing: Secret and ConfigMap written once" \
+  test "$(writes Secret/dex-client-argocd) $(writes ConfigMap/dex-config)" = "1 1"
+fresh once-new; register app "$NEW" || true
+check "new client: Secret and ConfigMap written once" \
+  test "$(writes Secret/dex-client-app) $(writes ConfigMap/dex-config)" = "1 1"
+
+echo "-- writes that fail"
+for kind in Secret ConfigMap; do
+  for id in argocd bare app; do
+    fresh "reject-$kind-$id"
+    STUB_APPLY_FAIL=$kind check "$kind rejected, client $id: an error" refused "$id" "$NEW"
+    check "$kind rejected, client $id: no secret returned, Dex not restarted" test "$(out)/$(restarts)" = /0
+    register "$id" "$NEW" || true
+    check "$kind rejected, client $id: a re-run repairs it" in_step "$id"
+  done
+done
+fresh lost-secret; STUB_APPLY_LOST=Secret check "the Secret is not there after its apply: an error" refused argocd "$URI"
+fresh lost-config; STUB_APPLY_LOST=ConfigMap check "Dex's config is unchanged after its apply: an error" refused bare "$BARE/callback"
+fresh norestart; STUB_RESTART_FAIL=1 check "Dex cannot be restarted: an error" refused app "$NEW"
+check "Dex cannot be restarted: says how to do it" grep -q "rollout restart deployment/dex" "$WORK/reg.err"
+
+echo "-- no secret in arguments, traces or files"
+mkdir "$WORK/argv" # stand-ins that log their arguments and run the real tool
+for t in yq jq base64 openssl; do
+  printf '#!/bin/bash\nprintf "%%s\\n" "%s $*" >>"$STUB_LOG"\nexec %q "$@"\n' "$t" "$(command -v "$t")" >"$WORK/argv/$t"
+  chmod +x "$WORK/argv/$t"
+done
+# mktemp of macOS prefers the user's own temporary directory to $TMPDIR; here every file goes to $TMPDIR.
+printf '#!/bin/bash\nexec %q "$TMPDIR/file.XXXXXX"\n' "$(command -v mktemp)" >"$WORK/argv/mktemp"; chmod +x "$WORK/argv/mktemp"
+clean() { # clean <file or directory>: holds none of the secrets, as they are or in base64
+  local s; for s in "$(out)" secret-in-dex stored-in-k8s; do
+    [[ -z "$s" ]] || ! grep -rqF -e "$s" -e "$(printf %s "$s" | base64 | tr -d '\n')" "$1" || return 1
+  done
+}
+newtmp() { T=$(mktemp -d "$WORK/tmp.XXXXXX"); }
+nofiles() { [[ -z "$(ls -A "$T")" ]]; }
+traced() { # traced <client> <uri> [default]: under bash -x, for a caller with an EXIT and a TERM trap
+  # (default: no TERM trap); temporary files go to $T
+  TMPDIR=$T PATH="$WORK/argv:$PATH" exec bash -x -euo pipefail -c '
+    source "$1/tools/provision-common.sh"
+    trap "echo caller-exit >&2" EXIT; [[ "$4" == default ]] || trap "echo caller-term >&2; exit 143" TERM
+    provision::dex_register_client "$2" "$2" "$3"
+    : tracing-is-back' _ "$REPO" "$1" "$2" "${3:-}" >"$WORK/reg.out" 2>"$WORK/reg.err" </dev/null
+}
+for c in "argocd $URI" "argocd $NEW" "bare $BARE/other" "app $NEW"; do
+  id=${c% *} uri=${c#* } name="${c%% *} ${c##*/}"; fresh "trace-$id-${uri##*/}"
+  [[ "$id" == app ]] || printf stored-in-k8s >"$STUB_STATE/secrets/dex-client-$id"
+  newtmp; (traced "$id" "$uri") || true
+  check "$name: returns a secret" test -n "$(out)"
+  check "$name: none in the bash -x output" clean "$WORK/reg.err"
+  check "$name: none in an argument" clean "$STUB_LOG"
+  check "$name: no file left" nofiles
+  check "$name: tracing is on again, the caller's EXIT trap runs" \
+    bash -c 'grep -q "^+ : tracing-is-back" "$1" && grep -qx caller-exit "$1"' _ "$WORK/reg.err"
+done
+for kind in Secret ConfigMap; do
+  fresh "left-$kind"; newtmp; (STUB_APPLY_FAIL=$kind traced app "$NEW") || true
+  check "$kind rejected: no file left" nofiles
+  check "$kind rejected: none in the bash -x output" clean "$WORK/reg.err"
+  for how in default caller; do
+    fresh "term-$kind-$how"; newtmp
+    (STUB_APPLY_HANG=$kind traced app "$NEW" "$how") & pid=$!
+    for _ in $(seq 100); do [[ ! -e "$STUB_STATE/hanging" ]] || break; sleep 0.1; done
+    kill -TERM "$pid" 2>/dev/null || true; rc=0; wait "$pid" 2>/dev/null || rc=$?
+    check "SIGTERM during the $kind apply ($how trap): ends with 143" test "$rc" = 143
+    [[ "$how" == default ]] || check "SIGTERM during the $kind apply: the caller's trap runs" grep -qx caller-term "$WORK/reg.err"
+    check "SIGTERM during the $kind apply ($how trap): no file left" nofiles
+  done
+done
+
+echo
 echo "== 2. argocd.sh against stubs"
 fresh full; argocd full
 check "runs while old pods are still listed" test "$(cat "$WORK/full.rc")" = 0
@@ -87,6 +218,25 @@ check "validation passed" grep -q "All validations passed" "$WORK/full.out"
 fresh stuck; STUB_ROLLOUT_FAIL=argocd-server argocd stuck
 check "a server rollout that never finishes: exits non-zero and says so" \
   bash -c '[[ "$1" != 0 ]] && grep -q "Argo CD server not ready" "$2"' _ "$(cat "$WORK/stuck.rc")" "$WORK/stuck.out"
+fresh noserver; STUB_NO_REPLICAS=argocd-server argocd noserver
+check "a server with zero replicas: exits non-zero and says so" \
+  bash -c '[[ "$1" != 0 ]] && grep -q "Argo CD server not ready" "$2"' _ "$(cat "$WORK/noserver.rc")" "$WORK/noserver.out"
+for kind in Secret ConfigMap; do
+  fresh "full-$kind"; STUB_APPLY_FAIL=$kind argocd "full-$kind"
+  check "the Dex client's $kind is rejected: exits non-zero before Argo CD is touched" bash -c \
+    '[[ "$1" != 0 ]] && ! grep -q "validations passed" "$2" && ! grep -q "upgrade --install" "$3"' _ "$(cat "$WORK/full-$kind.rc")" "$WORK/full-$kind.out" "$STUB_LOG"
+done
+for v in other ""; do
+  fresh "oidc-${v:-none}"; STUB_ARGOCD_OIDC=$v argocd "oidc-${v:-none}"
+  check "argocd-secret has '$v', Dex another secret: exits non-zero" bash -c \
+    '[[ "$1" != 0 ]] && ! grep -q "validations passed" "$2"' _ "$(cat "$WORK/oidc-${v:-none}.rc")" "$WORK/oidc-${v:-none}.out"
+done
+fresh xtrace; bash -x "$REPO/tools/k3s/argocd.sh" fake >"$WORK/xtrace.out" 2>&1 </dev/null || true
+check "bash -x: runs to the end, without the client secret in the output" bash -c \
+  'grep -q "All validations passed" "$1" && ! grep -qF -e secret-in-dex -e "$2" "$1"' _ "$WORK/xtrace.out" "$(printf secret-in-dex | base64)"
+fresh nodexpod; STUB_NO_REPLICAS=dex argocd nodexpod
+check "Dex with zero replicas: not reported ready" \
+  bash -c '! grep -q "Dex is running and ready" "$1" && grep -q "Dex is deployed but not ready" "$1"' _ "$WORK/nodexpod.out"
 fresh nodex; STUB_ROLLOUT_FAIL=dex argocd nodex
 check "Dex not ready: a warning, the run goes on" \
   bash -c '[[ "$1" == 0 ]] && grep -q "Dex is deployed but not ready" "$2"' _ "$(cat "$WORK/nodex.rc")" "$WORK/nodex.out"
@@ -127,6 +277,18 @@ pods() { # pods <Ready statuses>: the count line validate_deployment prints for 
 check "none ready: one number, not two lines" grep -q "pods ready: 0/2$" <<<"$(pods "False False")"
 check "no pods: 0/0 is not ready" grep -q "✗ cert-manager pods ready: 0/0$" <<<"$(pods "")"
 check "all ready" grep -q "✓ cert-manager pods ready: 2/2$" <<<"$(pods "True True")"
+dexready() { # dexready <available replicas> [rollout exit code]: what validate_deployment says of Dex
+  AVAILABLE=$1 ROLLOUT=${2:-0} bash -euo pipefail -c '
+    source "$1"
+    info() { echo "$*"; }; warn() { echo "$*"; }; log() { :; }
+    kubectl() { case "$*" in *"rollout status"*) return "$ROLLOUT" ;; *availableReplicas*) printf %s "$AVAILABLE" ;; esac; }
+    source "$2"
+    NAMESPACE_SSO=sso SKIP_CERT_MANAGER=true SKIP_DEX=false SKIP_POMERIUM=true
+    validate_deployment' _ "$REPO/tools/provision-common.sh" "$WORK/validate.sh" 2>&1 | grep -E "Dex (is|not) ready"
+}
+check "Dex with one replica: ready" grep -q "✓ Dex is ready" <<<"$(dexready 1)"
+for n in "" 0; do check "Dex with zero replicas ('$n'): not ready" grep -q "✗ Dex not ready" <<<"$(dexready "$n")"; done
+check "Dex in a rollout that does not finish: not ready" grep -q "✗ Dex not ready" <<<"$(dexready 1 1)"
 
 echo
 if (( fails )); then echo "$fails check(s) failed" >&2; exit 1; fi
