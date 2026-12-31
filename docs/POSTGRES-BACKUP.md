@@ -87,8 +87,9 @@ in-tree `spec.backup.barmanObjectStore`, the script says so. Follow the plugin's
 must never run at once.
 
 If the plugin is not installed yet and the operator is older than 1.30, the script stops with an error.
-A plugin that is already there is left alone, with a warning about the older operator. In both cases
-upgrade the operator first (see the `CNPG_VERSION` note in postgres.sh).
+A plugin that is already there is left alone; the script then warns about the older operator, but not
+with `--skip-operator`. In both cases upgrade the operator first (see the `CNPG_VERSION` note in
+postgres.sh).
 
 ## Checking that it works
 
