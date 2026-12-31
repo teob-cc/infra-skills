@@ -650,25 +650,33 @@ ensure_grafana_admin_login() {
 # and the sidecar's folder (shared) are not touched. A failed delete never blocks Grafana.
 # A provider folder that is a link, or whose name leads elsewhere, is skipped: the script enters
 # each folder, compares where it is with where it should be, and deletes by plain file name there.
-# Returns 1, after a warning, when the list of dashboards cannot be read whole, or when a name has
-# other characters than letters, digits, '.', '_' and '-' (the lists below are split on spaces).
+# Returns 1, after a warning, when the list of dashboards cannot be read whole, when it has another
+# number of names than the values have dashboards, when a name has other characters than letters,
+# digits, '.', '_' and '-' (the lists below are split on spaces), or when Helm could read it as
+# something else than a string: for YAML 1.1 the key on is true, and the file is true.json.
 # What it printed must not be used then: a container with part of the list deletes the rest.
 grafana_prune_init_container() {
-  local values_file="$1" json lists dirs keep
+  local values_file="$1" json lists dirs keep count
   json=$(yq eval -o=json -I=0 '.dashboards' "$values_file") || {
     warn "Could not read the dashboards in the Grafana values"
     return 1
   }
   # One line, "<folders>|<files>". \A and \z: with ^ and $ a name could end in a line break.
   lists=$(printf '%s\n' "$json" | jq -er '
-    def plain: test("\\A[A-Za-z0-9_-][A-Za-z0-9._-]*\\z");
+    def plain: test("\\A[A-Za-z_][A-Za-z0-9._-]*\\z") and (test("\\A(y|yes|n|no|on|off|true|false|null)\\z"; "i") | not);
     (. // {}) | to_entries
     | if all(.[]; (.key | plain) and all(.value | keys[]; plain)) then . else error("a name is not plain") end
     | (map(.key) | join(" ")) + "|" + (map(.key as $p | .value | keys[] | $p + "/" + . + ".json") | join(" "))') || {
-    warn "A dashboard or provider name in the Grafana values has a character other than letters, digits, '.', '_' and '-', or the list is malformed"
+    warn "A dashboard or provider name in the Grafana values does not start with a letter or '_', has a character other than letters, digits, '.', '_' and '-', or is a YAML word such as on or no; or the list is malformed"
     return 1
   }
   dirs="${lists%%|*}" keep="${lists#*|}"
+  # Counted in the file itself, not in what was read from it above.
+  count=$(yq eval '[.dashboards[] | keys | .[]] | length' "$values_file") || count=unknown
+  if [[ "$(wc -w <<< "$keep" | tr -d ' ')" != "$count" ]]; then
+    warn "The list of dashboards is not complete (the Grafana values have ${count})"
+    return 1
+  fi
   # No list = nothing to compare with: never render a container that would delete every file.
   if [[ -z "$dirs" || -z "$keep" ]]; then
     warn "No dashboards in the Grafana values; old dashboard files are not cleaned up"
