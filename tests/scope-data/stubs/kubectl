@@ -7,7 +7,8 @@
 #   config current-context        STUB_CONTEXT (default fake)
 #   get ns <name>                 found, unless <name> is in STUB_MISSING_NS (space-separated)
 #   get deploy ...                NotFound (so both scripts install their operator), found
-#                                 when STUB_DEPLOYS_FOUND=1
+#                                 when STUB_DEPLOYS_FOUND=1; nothing with --ignore-not-found
+#   get crd scyllaclusters...     as get deploy
 #   ... .status.clusterId jsonpath  STUB_CLUSTER_ID (default empty)
 #   get pods ... Ready jsonpath   STUB_READY_PODS lines "True" (default 3)
 #   ... readyMembers jsonpath     STUB_READY_MEMBERS (default 3)
@@ -94,8 +95,15 @@ case "$args" in
     for a in "$@"; do [[ "$prev" == "ns" || "$prev" == "namespace" ]] && target="$a"; prev="$a"; done
     for m in ${STUB_MISSING_NS:-}; do [[ "$m" == "$target" ]] && exit 1; done
     exit 0 ;;
-  *" get deploy "*)
-    [[ "${STUB_DEPLOYS_FOUND:-}" == 1 ]] && exit 0
+  *" get deploy "*|*" get crd scyllaclusters."*)
+    if [[ "${STUB_DEPLOYS_FOUND:-}" == 1 ]]; then
+      case "$args" in
+        *" get crd "*) echo customresourcedefinition.apiextensions.k8s.io/scyllaclusters.scylla.scylladb.com ;;
+        *) sed 's/.* get deploy \([^ ]*\).*/deployment.apps\/\1/' <<<"$args" ;;
+      esac
+      exit 0
+    fi
+    [[ "$args" == *" --ignore-not-found "* ]] && exit 0
     echo "Error from server (NotFound): deployments.apps not found" >&2; exit 1 ;;
   *" get pods "*jsonpath*Ready*)
     for ((i = 0; i < ${STUB_READY_PODS:-3}; i++)); do echo True; done; exit 0 ;;
@@ -106,7 +114,7 @@ case "$args" in
   *jsonpath*.data.password*) printf 'stub-password' | base64; exit 0 ;;
   *" get secret "*" -o json "*)
     jq -n --arg p "$(printf 'stub-password' | base64)" --arg j "$(printf 'stub-jaas' | base64)" \
-      '{data: {password: $p, "sasl.jaas.config": $j}}'; exit 0 ;;
+      '{kind: "Secret", data: {password: $p, "sasl.jaas.config": $j}}'; exit 0 ;;
   *" -o json "*) echo '{"items":[]}'; exit 0 ;;
   *" exec "*) [[ "$args" == *" -i "* ]] && cat >/dev/null; exit 0 ;;
 esac

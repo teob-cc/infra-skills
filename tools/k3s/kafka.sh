@@ -799,6 +799,12 @@ install_operator() {
     info "✓ Force cleanup completed"
   fi
 
+  # What is installed, before the first change: a failed read must not lead to an upgrade.
+  local installed operator
+  installed=$(provision::read_helm_release "$STRIMZI_OPERATOR_NAMESPACE" strimzi-cluster-operator chart) || exit 1
+  operator=$(provision::read_live "Deployment ${STRIMZI_OPERATOR_NAMESPACE}/strimzi-cluster-operator" \
+    -n "$STRIMZI_OPERATOR_NAMESPACE" get deploy strimzi-cluster-operator -o name) || exit 1
+
   kubectl get ns "$NAMESPACE_KAFKA" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_KAFKA"
 
   # The watched namespaces must exist before the chart puts its RoleBindings in them.
@@ -819,11 +825,7 @@ install_operator() {
     kubectl apply --server-side --force-conflicts --field-manager=infra-skills-strimzi-crds -f - >/dev/null
   info "✓ CRDs applied"
 
-  local installed=""
-  installed=$(helm list -n "$STRIMZI_OPERATOR_NAMESPACE" -o json 2>/dev/null | \
-    jq -r '.[] | select(.name=="strimzi-cluster-operator") | .chart' || true)
-  if [[ "$installed" == "strimzi-kafka-operator-${STRIMZI_VERSION}" && "$current_list" == "$watch_list" ]] && \
-     kubectl -n "$STRIMZI_OPERATOR_NAMESPACE" get deploy strimzi-cluster-operator >/dev/null 2>&1; then
+  if [[ "$installed" == "strimzi-kafka-operator-${STRIMZI_VERSION}" && "$current_list" == "$watch_list" && -n "$operator" ]]; then
     info "Strimzi operator ${STRIMZI_VERSION} already installed"
     return 0
   fi

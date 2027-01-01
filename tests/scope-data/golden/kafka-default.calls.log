@@ -1,8 +1,9 @@
 kubectl config current-context
+helm list -n kafka --deployed --failed --pending --uninstalling --superseded --max 0 -o json
+kubectl -n kafka get deploy strimzi-cluster-operator -o name --ignore-not-found
 kubectl get ns kafka
-kubectl apply --server-side --force-conflicts --field-manager=infra-skills-strimzi-crds -f -
 helm show crds oci://quay.io/strimzi-helm/strimzi-kafka-operator --version 1.3.1
-helm list -n kafka -o json
+kubectl apply --server-side --force-conflicts --field-manager=infra-skills-strimzi-crds -f -
 helm upgrade --install strimzi-cluster-operator oci://quay.io/strimzi-helm/strimzi-kafka-operator --namespace kafka --version 1.3.1 --skip-crds --set resources.requests.cpu=100m --set resources.requests.memory=384Mi --set resources.limits.memory=384Mi --wait --timeout 5m
 kubectl get ns kafka
 kubectl -n kafka delete job kafka-storage-init --ignore-not-found=true
@@ -30,6 +31,8 @@ kubectl apply -f -
 kubectl -n sso get secret pomerium-config --ignore-not-found -o json
 kubectl -n sso apply -f -
 kubectl -n sso get deploy pomerium-proxy --ignore-not-found -o name
+kubectl -n sso get deploy pomerium --ignore-not-found -o name
+kubectl -n sso annotate secret pomerium-config infra-skills/restart-pending-
 kubectl get ns observability
 kubectl apply -f -
 kubectl -n observability create configmap grafana-dashboard-kafka-journal --from-file=kafka-journal.json=kafka-journal-dashboard.json --dry-run=client -o yaml

@@ -103,9 +103,17 @@ stopped() { # <run> <text>: non-zero exit, <text> in stderr, nothing applied, cr
     ! grep -qE '^kubectl .*( create | delete | exec | patch | annotate )|^helm (upgrade|install|uninstall)' "$WORK/$1.calls"
 }
 
-# same_calls <log> <golden>: the same calls, each as often. Not their order: `helm show crds | kubectl
-# apply` logs both ends of a pipe, and either may come first.
-same_calls() { cmp -s <(LC_ALL=C sort "$1") <(LC_ALL=C sort "$2"); }
+# same_calls <log> <golden>: the same calls in the same order, but for the two ends of a pipe into
+# `kubectl apply -f -` (helm show crds, kubectl create --dry-run=client), which both log and of which
+# either may come first: in a row of such calls the writing ends are put before the reading ones.
+ordered() {
+  awk '
+    / --dry-run=client / || /^helm show crds / { from = from $0 "\n"; next }
+    /^kubectl .*apply .*-f -$/ { to = to $0 "\n"; next }
+    { printf "%s%s", from, to; from = to = ""; print }
+    END { printf "%s%s", from, to }' "$1"
+}
+same_calls() { cmp -s <(ordered "$1") <(ordered "$2"); }
 differ() { ! same_calls "$1" "$2"; }
 
 # --- 1. defaults unchanged ---------------------------------------------------------------------
@@ -130,7 +138,16 @@ for r in kafka-default kafka-credentials scylla-default; do
     same_calls "$WORK/$r.calls" "$HERE/golden/$r.calls.log"
 done
 G="$HERE/golden/kafka-default.calls.log"
-sed '1!G;h;$!d' "$G" >"$WORK/reversed"; check "calls: another order is the same" same_calls "$WORK/reversed" "$G"
+# swapped <log> <ERE>: the first line that matches it and the line after it change places
+swapped() { awk -v re="$2" 'h != "" { print; print h; h = ""; done = 1; next } !done && $0 ~ re { h = $0; next } { print }' "$1"; }
+ends='^(helm show crds |kubectl apply .*strimzi-crds )'
+swapped "$G" "$ends" >"$WORK/pipe"
+check "calls: the ends of helm show crds | kubectl apply in the other order are the same" \
+  bash -c '! cmp -s "$1" "$2"' _ "$WORK/pipe" "$G"
+check "calls: ... and the comparison takes them as the same" same_calls "$WORK/pipe" "$G"
+swapped "$G" '^kubectl -n kafka delete job ' >"$WORK/kafka-order"; check "calls: another order is noticed (Kafka)" differ "$WORK/kafka-order" "$G"
+sed '1!G;h;$!d' "$HERE/golden/scylla-default.calls.log" >"$WORK/scylla-order"
+check "calls: another order is noticed (Scylla)" differ "$WORK/scylla-order" "$HERE/golden/scylla-default.calls.log"
 sed 1d "$G" >"$WORK/missing"; check "calls: a missing one is noticed" differ "$WORK/missing" "$G"
 sed p "$G" >"$WORK/twice"; check "calls: one more of each is noticed" differ "$WORK/twice" "$G"
 sed '1s/$/ --more/' "$G" >"$WORK/changed"; check "calls: a changed one is noticed" differ "$WORK/changed" "$G"
@@ -186,7 +203,7 @@ check "operator: missing namespaces strimzi-operator and scope-b are created, sc
 check "operator: one release in strimzi-operator watching scope-a,scope-b" \
   called kafka-scope "helm upgrade --install strimzi-cluster-operator oci://quay.io/strimzi-helm/strimzi-kafka-operator --namespace strimzi-operator --version 1.3.1 --skip-crds --set resources.requests.cpu=100m --set resources.requests.memory=384Mi --set resources.limits.memory=384Mi --set watchNamespaces={scope-a,scope-b} --wait --timeout 5m"
 check "operator: CRDs still applied server-side" called kafka-scope "kubectl apply --server-side --force-conflicts --field-manager=infra-skills-strimzi-crds -f -"
-STRIMZI_RELEASE='[{"name":"strimzi-cluster-operator","status":"deployed","chart":"strimzi-kafka-operator-1.3.1"}]'
+STRIMZI_RELEASE='[{"name":"strimzi-cluster-operator","namespace":"strimzi-operator","status":"deployed","chart":"strimzi-kafka-operator-1.3.1"}]'
 run kafka-union "$KAFKA_SCRIPT" "${SCOPE_KAFKA[@]}" STUB_HELM_LIST="$STRIMZI_RELEASE" STUB_HELM_VALUES='{"watchNamespaces":["scope-c","strimzi-operator"]}' -- --skip-console
 check "operator: the release's current list is kept (scope-c), its own namespace left out" \
   called kafka-union "--set watchNamespaces={scope-a,scope-b,scope-c} --wait"
@@ -292,6 +309,17 @@ for how in timeout forbidden; do
   run "$n-list" "$K" "${SCOPE_KAFKA[@]}" STUB_HELM_LIST=$how -- --skip-console
   check "operator: the releases cannot be read ($how) -> no upgrade with a shorter watch list" \
     bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read the Helm releases in strimzi-operator" "$1.err" && ! grep -q "^helm upgrade" "$1.calls"' _ "$WORK/$n-list"
+  run "$n-list-default" "$K" STUB_HELM_LIST=$how -- --skip-console
+  check "operator, default mode: the releases cannot be read ($how) -> no CRD is applied, no upgrade" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read the Helm releases in" "$1.err" && ! grep -qE "^helm upgrade|^kubectl .*(apply|create)" "$1.calls"' _ "$WORK/$n-list-default"
+  run "$n-strimzi" "$K" STUB_READ="get deploy strimzi-cluster-operator" STUB_READ_IS=$how -- --skip-console
+  check "operator: its Deployment cannot be read ($how) -> no CRD is applied, no upgrade" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -q "Could not read .*strimzi-cluster-operator" "$1.err" && ! grep -qE "^helm upgrade|^kubectl .*(apply|create)" "$1.calls"' _ "$WORK/$n-strimzi"
+  for r in "get crd scyllaclusters.scylla.scylladb.com" "get deploy scylla-operator"; do
+    run "$n-scylla-operator" "$SCYLLA_SCRIPT" STUB_DEPLOYS_FOUND=1 STUB_READ="$r" STUB_READ_IS=$how -- --skip-console
+    check "scylla operator: ${r#get } cannot be read ($how) -> no upgrade" \
+      bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -q "Could not read .*${2##* }" "$1.err" && ! grep -q "^helm upgrade" "$1.calls"' _ "$WORK/$n-scylla-operator" "$r"
+  done
   run "$n-values" "$K" "${SCOPE_KAFKA[@]}" STUB_HELM_LIST="$STRIMZI_RELEASE" STUB_HELM_VALUES=$how -- --skip-console
   check "operator: the release's values cannot be read ($how) -> no upgrade with a shorter watch list" \
     bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read the values of the Strimzi release" "$1.err" && ! grep -q "^helm upgrade" "$1.calls"' _ "$WORK/$n-values"
