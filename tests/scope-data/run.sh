@@ -330,6 +330,19 @@ for how in timeout forbidden; do
   check "scylla: the superuser's Secret cannot be read ($how) -> the password is not changed" \
     bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read Secret scylla/scylla-superuser" "$1.err" && ! grep -qF "ALTER ROLE" "$1.calls"' _ "$WORK/$n-superuser"
 done
+n=0
+for v in '{"watchNamespaces":"scope-c"}' '{"watchNamespaces":{"scope-c":true}}' '{"watchNamespaces":false}' '{"watchNamespaces":[1]}' '[]' '"text"' '{} {}' 'no JSON'; do
+  n=$((n + 1))
+  run "watch-odd-$n" "$K" "${SCOPE_KAFKA[@]}" STUB_HELM_LIST="$STRIMZI_RELEASE" STUB_HELM_VALUES="$v" -- --skip-console
+  check "operator: the release's values are $v -> no upgrade with a shorter watch list" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read the values of the Strimzi release" "$1.err" && ! grep -q "^helm upgrade" "$1.calls"' _ "$WORK/watch-odd-$n"
+done
+for v in null '{}' '{"watchNamespaces":null}' '{"watchNamespaces":[]}'; do
+  n=$((n + 1))
+  run "watch-none-$n" "$K" "${SCOPE_KAFKA[@]}" STUB_HELM_LIST="$STRIMZI_RELEASE" STUB_HELM_VALUES="$v" -- --skip-console
+  check "operator: the release's values are $v -> no other namespaces, the upgrade goes on" \
+    bash -c '[[ "$(cat "$1.rc")" == 0 ]] && grep -q "^helm upgrade" "$1.calls"' _ "$WORK/watch-none-$n"
+done
 run read-none "$K" STUB_READ="get kafka.kafka.strimzi.io kafka " STUB_READ_IS=absent STUB_RECORDED_ID=old -- --skip-operator --skip-console
 check "no Kafka CR, an ID is recorded -> the run restores that ID" grep -qF "gives old: applying it paused to restore the ID" "$WORK/read-none.out"
 run read-found "$K" STUB_CLUSTER_ID=live STUB_RECORDED_ID=live -- --skip-operator --skip-console

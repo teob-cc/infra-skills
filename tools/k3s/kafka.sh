@@ -748,12 +748,16 @@ strimzi_current_watch_list() {
   local release values
   release=$(provision::read_helm_release "$STRIMZI_OPERATOR_NAMESPACE" strimzi-cluster-operator) || return 1
   [[ -n "$release" ]] || return 0
-  values=$(helm get values strimzi-cluster-operator -n "$STRIMZI_OPERATOR_NAMESPACE" -o json) || {
-    err "Could not read the values of the Strimzi release in ${STRIMZI_OPERATOR_NAMESPACE} (Helm's error is above);"
+  # null: a release without values of its own. Anything but a list of names is no answer either.
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+  values=$(helm get values strimzi-cluster-operator -n "$STRIMZI_OPERATOR_NAMESPACE" -o json) &&
+    values=$(jq -rs 'if length == 1 and (.[0] | type == "null" or type == "object") then .[0].watchNamespaces else error("no values") end
+      | if . == null then empty elif type == "array" and all(.[]; type == "string") then .[] else error("no list") end' <<<"$values") || {
+    err "Could not read the values of the Strimzi release in ${STRIMZI_OPERATOR_NAMESPACE} (the error is above);"
     err "stopping before an upgrade that could drop a namespace from its watch list"
     return 1
   }
-  jq -r '(.watchNamespaces // []) | if type == "array" then .[] else empty end' <<<"$values" | sort -u
+  [[ -z "$values" ]] || sort -u <<<"$values"
 }
 
 # strimzi_watch_list <current list>: the list the release should carry, the current list plus
