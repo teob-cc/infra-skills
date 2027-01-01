@@ -65,6 +65,7 @@ fi
 # Parse optional flags
 BOOTSTRAP_MODE=false
 CUSTOM_RUNNER_IMAGE=false
+KEPT_RUNNER_IMAGE="" KEPT_RUNNER_PULL_POLICY="" # of the runners that are there, when Harbor gives no answer
 ALLOW_RUNNER_REPO_REMOVAL=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -221,6 +222,142 @@ validate_prerequisites() {
 }
 
 validate_prerequisites
+
+# ============================================================================
+# Phase 0b: Detect Custom Runner Image
+# ============================================================================
+# Before anything is changed: it only reads, and it stops the run when nobody can say which image new
+# runners get.
+
+detect_custom_runner_image() {
+  log "=== Phase 0b: Detect Custom Runner Image ==="
+
+  # Skip detection in bootstrap mode
+  if [[ "$BOOTSTRAP_MODE" == "true" ]]; then
+    info "Bootstrap mode: Skipping custom runner image detection"
+    return 0
+  fi
+
+  # If --custom-runner was explicitly passed, skip auto-detection
+  # (We check if CUSTOM_RUNNER_IMAGE was set to true before this function runs)
+  # Actually, we can't distinguish, so we'll always check and update if needed
+
+  local harbor_host="harbor.${HOSTNAME}"
+  local custom_runner_image="${RUNNER_IMAGE_REF:-${harbor_host}/library/github-runner:latest}"
+  if [[ -n "${RUNNER_IMAGE_REF:-}" ]]; then
+    # A source-controlled digest is an explicit operator choice; never silently
+    # replace it with latest or a bootstrap image during subsequent provisioning.
+    if [[ ! "$RUNNER_IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]]; then
+      provision::error "RUNNER_IMAGE_REF must be pinned by sha256 digest"
+      return 1
+    fi
+    CUSTOM_RUNNER_IMAGE=true
+    return 0
+  fi
+
+  info "Checking if custom runner image exists in Harbor..."
+
+  # Check if Harbor credentials are available
+  # (a failed read stops the run: without the detection the vanilla image replaces the custom one)
+  local live_robot
+  live_robot=$(provision::read_live "Secret harbor/harbor-robot-runner" \
+    -n harbor get secret harbor-robot-runner -o name) || exit 1
+  if [[ -z "$live_robot" ]]; then
+    info "  Harbor credentials not found, skipping custom runner image detection"
+    return 0
+  fi
+
+  # The image the runners have now and its pull policy, empty without a runner deployment. Before the first
+  # installation of ARC (Phase 2) there is no CRD, and the API server does not know the kind.
+  local arc_crd live_runners="" current_image="" current_policy="" answer image_state
+  arc_crd=$(provision::read_live "CRD runnerdeployments.actions.summerwind.dev" \
+    get crd runnerdeployments.actions.summerwind.dev -o name) || exit 1
+  if [[ -n "$arc_crd" ]]; then
+    live_runners=$(provision::read_live "RunnerDeployment ${NAMESPACE_RUNNER}/${ENV_NAME}-runners" -n "$NAMESPACE_RUNNER" \
+      get runnerdeployment "${ENV_NAME}-runners" -o jsonpath='{.spec.template.spec.image} {.spec.template.spec.imagePullPolicy}') || exit 1
+    read -r current_image current_policy <<<"$live_runners"
+  fi
+  answer=$(provision::without_xtrace runner_image_in_harbor "$harbor_host") || exit 1
+  image_state=${answer%% *}
+
+  if [[ "$image_state" == found ]]; then
+    info "  ✓ Custom runner image found in Harbor: ${custom_runner_image}"
+    if [[ -z "$current_image" ]]; then
+      info "  ✓ Custom runner image found but no runner deployment exists"
+      info "  Will create deployment with custom runner image"
+      CUSTOM_RUNNER_IMAGE=true
+    elif [[ "$current_image" == summerwind/actions-runner* ]]; then
+      warn "  ⚠ Runner deployment exists but is using vanilla image"
+      warn "  Current image: ${current_image}"
+      warn "  Custom image available: ${custom_runner_image}"
+      warn "  Auto-correcting: Will update deployment to use custom runner image"
+      CUSTOM_RUNNER_IMAGE=true
+    elif [[ "$current_image" == "${custom_runner_image}" ]]; then
+      info "  ✓ Runner deployment already using custom runner image"
+      # Ensure flag is set if not already
+      CUSTOM_RUNNER_IMAGE=true
+    else
+      info "  ℹ Runner deployment using image: ${current_image}"
+      info "  Custom runner image available but not being used"
+      if [[ "$CUSTOM_RUNNER_IMAGE" != "true" ]]; then
+        info "  To switch to custom image, run: $0 ${ENV_NAME} --custom-runner"
+      fi
+    fi
+  elif [[ "$image_state" == unknown && "$CUSTOM_RUNNER_IMAGE" != "true" ]]; then
+    # No answer about the image. Runners that are there keep the one they have; new ones would get a guess.
+    warn "  Harbor did not say whether ${custom_runner_image} exists (${answer#* })"
+    if [[ "$current_image" == "$custom_runner_image" ]]; then
+      warn "  The runners use it already, so they keep it"
+      CUSTOM_RUNNER_IMAGE=true
+    elif [[ -n "$current_image" ]]; then
+      warn "  The runners keep the image they have: ${current_image}"
+      KEPT_RUNNER_IMAGE=$current_image KEPT_RUNNER_PULL_POLICY=$current_policy
+    else
+      err "Harbor (${harbor_host}) did not say whether the custom runner image exists, and there is no RunnerDeployment"
+      err "  ${NAMESPACE_RUNNER}/${ENV_NAME}-runners whose image could be kept. Nothing was changed. Either"
+      err "  run this again when Harbor answers, or pass --custom-runner to use ${custom_runner_image} without its answer"
+      exit 1
+    fi
+  else
+    if [[ "$image_state" == unknown ]]; then
+      info "  Harbor did not say whether ${custom_runner_image} exists (${answer#* })"
+    else
+      info "  Custom runner image not found in Harbor: ${custom_runner_image}"
+    fi
+    if [[ "$CUSTOM_RUNNER_IMAGE" == "true" ]]; then
+      warn "  ⚠ --custom-runner flag was set but the custom image was not confirmed in Harbor"
+      warn "  Will attempt to use custom image anyway (may fail if image doesn't exist)"
+    else
+      info "  Will use vanilla runner image (summerwind/actions-runner:v2.336.0-ubuntu-24.04)"
+      info "  To build custom runner image, run:"
+      info "    gh workflow run build-runner-image.yml -f environment=${ENV_NAME}"
+    fi
+  fi
+}
+
+# Whether Harbor has the runner image: "found", "absent" or "unknown", then what it answered. Through its
+# API (works from any machine, unlike docker pull). Harbor returns HTTP 200 with an empty JSON array for a
+# repository that does not exist (observed on a fresh registry), so the status code alone is a false
+# positive: require at least one artifact in the response body. A body that is no list of artifacts is no answer.
+# The caller keeps xtrace off.
+runner_image_in_harbor() { # HARBOR_HOST
+  local robot user pass answer code
+  robot=$(provision::_read_secret harbor harbor-robot-runner username password) || return 1
+  user=$(printf '%s' "$robot" | jq -r .username) && pass=$(printf '%s' "$robot" | jq -r .password) || return 1
+  answer=$(curl -sS --max-time 20 -w '\n%{http_code}' -K <(provision::curl_user_cfg "$user" "$pass") \
+    "https://$1/api/v2.0/projects/library/repositories/github-runner/artifacts?page_size=1" 2>/dev/null) || answer=$'\n000'
+  code=${answer##*$'\n'}
+  case "$code" in
+    200) printf '%s' "${answer%$'\n'*}" | jq -rs 'if length != 1 or (.[0] | type) != "array" then error("no list")
+           elif .[0] == [] then "absent HTTP 200"
+           elif all(.[0][]; type == "object" and (.digest | type == "string" and . != "")) then "found HTTP 200"
+           else error("no artifacts") end' 2>/dev/null || echo "unknown HTTP 200, without a list of artifacts" ;;
+    404) echo "absent HTTP 404" ;;
+    *) echo "unknown HTTP ${code}" ;;
+  esac
+}
+
+detect_custom_runner_image
 
 # ============================================================================
 # Phase 1: GitHub Credentials
@@ -667,126 +804,6 @@ else
 fi
 
 # ============================================================================
-# Phase 2d: Detect Custom Runner Image
-# ============================================================================
-
-detect_custom_runner_image() {
-  log "=== Phase 2d: Detect Custom Runner Image ==="
-  
-  # Skip detection in bootstrap mode
-  if [[ "$BOOTSTRAP_MODE" == "true" ]]; then
-    info "Bootstrap mode: Skipping custom runner image detection"
-    return 0
-  fi
-  
-  # If --custom-runner was explicitly passed, skip auto-detection
-  # (We check if CUSTOM_RUNNER_IMAGE was set to true before this function runs)
-  # Actually, we can't distinguish, so we'll always check and update if needed
-  
-  local harbor_host="harbor.${HOSTNAME}"
-  local custom_runner_image="${RUNNER_IMAGE_REF:-${harbor_host}/library/github-runner:latest}"
-  if [[ -n "${RUNNER_IMAGE_REF:-}" ]]; then
-    # A source-controlled digest is an explicit operator choice; never silently
-    # replace it with latest or a bootstrap image during subsequent provisioning.
-    if [[ ! "$RUNNER_IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]]; then
-      provision::error "RUNNER_IMAGE_REF must be pinned by sha256 digest"
-      return 1
-    fi
-    CUSTOM_RUNNER_IMAGE=true
-    return 0
-  fi
-  
-  info "Checking if custom runner image exists in Harbor..."
-  
-  # Check if Harbor credentials are available
-  # (a failed read stops the run: without the detection the vanilla image replaces the custom one)
-  local live_robot
-  live_robot=$(provision::read_live "Secret harbor/harbor-robot-runner" \
-    -n harbor get secret harbor-robot-runner -o name) || exit 1
-  if [[ -z "$live_robot" ]]; then
-    info "  Harbor credentials not found, skipping custom runner image detection"
-    return 0
-  fi
-  
-  # The image the runners have now, empty without a runner deployment (ARC's CRD is there: Phase 2a).
-  local current_image answer image_state
-  current_image=$(provision::read_live "RunnerDeployment ${NAMESPACE_RUNNER}/${ENV_NAME}-runners" -n "$NAMESPACE_RUNNER" \
-    get runnerdeployment "${ENV_NAME}-runners" -o jsonpath='{.spec.template.spec.image}') || exit 1
-  answer=$(provision::without_xtrace runner_image_in_harbor "$harbor_host") || exit 1
-  image_state=${answer%% *}
-  
-  if [[ "$image_state" == found ]]; then
-    info "  ✓ Custom runner image found in Harbor: ${custom_runner_image}"
-    if [[ -z "$current_image" ]]; then
-      info "  ✓ Custom runner image found but no runner deployment exists"
-      info "  Will create deployment with custom runner image"
-      CUSTOM_RUNNER_IMAGE=true
-    elif [[ "$current_image" == summerwind/actions-runner* ]]; then
-      warn "  ⚠ Runner deployment exists but is using vanilla image"
-      warn "  Current image: ${current_image}"
-      warn "  Custom image available: ${custom_runner_image}"
-      warn "  Auto-correcting: Will update deployment to use custom runner image"
-      CUSTOM_RUNNER_IMAGE=true
-    elif [[ "$current_image" == "${custom_runner_image}" ]]; then
-      info "  ✓ Runner deployment already using custom runner image"
-      # Ensure flag is set if not already
-      CUSTOM_RUNNER_IMAGE=true
-    else
-      info "  ℹ Runner deployment using image: ${current_image}"
-      info "  Custom runner image available but not being used"
-      if [[ "$CUSTOM_RUNNER_IMAGE" != "true" ]]; then
-        info "  To switch to custom image, run: $0 ${ENV_NAME} --custom-runner"
-      fi
-    fi
-  elif [[ "$image_state" == unknown && "$CUSTOM_RUNNER_IMAGE" != "true" ]]; then
-    # No answer about the image. Runners that already use it keep it; the vanilla image would replace it.
-    warn "  Harbor did not say whether ${custom_runner_image} exists (${answer#* })"
-    if [[ "$current_image" == "$custom_runner_image" ]]; then
-      warn "  The runners use it already, so they keep it"
-      CUSTOM_RUNNER_IMAGE=true
-    else
-      warn "  Will use vanilla runner image; re-run when Harbor answers, or pass --custom-runner"
-    fi
-  else
-    if [[ "$image_state" == unknown ]]; then
-      info "  Harbor did not say whether ${custom_runner_image} exists (${answer#* })"
-    else
-      info "  Custom runner image not found in Harbor: ${custom_runner_image}"
-    fi
-    if [[ "$CUSTOM_RUNNER_IMAGE" == "true" ]]; then
-      warn "  ⚠ --custom-runner flag was set but the custom image was not confirmed in Harbor"
-      warn "  Will attempt to use custom image anyway (may fail if image doesn't exist)"
-    else
-      info "  Will use vanilla runner image (summerwind/actions-runner:v2.336.0-ubuntu-24.04)"
-      info "  To build custom runner image, run:"
-      info "    gh workflow run build-runner-image.yml -f environment=${ENV_NAME}"
-    fi
-  fi
-}
-
-# Whether Harbor has the runner image: "found", "absent" or "unknown", then what it answered. Through its
-# API (works from any machine, unlike docker pull). Harbor returns HTTP 200 with an empty JSON array for a
-# repository that does not exist (observed on a fresh registry), so the status code alone is a false
-# positive: require at least one artifact in the response body. A body that is no list is no answer.
-# The caller keeps xtrace off.
-runner_image_in_harbor() { # HARBOR_HOST
-  local robot user pass answer code
-  robot=$(provision::_read_secret harbor harbor-robot-runner username password) || return 1
-  user=$(printf '%s' "$robot" | jq -r .username) && pass=$(printf '%s' "$robot" | jq -r .password) || return 1
-  answer=$(curl -sS --max-time 20 -w '\n%{http_code}' -K <(provision::curl_user_cfg "$user" "$pass") \
-    "https://$1/api/v2.0/projects/library/repositories/github-runner/artifacts?page_size=1" 2>/dev/null) || answer=$'\n000'
-  code=${answer##*$'\n'}
-  case "$code" in
-    200) printf '%s' "${answer%$'\n'*}" | jq -rs 'if length != 1 or (.[0] | type) != "array" then error("no list")
-           elif .[0] == [] then "absent HTTP 200" else "found HTTP 200" end' 2>/dev/null || echo "unknown HTTP 200, without a list of artifacts" ;;
-    404) echo "absent HTTP 404" ;;
-    *) echo "unknown HTTP ${code}" ;;
-  esac
-}
-
-detect_custom_runner_image
-
-# ============================================================================
 # Phase 3: Runner Deployment
 # ============================================================================
 
@@ -1093,6 +1110,10 @@ ${docker_store_script}
     runner_image="${RUNNER_IMAGE_REF:-harbor.${HOSTNAME}/library/github-runner:latest}"
     image_pull_policy="Always"
     info "  Using custom runner image: ${runner_image}"
+  elif [[ -n "$KEPT_RUNNER_IMAGE" ]]; then
+    runner_image="$KEPT_RUNNER_IMAGE"
+    image_pull_policy="$KEPT_RUNNER_PULL_POLICY"
+    info "  Keeping the runner image: ${runner_image}"
   else
     # NOT -dind: its entrypoint starts a second dockerd in the runner container that unlinks the
     # sidecar's containerd.sock at boot (see the probe comment in the manifest below).
@@ -1526,6 +1547,8 @@ else
 fi
 if [[ "$CUSTOM_RUNNER_IMAGE" == "true" ]]; then
   info "  Runner image: ${RUNNER_IMAGE_REF:-harbor.${HOSTNAME}/library/github-runner:latest} (custom)"
+elif [[ -n "$KEPT_RUNNER_IMAGE" ]]; then
+  info "  Runner image: ${KEPT_RUNNER_IMAGE} (kept: Harbor gave no answer about the custom image)"
 else
   info "  Runner image: summerwind/actions-runner:v2.336.0-ubuntu-24.04 (vanilla)"
 fi

@@ -1296,7 +1296,7 @@ piece() { # <piece> [<the read under test: a part of its arguments>] [<what it p
       NS=minio NAMESPACE=gpu SECRET_NAME=gpu-token SUPERUSER_SECRET=scylla-superuser SCYLLA_POD=scylla-0 NODE_NAME=w1
       ENV_NAME=fake ENVS_ROOT="$WORK/envs" REPO_ROOT="$WORK/repo" HOSTNAME=example.com NEXUS_HOST=nexus.example.com GRAFANA_HOST=grafana.example.com
       DRY_RUN="${DRY_RUN:-false}" SKIP_SSO=false MODE=--ensure SECRET=mcp-grafana-token ns=observability ACCOUNT=mcp SOPS_FILE=/nonexistent
-      BOOTSTRAP_MODE=false CUSTOM_RUNNER_IMAGE=false EXPORT_ONLY="${EXPORT_ONLY:-false}" EXPORT_FAILED=false RULES_ONLY=false
+      BOOTSTRAP_MODE=false CUSTOM_RUNNER_IMAGE=false KEPT_RUNNER_IMAGE='' KEPT_RUNNER_PULL_POLICY='' EXPORT_ONLY="${EXPORT_ONLY:-false}" EXPORT_FAILED=false RULES_ONLY=false
       PROMETHEUS_EXPORT_ALLOWED_CIDRS="${CIDRS-10.0.0.0/8}" PROMETHEUS_EXPORT_HOST=prometheus.example.com GRAFANA_REMOTE_PROMETHEUS_SECRET=remote
       PROMETHEUS_EXPORT_SECRET=export PROMETHEUS_EXPORT_USER=u UCE_GRAFANA_PG_SECRET=uce UCE_PG_DATABASE=d UCE_PG_RO_ROLE=r UCE_PG_DATASOURCE_READY=''
       CLUSTER_ISSUER=letsencrypt INGRESS_CLASS=traefik
@@ -1335,6 +1335,7 @@ n=0
 # What is read; the piece; the read; what it prints; the run when it is not there; the run when it is.
 while IFS='|' read -r what file target out absent present; do
   n=$((n + 1))
+  HARBOR_SAYS=''; [[ "$file" != image.sh ]] || HARBOR_SAYS='[{"digest": "x"}]\n200'
   for STATE in fail forbidden; do
     got="$(piece "$file" "$target" "$out")"
     check "$what cannot be read ($STATE) -> the run stops and nothing is written" stops "$got" "${target##* }"
@@ -1362,9 +1363,10 @@ mcp-grafana's token|mcp.sh|get secret mcp-grafana-token|token|Token minted|nothi
 the runners' Nexus login|runner.sh|get secret nexus-credentials|secret/x|kind: RunnerDeployment|name: NEXUS_PASSWORD
 the runners' PostgreSQL login|runner.sh|get secret postgres-credentials|secret/x|kind: RunnerDeployment|name: POSTGRES_PASSWORD
 the bootstrap runners|runner.sh|get runnerdeployment fake-bootstrap-runners|found|kind: RunnerDeployment|delete runnerdeployment fake-bootstrap-runners
-the runners' Harbor login|image.sh|get secret harbor-robot-runner|$robot_json|custom=false|custom=false
+the runners' Harbor login|image.sh|get secret harbor-robot-runner|$robot_json|custom=false|custom=true
 EOF
 check "all 18 reads were tried" [ "$n" = 18 ]
+HARBOR_SAYS=''
 
 # The two Secrets that Alertmanager mounts: a placeholder only where there is none, never applied.
 for v in alertmanager-telegram:bot_token resend-api-key:api_key; do
@@ -1497,12 +1499,19 @@ got="$(GRAFANA_SAYS='' piece mcp.sh 'get secret mcp-grafana-token' "$MARK64")"
 check "Grafana gives no answer about the token -> stops, the token stays" \
   bash -c '[[ "$1" == *"mcp-grafana-token"*rc=1 ]] && ! grep -q "^WRITE" "$2"' _ "$got" "$CALLS"
 
-# Harbor gives no answer about the runner image: runners that use it keep it.
+# Harbor gives no answer about the runner image: runners that are there keep the one they have, and
+# without runners the run stops before it changes anything.
 STATE=present
 got="$(HARBOR_SAYS='\n503' piece image.sh 'get secret harbor-robot-runner' "$robot_json")"
-check "no answer from Harbor, no runners yet -> the vanilla image" went "$got" custom=false
+check "no answer from Harbor, no runners yet -> stops, with the two ways on" no_image "$got"
+for c in fail forbidden; do
+  sed "s/^detect_custom_runner_image;/eval \"base_\$(declare -f kubectl)\"; kubectl() { case \" \$* \" in *\" get crd \"*) answer $c '' \"\$@\" ;; *) base_kubectl \"\$@\" ;; esac; }; &/" \
+    "$WORK/image.sh" > "$WORK/image-crd.sh"
+  got="$(HARBOR_SAYS='[]\n200' piece image-crd.sh 'get secret harbor-robot-runner' "$robot_json")"
+  check "ARC's CRD cannot be read ($c) -> stops" stops "$got" runnerdeployments.actions.summerwind.dev
+done
 # shellcheck disable=SC2016
-sed 's/^detect_custom_runner_image;/kubectl() { case "$*" in *runnerdeployment*) answer "$RUNNERS" "$RUN_NOW" "$@" ;; *" -o json "*|*" -o json") echo "$robot_json" ;; *) echo eA== ;; esac; }; &/' "$WORK/image.sh" > "$WORK/image2.sh"
+sed 's/^detect_custom_runner_image;/kubectl() { case "$*" in *" crd "*|"get crd "*) answer present crd\/x "$@" ;; *imagePullPolicy*) answer "$RUNNERS" "$RUN_NOW Always" "$@" ;; *runnerdeployment*) answer "$RUNNERS" "$RUN_NOW" "$@" ;; *" -o json "*|*" -o json") echo "$robot_json" ;; *) echo eA== ;; esac; }; &/' "$WORK/image.sh" > "$WORK/image2.sh"
 RUN_NOW=harbor.example.com/library/github-runner:latest
 got="$(RUNNERS=present HARBOR_SAYS='\n503' piece image2.sh)"
 check "no answer from Harbor, the runners use the custom image -> they keep it" went "$got" custom=true
@@ -1514,9 +1523,9 @@ for RUNNERS in fail forbidden; do
     check "Harbor ${c%%|*}, no answer about the runners ($RUNNERS) -> stops" stops "$got" fake-runners
   done
 done
-for c in '<html>maintenance</html>' '' '{"errors": []}' '[{"digest"'; do
+for c in '<html>maintenance</html>' '' '{"errors": []}' '[{"digest"' '[null]' '[{}]' '["x"]'; do
   got="$(RUNNERS=present HARBOR_SAYS="$c\n200" piece image2.sh)"
-  check "HTTP 200 without a list (${c:-empty}), the runners use the custom image -> they keep it" went "$got" custom=true
+  check "HTTP 200 without a list of artifacts (${c:-empty}), the runners use the custom image -> they keep it" went "$got" custom=true
 done
 got="$(RUNNERS=present HARBOR_SAYS='[]\n200' piece image2.sh)"; check "Harbor does not have the image -> the vanilla image" went "$got" custom=false
 got="$(RUNNERS=absent HARBOR_SAYS='[{"digest": "x"}]\n200' piece image2.sh)"; check "Harbor has the image, no runners yet -> the custom image" went "$got" custom=true
@@ -1537,6 +1546,54 @@ check "the bootstrap runners are deleted after the regular ones are applied" \
   bash -c '[[ "$1" == *rc=0 ]] && [[ "$(grep -n "^WRITE apply" "$2" | cut -d: -f1)" -lt "$(grep -n "delete runnerdeployment fake-bootstrap-runners" "$2" | cut -d: -f1)" ]]' _ "$got" "$CALLS"
 ALSO=''
 
+# The same through the script's own calls, in its own order.
+{ for f in apply_runner_secret github_app_values secret_values copy_nexus_credentials copy_postgres_credentials runner_image_in_harbor; do fn_if "$RUNNERS_SH" "$f"; done
+  echo 'regular_runner_replicas() { echo 2; }'
+  for f in apply_github_credentials detect_custom_runner_image create_runner_deployment; do fn "$RUNNERS_SH" "$f"; done
+  cat <<'EOF'
+eval "base_$(declare -f kubectl)"
+kubectl() {
+  case " $* " in
+    *" get crd runnerdeployments.actions.summerwind.dev "*) answer "${ARC_CRD:-present}" crd/x "$@" ;;
+    *" get runnerdeployment fake-runners "*imagePullPolicy*) answer "$RUNNERS" "$RUN_NOW" "$@" ;;
+    *" get runnerdeployment fake-runners "*) answer "$RUNNERS" "${RUN_NOW% *}" "$@" ;;
+    *) base_kubectl "$@" ;;
+  esac
+}
+CUSTOM_RUNNER_IMAGE="${CUSTOM_FLAG:-false}"
+EOF
+  grep -E '^(apply_github_credentials|detect_custom_runner_image|create_runner_deployment)$' "$RUNNERS_SH"
+} > "$WORK/in-order.sh"
+check "the three steps of the runner script are found" [ "$(tail -3 "$WORK/in-order.sh" | grep -c '^[a-z_]*$')" = 3 ]
+in_order() { piece in-order.sh 'get secret harbor-robot-runner' "$robot_json"; }
+written_image() { # <image> [<pull policy>]: what the RunnerDeployment was written with
+  [[ "$(grep -A1 '^      image: ' "$CALLS" | tr -s ' ' | sed 's/^ //' | grep '^image')" == "image: $1${2:+$'\n'imagePullPolicy: $2}" ]]
+}
+ALSO='get runnerdeployment fake-bootstrap-runners'
+for c in 503 401 000; do
+  got="$(RUNNERS=absent HARBOR_SAYS="\n$c" in_order)"
+  check "no answer from Harbor ($c), only bootstrap runners -> stops before anything is changed, they stay" no_image "$got"
+done
+got="$(RUNNERS=absent HARBOR_SAYS='[null]\n200' in_order)"
+check "a list from Harbor without an artifact, only bootstrap runners -> stops the same way" no_image "$got"
+got="$(ARC_CRD=absent RUNNERS=fail HARBOR_SAYS='\n503' in_order)"
+check "no answer from Harbor, ARC is not installed -> stops the same way" no_image "$got"
+got="$(CUSTOM_FLAG=true RUNNERS=absent HARBOR_SAYS='\n503' in_order)"
+check "no answer from Harbor, --custom-runner -> the custom image" \
+  eval '[[ "$got" == *rc=0 ]] && written_image harbor.example.com/library/github-runner:latest Always'
+for RUN_NOW in 'harbor.example.com/library/github-runner:2026-12-01 IfNotPresent' 'example.com/own@sha256:12 ' 'summerwind/actions-runner:v1 '; do
+  got="$(RUNNERS=present RUN_NOW="$RUN_NOW" HARBOR_SAYS='\n503' in_order)"
+  check "no answer from Harbor, the runners have ${RUN_NOW% *} -> they keep it, with its pull policy" \
+    eval '[[ "$got" == *rc=0 ]] && written_image $RUN_NOW'
+done
+RUN_NOW=''
+got="$(ARC_CRD=absent RUNNERS=fail HARBOR_SAYS='[]\n200' in_order)"
+check "a first installation, Harbor does not have the image -> the vanilla image" \
+  eval '[[ "$got" == *rc=0 ]] && written_image summerwind/actions-runner:v2.336.0-ubuntu-24.04'
+STATE=absent; got="$(ARC_CRD=absent RUNNERS=fail HARBOR_SAYS='\n000' in_order)"
+check "a first installation without Harbor or its robot -> the vanilla image" \
+  eval '[[ "$got" == *rc=0 ]] && written_image summerwind/actions-runner:v2.336.0-ubuntu-24.04'
+STATE=present ALSO=''
 # The runners' copy of the PostgreSQL login, by the script and by the job in the cluster. One read of
 # many fails (number PG_BAD): then nothing is written, or what the Secret says, never a default.
 export PG_DIR="$WORK/pg" CALLS; mkdir -p "$PG_DIR/bin"
