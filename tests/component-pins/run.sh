@@ -30,7 +30,9 @@
 #      the run stops, names the object and writes nothing; an existing Secret never gets a placeholder;
 #      under bash -x Grafana's secrets are neither in the trace nor in an argument;
 #   5. the pins arrive in the rendered manifests: a misspelt chart value is ignored by Helm without
-#      an error, so each pinned chart is rendered and its image compared with the pin.
+#      an error, so each pinned chart is rendered and its image compared with the pin;
+#   6. tools/sops/apply.sh: without a private folder nothing is decrypted or applied, and a run
+#      leaves no decrypted file behind.
 # When a Secret is refused, the kubectl stand-ins print it in their error, as kubectl apply does with
 # its patch: none of the three scripts may let that text through.
 #
@@ -1511,6 +1513,67 @@ check "PostgreSQL exporter: its only argument is --datasource.uri with host, dat
 check "PostgreSQL exporter: user and password come from the Secret" \
   [ "$(pgexp '[.env[] | .name + "=" + .valueFrom.secretKeyRef.name + "/" + .valueFrom.secretKeyRef.key] | join(" ")')" = \
     "DATA_SOURCE_USER=postgres-cluster-app/username DATA_SOURCE_PASS=postgres-cluster-app/password" ]
+
+echo "== 6. sops/apply.sh: no private folder, no decrypted file"
+APPLY_ROOT="$WORK/apply"; mkdir -p "$APPLY_ROOT/bin" "$APPLY_ROOT/envs/fake/secrets.sops" "$APPLY_ROOT/envs/fake/secrets.plain"
+REAL_MKTEMP="$(command -v mktemp)"
+cat > "$APPLY_ROOT/bin/mktemp" <<'EOF'
+#!/bin/bash
+[[ "$1" == -d ]] || exec "$REAL_MKTEMP" "$@"   # decrypt.sh makes its files with it, in the folder it got
+echo x >> "$APPLY_ROOT/mktemp.calls"
+if (( $(wc -l < "$APPLY_ROOT/mktemp.calls") >= ${MKTEMP_BAD_CALL:-99} )); then
+  [[ "$MKTEMP_HOW" == empty ]] && exit 0
+  echo "mktemp: mkdtemp failed: No space left on device" >&2; exit 1
+fi
+"$REAL_MKTEMP" "$@" | tee -a "$APPLY_ROOT/folders"
+EOF
+cat > "$APPLY_ROOT/bin/sops" <<'EOF'
+#!/bin/bash
+# The "encrypted" files of this test are plain text: print the last argument's file, or write it to --output.
+out="" file=""
+while (( $# )); do case "$1" in --output|-o) out="$2"; shift ;; *) file="$1" ;; esac; shift; done
+if [[ -n "$out" ]]; then cat "$file" > "$out"; else cat "$file"; fi
+EOF
+cat > "$APPLY_ROOT/bin/kubectl" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$APPLY_ROOT/kubectl.calls"
+[[ "$1" == apply ]] && cat "${@: -1}"/* >> "$APPLY_ROOT/applied"
+exit 0
+EOF
+chmod +x "$APPLY_ROOT/bin/"*
+printf 'apiVersion: v1\nkind: Secret\nmetadata: {name: one}\nstringData: {key: committed}\n' > "$APPLY_ROOT/envs/fake/secrets.sops/one.yaml"
+printf 'apiVersion: v1\nkind: Secret\nmetadata: {name: one}\nstringData: {key: working-copy}\n' > "$APPLY_ROOT/envs/fake/secrets.plain/one.yaml"
+sops_apply() { # <arguments of apply.sh>: output in $APPLY_ROOT/out, exit code in APPLY_RC
+  rm -f "$APPLY_ROOT/mktemp.calls" "$APPLY_ROOT/folders" "$APPLY_ROOT/kubectl.calls" "$APPLY_ROOT/applied"
+  touch "$APPLY_ROOT/folders" "$APPLY_ROOT/kubectl.calls" "$APPLY_ROOT/applied"
+  APPLY_RC=0
+  ( cd "$APPLY_ROOT" && APPLY_ROOT="$APPLY_ROOT" REAL_MKTEMP="$REAL_MKTEMP" PATH="$APPLY_ROOT/bin:$PATH" \
+      HOME="$APPLY_ROOT" SOPS_AGE_KEY=not-a-key INFRA_ENVS_ROOT="$APPLY_ROOT/envs" \
+      bash "$REPO/tools/sops/apply.sh" "$@" ) > "$APPLY_ROOT/out" 2>&1 < /dev/null || APPLY_RC=$?
+}
+nothing_applied() {
+  [[ "$APPLY_RC" != 0 ]] && ! grep -q '^apply' "$APPLY_ROOT/kubectl.calls" \
+    && grep -qF "could not make a private folder" "$APPLY_ROOT/out" \
+    && grep -q working-copy "$APPLY_ROOT/envs/fake/secrets.plain/one.yaml"
+}
+none_left() {
+  local d
+  while IFS= read -r d; do [[ ! -e "$d" ]] || return 1; done < "$APPLY_ROOT/folders"
+}
+for MKTEMP_HOW in fails empty; do
+  export MKTEMP_HOW
+  MKTEMP_BAD_CALL=1 sops_apply fake
+  check "mktemp $MKTEMP_HOW -> nothing decrypted into secrets.plain, nothing applied" nothing_applied
+  MKTEMP_BAD_CALL=2 sops_apply fake
+  check "the second mktemp $MKTEMP_HOW -> nothing applied" nothing_applied
+  check "the second mktemp $MKTEMP_HOW -> no decrypted file is left" none_left
+done
+sops_apply fake
+check "a good run applies the committed value" \
+  bash -c '[[ "$1" == 0 ]] && grep -q committed "$2" && ! grep -q working-copy "$2"' _ "$APPLY_RC" "$APPLY_ROOT/applied"
+check "a good run used two private folders, and leaves neither" \
+  bash -c '[[ "$(wc -l < "$1" | tr -d " ")" == 2 ]]' _ "$APPLY_ROOT/folders"
+check "a good run leaves no decrypted file" none_left
 
 echo
 if (( failures > 0 )); then echo "$failures check(s) failed"; exit 1; fi
