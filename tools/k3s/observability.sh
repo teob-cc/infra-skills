@@ -130,6 +130,7 @@ SYNC_DASHBOARDS=false
 RULES_ONLY=false
 DRY_RUN=false
 EXPORT_ONLY=false
+EXPORT_FAILED=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -160,6 +161,14 @@ if [[ "$RULES_ONLY" == "true" ]]; then
     exit 1
   fi
   SKIP_LOKI=true; SKIP_PROMTAIL=true; SKIP_GRAFANA=true; SKIP_DNS=true; SKIP_SSO=true
+fi
+
+# A mode that changes only one thing, or nothing, refuses a flag that asks for more.
+if [[ "$EXPORT_ONLY" == "true" && "$RULES_ONLY" == "true" ]]; then
+  echo "--export-only and --rules-only/--dry-run contradict each other" >&2; exit 1
+fi
+if [[ "$SYNC_DASHBOARDS" == "true" && ( "$RULES_ONLY" == "true" || "$EXPORT_ONLY" == "true" ) ]]; then
+  echo "--sync-dashboards and --rules-only/--dry-run/--export-only contradict each other" >&2; exit 1
 fi
 
 # --- Validation ---
@@ -630,8 +639,8 @@ upsert_repo_dashboards() {
 # A Grafana whose database predates the password fix above still holds whatever
 # password its first run generated, while secret/grafana holds a later one. The
 # configured admin is then refused (the UI login, and the API calls of the
-# mcp-grafana step). Check the configured admin against the API and, only when it is
-# refused, reset the stored password to the configured one with grafana's own CLI:
+# mcp-grafana step). Check the configured admin against the API and, only when Grafana
+# answers 401, reset the stored password to the configured one with grafana's own CLI:
 # the value is expanded inside the pod and never leaves it. Best-effort.
 ensure_grafana_admin_login() {
   local ns="${NAMESPACE_OBSERVABILITY}" pod
@@ -639,8 +648,17 @@ ensure_grafana_admin_login() {
     warn "No running Grafana pod - skipping the admin password check."
     return 0
   fi
-  if provision::grafana_api "$ns" GET /api/user >/dev/null 2>&1; then
+  local answer
+  if answer=$(provision::grafana_api "$ns" GET /api/user 2>&1 >/dev/null); then
     info "✓ Grafana accepts the configured admin password"
+    return 0
+  fi
+  # busybox wget: "wget: server returned error: HTTP/1.1 401 Unauthorized". Anything else (a timeout, a
+  # 5xx, a kubectl error) says nothing about the password.
+  if ! [[ "$answer" =~ HTTP/[0-9.]+\ 401 ]]; then
+    warn "Grafana did not say whether it accepts the configured admin password ($(
+      [[ "$answer" =~ HTTP/[0-9.]+\ ([0-9]{3}) ]] && echo "HTTP ${BASH_REMATCH[1]}" || echo "no HTTP answer")) - not reset."
+    warn "  Re-run when Grafana answers; the mcp-grafana step needs that login."
     return 0
   fi
   warn "Grafana refuses the configured admin password (its database predates secret/grafana's) - resetting it."
@@ -1097,23 +1115,28 @@ _prometheus_export_ensure_secret() {
 
 # Put the export up (property set) or take it down (unset; minio.sh's MINIO_ALLOWED_CIDRS
 # pattern). Taking it down keeps the Secret, so switching the export back on keeps the
-# credential the reading clusters hold. Best-effort: a failure warns and exposes nothing new.
+# credential the reading clusters hold. A failure exposes nothing new and returns 1.
 ensure_prometheus_export() {
-  local ns="$NAMESPACE_OBSERVABILITY"
+  local ns="$NAMESPACE_OBSERVABILITY" answer target
   if [[ -z "$PROMETHEUS_EXPORT_ALLOWED_CIDRS" ]]; then
-    kubectl -n "$ns" delete ingress prometheus-export --ignore-not-found >/dev/null 2>&1 || true
-    kubectl -n "$ns" delete middleware.traefik.io prometheus-export-allowlist prometheus-export-auth \
-      --ignore-not-found >/dev/null 2>&1 || true
+    for target in "ingress prometheus-export" "middleware.traefik.io prometheus-export-allowlist prometheus-export-auth"; do
+      # shellcheck disable=SC2086  # a kind and its names
+      answer=$(kubectl -n "$ns" delete $target --ignore-not-found 2>&1) && continue
+      # A cluster without Traefik's CRDs has no such Middlewares.
+      [[ "$answer" == *"doesn't have a resource type"* ]] && continue
+      err "Could not remove the Prometheus export (${target}, namespace ${ns}); it may still be reachable: ${answer}"
+      return 1
+    done
     return 0
   fi
   log "Exporting Prometheus at https://${PROMETHEUS_EXPORT_HOST}/api/v1/ for ${PROMETHEUS_EXPORT_ALLOWED_CIDRS} ..."
   if ! prometheus_export_ensure_secret; then
-    warn "Prometheus export not set up: no usable credential. Nothing new is exposed."
-    return 0
+    err "Prometheus export not set up: no usable credential. Nothing new is exposed."
+    return 1
   fi
   if ! prometheus_export_manifests | kubectl apply -f - >/dev/null; then
-    warn "Could not apply the export Ingress/Middlewares (Traefik CRDs missing?); see: kubectl -n ${ns} get ingress,middleware.traefik.io"
-    return 0
+    err "Could not apply the export Ingress/Middlewares (Traefik CRDs missing?); see: kubectl -n ${ns} get ingress,middleware.traefik.io"
+    return 1
   fi
   info "✓ Prometheus export: https://${PROMETHEUS_EXPORT_HOST}/api/v1/ (basic auth, user ${PROMETHEUS_EXPORT_USER}; from ${PROMETHEUS_EXPORT_ALLOWED_CIDRS})"
   info "  Link a reading cluster: tools/k3s/grafana-remote-prometheus.sh"
@@ -1253,6 +1276,40 @@ create_placeholder_secret() {
   }
 }
 
+# What namespace observability has as resend-api-key: "missing", "real", or "placeholder" and its
+# resourceVersion. A placeholder has both the label and the value that this script gives it: a real key
+# applied over it keeps the label.
+resend_key_state() { provision::without_xtrace _resend_key_state; }
+_resend_key_state() {
+  local doc
+  doc=$(provision::_read_live "Secret ${NAMESPACE_OBSERVABILITY}/resend-api-key" \
+    -n "$NAMESPACE_OBSERVABILITY" get secret resend-api-key -o json) || return 1
+  [[ -n "$doc" ]] || { echo missing; return 0; }
+  printf '%s' "$doc" | jq -er 'if .kind != "Secret" then error("no Secret")
+    elif .metadata.labels["infra-skills/placeholder"] == "true" and .data == {api_key: ("unconfigured" | @base64)}
+    then "placeholder \(.metadata.resourceVersion)" else "real" end' 2>/dev/null || {
+    err "Could not read Secret ${NAMESPACE_OBSERVABILITY}/resend-api-key: kubectl's answer is not a Secret; re-run."
+    return 1
+  }
+}
+# Copy Secret default/resend-api-key to namespace observability, over the placeholder with that
+# RESOURCE_VERSION when one is given (a conflict when it has changed since). Returns 2 when the API
+# server says that there is no Secret to copy, 1 after an error. The key stays in pipes and variables.
+mirror_resend_key() { provision::without_xtrace _mirror_resend_key "$@"; }
+_mirror_resend_key() { # [RESOURCE_VERSION]
+  local doc answer rc=0 verb=create
+  doc=$(provision::_read_live "Secret default/resend-api-key" -n default get secret resend-api-key -o json) || return 1
+  [[ -n "$doc" ]] || return 2
+  [[ -z "${1:-}" ]] || verb=replace
+  doc=$(printf '%s' "$doc" | jq -ce --arg ns "$NAMESPACE_OBSERVABILITY" --arg rv "${1:-}" '
+      select(.kind == "Secret" and (.data // {}) != {}) | {apiVersion, kind, type, data,
+        metadata: ({name: "resend-api-key", namespace: $ns} + if $rv == "" then {} else {resourceVersion: $rv} end)}' 2>/dev/null) || {
+    err "Secret default/resend-api-key holds no key that can be copied"; return 1
+  }
+  answer=$(printf '%s\n' "$doc" | kubectl -n "$NAMESPACE_OBSERVABILITY" "$verb" -f - 2>&1) || rc=$?
+  [[ "$rc" == 0 ]] || { provision::_secret_write_error "Secret 'resend-api-key'" "$NAMESPACE_OBSERVABILITY" "$rc" "$answer"; return 1; }
+}
+
 # Sets GRAFANA_ADMIN_PASSWORD: the operator's, else the one in secret/grafana, else a new one. Only
 # a Secret that is not there, or has no password, leads to a new one: Grafana would not take it.
 resolve_grafana_admin_password() { provision::without_xtrace _resolve_grafana_admin_password; }
@@ -1327,8 +1384,13 @@ _register_dex_grafana_client() {
 # --- Main execution ---
 log "Starting observability stack provisioning for environment: ${ENV_NAME}"
 
-# Create namespace
-kubectl get ns "$NAMESPACE_OBSERVABILITY" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_OBSERVABILITY"
+# Create namespace; a dry run only says that it is missing.
+if [[ "$DRY_RUN" == "true" ]]; then
+  live_ns=$(provision::read_live "Namespace ${NAMESPACE_OBSERVABILITY}" get ns "$NAMESPACE_OBSERVABILITY" -o name) || exit 1
+  [[ -n "$live_ns" ]] || warn "Dry run: namespace ${NAMESPACE_OBSERVABILITY} is missing; a real run creates it"
+else
+  kubectl get ns "$NAMESPACE_OBSERVABILITY" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_OBSERVABILITY"
+fi
 
 # Sync dashboards-only mode (no installs/upgrades)
 if [[ "$SYNC_DASHBOARDS" == "true" ]]; then
@@ -1359,10 +1421,7 @@ helm repo update || warn "Some Helm repositories failed to update (non-fatal)"
 # host's DNS record is not made here: a wildcard covers the default host, otherwise run once
 # without the flag or create the record by hand.
 if [[ "$EXPORT_ONLY" == "true" ]]; then
-  if [[ "$RULES_ONLY" == "true" ]]; then
-    err "--export-only and --rules-only/--dry-run contradict each other"; exit 1
-  fi
-  ensure_prometheus_export
+  ensure_prometheus_export || exit 1
   exit 0
 fi
 
@@ -4199,38 +4258,39 @@ EOF
   # via envFrom); mirror it here so Alertmanager's extraSecretMounts can find it.
   # A dry run writes nothing: it only reports what is missing.
   # Only an answer that a Secret is not there leads to a placeholder, and a placeholder or a copy is
-  # created, never applied: a real Secret cannot be replaced by it.
-  live_resend=$(provision::read_live "Secret ${NAMESPACE_OBSERVABILITY}/resend-api-key" \
-    -n "$NAMESPACE_OBSERVABILITY" get secret resend-api-key -o name) || exit 1
+  # created, never applied: a real Secret cannot be replaced by it. The one Secret a copy does replace is
+  # the placeholder of an earlier run.
+  live_resend=$(resend_key_state) || exit 1
   live_telegram=$(provision::read_live "Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-telegram" \
     -n "$NAMESPACE_OBSERVABILITY" get secret alertmanager-telegram -o name) || exit 1
   if [[ "$DRY_RUN" == "true" ]]; then
-    [[ -n "$live_resend" ]] \
-      || warn "Dry run: Secret ${NAMESPACE_OBSERVABILITY}/resend-api-key is missing; a real run creates a placeholder"
+    case "$live_resend" in
+      missing) warn "Dry run: Secret ${NAMESPACE_OBSERVABILITY}/resend-api-key is missing; a real run copies default/resend-api-key or creates a placeholder" ;;
+      placeholder*) warn "Dry run: Secret ${NAMESPACE_OBSERVABILITY}/resend-api-key is a placeholder; a real run replaces it once default/resend-api-key is there" ;;
+    esac
     [[ -n "$live_telegram" ]] \
       || warn "Dry run: Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-telegram is missing; a real run creates a placeholder"
-  elif [[ -z "$live_resend" ]]; then
-    source_resend=$(provision::read_live "Secret default/resend-api-key" \
-      -n default get secret resend-api-key -o name) || exit 1
-    if [[ -n "$source_resend" ]]; then
-      info "Mirroring resend-api-key from default → ${NAMESPACE_OBSERVABILITY} for Alertmanager SMTP"
-      kubectl -n default get secret resend-api-key -o yaml \
-        | sed -E 's/^(  namespace:).*/\1 '"$NAMESPACE_OBSERVABILITY"'/; /(resourceVersion|uid|creationTimestamp):/d' \
-        | kubectl -n "$NAMESPACE_OBSERVABILITY" create -f - >/dev/null 2>&1 || {
-        err "Could not copy Secret default/resend-api-key to ${NAMESPACE_OBSERVABILITY} (kubectl's error is not shown, it can hold the key)"
-        exit 1
-      }
-    else
-      # Alertmanager mounts this Secret unconditionally; without it the pod never starts and
-      # `helm --wait` below times out, failing the whole step. A fresh self-service environment
-      # legitimately has no SMTP relay yet, so install a labelled placeholder: Alertmanager
-      # starts, email delivery fails (visibly, in its log) until the real key is applied.
-      warn "resend-api-key Secret not found in 'default' namespace -- creating a PLACEHOLDER."
-      warn "Email alert delivery is NOT configured. To enable it, apply the real Secret:"
-      warn "  sops -d \$INFRA_ENVS_ROOT/${ENV_NAME}/secrets.sops/resend-api-key.yaml | kubectl apply -f -"
-      warn "then re-run this script (it mirrors the key into ${NAMESPACE_OBSERVABILITY})."
-      create_placeholder_secret resend-api-key --from-literal=api_key=unconfigured || exit 1
-    fi
+  elif [[ "$live_resend" != real ]]; then
+    resend_rc=0
+    if [[ "$live_resend" == missing ]]; then mirror_resend_key || resend_rc=$?
+    else mirror_resend_key "${live_resend#placeholder }" || resend_rc=$?; fi
+    case "$resend_rc" in
+      0) info "Mirrored resend-api-key from default → ${NAMESPACE_OBSERVABILITY} for Alertmanager SMTP" ;;
+      2)
+        # Alertmanager mounts this Secret unconditionally; without it the pod never starts and
+        # `helm --wait` below times out, failing the whole step. A fresh self-service environment
+        # legitimately has no SMTP relay yet, so install a labelled placeholder: Alertmanager
+        # starts, email delivery fails (visibly, in its log) until the real key is applied.
+        if [[ "$live_resend" == missing ]]; then
+          create_placeholder_secret resend-api-key --from-literal=api_key=unconfigured || exit 1
+        fi
+        warn "resend-api-key Secret not found in 'default' namespace -- Alertmanager has a PLACEHOLDER."
+        warn "Email alert delivery is NOT configured. To enable it, apply the real Secret:"
+        warn "  sops -d \$INFRA_ENVS_ROOT/${ENV_NAME}/secrets.sops/resend-api-key.yaml | kubectl apply -f -"
+        warn "then re-run this script (it puts the key in place of the placeholder in ${NAMESPACE_OBSERVABILITY})."
+        ;;
+      *) exit 1 ;;
+    esac
   fi
 
   # Alertmanager also mounts the alertmanager-telegram secret unconditionally, so a
@@ -4601,8 +4661,9 @@ EOF
 
   # Query API for other clusters' Grafana (PROMETHEUS_EXPORT_ALLOWED_CIDRS); --rules-only
   # leaves the export as it is, like everything else outside the prometheus release.
+  # The rest of the stack does not need the export, so a full run goes on and fails at its end.
   if [[ "$RULES_ONLY" != "true" ]]; then
-    ensure_prometheus_export
+    ensure_prometheus_export || EXPORT_FAILED=true
   fi
 
   info "✓ Prometheus installed successfully"
@@ -5229,3 +5290,8 @@ log "  4. View logs in Loki datasource"
 log "  5. Monitor metrics in Prometheus datasource"
 log ""
 log "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+if [[ "$EXPORT_FAILED" == "true" ]]; then
+  err "The Prometheus export is not as configured (see above); the rest is done. Re-run with --export-only."
+  exit 1
+fi
