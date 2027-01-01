@@ -25,6 +25,10 @@
 #   4. observability.sh: the prune-dashboards init container deletes the dashboard files that the
 #      values no longer list, and nothing else, also when a provider folder is a link; without the
 #      whole list, or with a name that Helm could read as another one, there is no such container;
+#      4b. a read that fails (a timeout, a refusal) is never taken for "not there", in this script and
+#      in the smaller ones (minio, nexus, scylla, runners, join-worker, grafana-mcp-token, GPU daemon):
+#      the run stops, names the object and writes nothing; an existing Secret never gets a placeholder;
+#      under bash -x Grafana's secrets are neither in the trace nor in an argument;
 #   5. the pins arrive in the rendered manifests: a misspelt chart value is ignored by Helm without
 #      an error, so each pinned chart is rendered and its image compared with the pin.
 # When a Secret is refused, the kubectl stand-ins print it in their error, as kubectl apply does with
@@ -56,14 +60,14 @@ contains() { [[ "$1" == *"$2"* ]]; }
 lacks() { [[ "$1" != *"$2"* ]]; }
 # hidden <output>: a refused Secret was reported, without the error of the kubectl stand-in.
 hidden() { [[ "$1" == *"error is not shown"* && "$1" != *"the patch:"* ]]; }
-fn() { # <file> <name>: one function of a script, from `name() {` to the closing `}` line
-  local out
-  out="$(sed -nE "/^$2\(\) \{( #.*)?\$/,/^}\$/p" "$1")"
+fn() { # <file> <name>: one function of a script, from `name() {` to the closing `}` line; with _name, if name
+  local out # is the one-line guard around it
+  out="$(sed -nE -e "/^$2\(\) \{ provision::without_xtrace _$2( .*)?; \}\$/p" -e "/^_?$2\(\) \{( #.*)?\$/,/^}\$/p" "$1")"
   [[ -n "$out" ]] || { echo "function $2 not found in $1" >&2; exit 1; }
   printf '%s\n' "$out"
 }
 fn_if() { # like fn, but nothing for a function the script does not have (an older script)
-  sed -n "/^$2() {\$/,/^}\$/p" "$1"
+  sed -n -e "/^$2() { provision::without_xtrace _$2.*}\$/p" -e "/^_\{0,1\}$2() {\$/,/^}\$/p" "$1"
 }
 # What a stubbed kubectl read does: answer <present|absent|fail|forbidden> <output> <kubectl args...>, the way
 # kubectl does it: NotFound is an error unless --ignore-not-found is given, a timeout always is one.
@@ -1129,11 +1133,14 @@ check "a name that only starts like such a word is fine" \
 
 # The Secrets of observability.sh, when the API server refuses them. The functions and, for the code
 # between them, the lines from <1> to the last one before <2> (both regular expressions).
-for f in ensure_grafana_pg_readonly prometheus_export_secret_object prometheus_export_store_secret prometheus_export_ensure_secret; do fn "$OBS" "$f"; done > "$WORK/obs-fn.sh"
+{ cat "$WORK/xtrace.sh"
+  for f in ensure_grafana_pg_readonly prometheus_export_secret_object prometheus_export_store_secret prometheus_export_ensure_secret; do fn "$OBS" "$f"; done
+  for f in opaque_secret_object write_grafana_dex_secret; do fn_if "$OBS" "$f"; done
+} > "$WORK/obs-fn.sh"
 obs_piece() { sed -n "/$1/,/$2/p" "$OBS" | sed '$d'; }
 obs_piece 'create secret generic alertmanager-deadman ' '^    fi$' > "$WORK/deadman.sh"
-obs_piece 'kubectl -n default get secret resend-api-key -o yaml' '^    fi$' > "$WORK/resend.sh"
-obs_piece 'create secret generic grafana-dex-secret ' 'cat >> "\$grafana_values" <<EOF$' > "$WORK/dex.sh"
+obs_piece 'kubectl -n default get secret resend-api-key -o yaml' '^    else$' > "$WORK/resend.sh"
+echo 'write_grafana_dex_secret || exit 1' > "$WORK/dex.sh"
 # shellcheck disable=SC2034,SC2329  # read by the pieces of the script
 refused() { # <piece or function>: every apply fails, every value is saved-value
   ( set +e
@@ -1147,7 +1154,7 @@ refused() { # <piece or function>: every apply fails, every value is saved-value
           *" get secret resend-api-key "*) echo "{kind: Secret, stringData: {x: saved-value}}" ;;
           *" get pod "*) echo pod ;;
           *" get "*|*" exec "*) ;;
-          *apply*) echo "error: refused, the patch: $(cat "${!#}" 2>/dev/null || cat)" >&2; return 1 ;;
+          *apply*|*"create -f -") echo "error: refused, the patch: $(cat "${!#}" 2>/dev/null || cat)" >&2; return 1 ;;
         esac
       }
       ENVS_ROOT="$WORK/envs" ENV_NAME=fake REPO_ROOT=/nonexistent NAMESPACE_OBSERVABILITY=observability
@@ -1162,7 +1169,7 @@ refused() { # <piece or function>: every apply fails, every value is saved-value
         store) echo '{"kind": "Secret", "data": {"password": "saved-value"}}' | prometheus_export_store_secret true ;;
         restore) prometheus_export_ensure_secret ;;
         # Called as the script calls it.
-        grafana) ensure_grafana_pg_readonly || true; echo "datasource=$UCE_PG_DATASOURCE_READY" ;;
+        grafana) ensure_grafana_pg_readonly || exit 1; echo "datasource=$UCE_PG_DATASOURCE_READY" ;;
       esac ) 2>&1; echo "rc=$?" )
 }
 fresh_envs; echo '{kind: Secret, stringData: {x: saved-value}}' > "$WORK/envs/fake/secrets.sops/export.yaml"
@@ -1174,6 +1181,226 @@ done
 out="$(refused grafana)"
 check "a refused Secret (Grafana's PostgreSQL login) -> a warning without the value, no datasource, the run goes on" \
   bash -c '[[ "$1" == *"warn "*"not shown"*datasource=false*rc=0 && "$1" != *saved-value* && "$1" != *"the patch:"* ]]' _ "$out"
+
+# --- 4b. a failed read is not an answer --------------------------------------------------------------
+# One piece of a script at a time, cut out like above. STATE says what the read under test does (see
+# answer); every other read finds nothing. $CALLS gets each call, a write with what it has on stdin.
+echo "== 4b. the other scripts: a failed read is not \"not there\""
+K3S="$REPO/tools/k3s"
+between() { # <file> <from> <before>: the lines from <from> to the last one before <before>
+  sed -n "/$2/,/$3/p" "$K3S/$1" | sed '$d'
+}
+{ for f in ensure_grafana_pg_readonly grafana_values_guard prometheus_export_secret_object prometheus_export_store_secret \
+    prometheus_export_ensure_secret; do fn "$OBS" "$f"; done
+  for f in opaque_secret_object create_placeholder_secret resolve_grafana_admin_password write_grafana_dex_secret \
+    register_dex_grafana_client; do fn_if "$OBS" "$f"; done
+} > "$WORK/reads-fn.sh"
+between observability.sh 'A dry run writes nothing' 'Merge env-provided alert groups' > "$WORK/receivers.sh"
+between observability.sh 'generated, on first install only' '^  ensure_grafana_pg_readonly' > "$WORK/admin.sh"
+{ sed -n '/^  ensure_grafana_pg_readonly/p' "$OBS"; echo 'echo "datasource=$UCE_PG_DATASOURCE_READY"'; } > "$WORK/grafana-pg.sh"
+{ between observability.sh '^  GRAFANA_VIA_POMERIUM=false' '^  elif .*GRAFANA_HOST'; echo 'fi; echo "behind-pomerium=$GRAFANA_VIA_POMERIUM"'; } > "$WORK/via.sh"
+{ between observability.sh 'Note: We install CRDs separately' 'log "Installing Prometheus Operator CRDs'; echo 'echo installs-crds; fi'; } > "$WORK/crds.sh"
+{ between observability.sh 'Going back from Alloy' 'err "LOG_SHIPPER=promtail but'; echo 'echo two-shippers; else echo one-shipper; fi'; } > "$WORK/alloy.sh"
+{ between observability.sh 'on shutdown and Alloy picks them up' 'log "Uninstalling the promtail'; echo 'echo two-shippers; else echo one-shipper; fi'; } > "$WORK/promtail.sh"
+echo 'grafana_values_guard "$WORK/new-values.yaml"; echo upgrades' > "$WORK/guard.sh"
+echo 'prometheus_export_ensure_secret' > "$WORK/export.sh"
+between minio.sh '^# Root credentials: generate once' '^kubectl -n "\$NS" apply -f - <<EOF' > "$WORK/minio.sh"
+{ echo 'volume() {'; between nexus.sh '^  # Determine PVC behavior' '^  # Build temporary values'; echo 'echo "claim=${existing_pvc:-new}"; }; volume'; } > "$WORK/nexus-pvc.sh"
+{ fn "$K3S/nexus.sh" store_admin_password; echo 'store_admin_password'; } > "$WORK/nexus-admin.sh"
+{ fn "$K3S/scylla.sh" ensure_superuser_secret; echo 'ensure_superuser_secret'; } > "$WORK/scylla.sh"
+{ fn "$K3S/grafana-mcp-token.sh" cluster_token_valid; sed -n '/^case "\$MODE" in/,/^esac/p' "$K3S/grafana-mcp-token.sh"; } > "$WORK/mcp.sh"
+between setup-gpu-controld.sh '^# --- Token' '^# --- Install daemon' > "$WORK/gpu.sh"
+{ between join-worker.sh '^# --- Check if already joined' '^  NODE_STATUS='; echo 'echo already-joined; else echo installs-agent; fi'; } > "$WORK/join.sh"
+{ echo 'credentials() {'; between github-action-runner.sh '^  local nexus_env_vars=""' '^  # Clean up any old PVCs'; echo 'echo "pod:$nexus_env_vars$maven_volume$postgres_env_vars"; }; credentials'; } > "$WORK/runner.sh"
+{ fn "$K3S/github-action-runner.sh" detect_custom_runner_image; echo 'detect_custom_runner_image; echo "custom=$CUSTOM_RUNNER_IMAGE"'; } > "$WORK/image.sh"
+
+MARK='marker-Zq7/+x' MARK64="$(printf '%s' 'marker-Zq7/+x' | base64)"
+# shellcheck disable=SC2034,SC2329  # read and called by the pieces
+piece() { # <piece> [<the read under test: a part of its arguments>] [<what it prints>] -> output, rc=<status>
+  : > "$CALLS"
+  ( set +e
+    ( set -euo pipefail
+      PIECE="$1" TARGET="${2:-}" PRINTS="${3:-found}"   # not names that a function of the script has
+      log() { echo "$*"; }; info() { echo "$*"; }; ok() { echo "$*"; }
+      warn() { echo "warn $*" >&2; }; err() { echo "err $*" >&2; }
+      provision::assert_plaintext_ignored() { :; }
+      provision::dex_register_client() { printf '%s' "$MARK"; }
+      provision::grafana_pod() { echo grafana-0; }
+      provision::curl_user_cfg() { :; }
+      curl() { printf '%b' "${HARBOR_SAYS:-}"; }
+      sops() { return 1; }
+      ensure_account() { echo 7; }
+      mint_token() { echo minted; }
+      store_token() { echo "WRITE token" >> "$CALLS"; }
+      kubectl() {
+        local a=" $* "
+        echo "kubectl $*" >> "$CALLS"
+        case "$a" in
+          *" exec "*"admin.password"*) echo initial; return 0 ;;
+          *" exec "*wget*) cat > /dev/null; printf '%s' "${GRAFANA_SAYS-accepted}"; return 0 ;;
+          *" exec "*cqlsh*) echo WRITE >> "$CALLS"; return 0 ;;
+          *" exec "*) { echo WRITE; cat; } >> "$CALLS"; return 0 ;;
+          *" get ns "*) return 0 ;;
+          *" get pod"*) echo pod-0; return 0 ;;
+          *" label --local "*) cat; return 0 ;;
+          *" create secret "*" --dry-run=client "*) echo "{kind: Secret, args: \"$*\"}"; return 0 ;;
+          *" apply "*|*" create -f - "*) { echo "WRITE $*"; cat; } >> "$CALLS"; return 0 ;;
+          *" create "*) echo "WRITE $*" >> "$CALLS"; return 0 ;;
+        esac
+        if [[ -n "$TARGET" && "$a" == *"$TARGET "* ]]; then answer "$STATE" "$PRINTS" "$@"; else answer absent "" "$@"; fi
+      }
+      helm() {
+        echo "helm $*" >> "$CALLS"
+        case "$1" in
+          list) case "$STATE" in fail|forbidden) answer "$STATE" "" ;; absent) echo '[]' ;;
+                  *) echo '[{"name": "grafana", "status": "deployed"}, {"name": "alloy", "status": "failed"}, {"name": "promtail", "status": "deployed"}]' ;; esac ;;
+          status) [[ "$STATE" == present ]] || { echo 'Error: no answer' >&2; return 1; } ;;
+          get) case "$STATE" in present) printf '%s' "${HELM_VALUES:-null}" ;; absent) echo 'Error: release: not found' >&2; return 1 ;;
+                 *) answer "${STATE#values-}" "" ;; esac ;;
+        esac
+      }
+      NAMESPACE_OBSERVABILITY=observability NAMESPACE_SSO=sso NAMESPACE_NEXUS=nexus NAMESPACE_SCYLLA=scylla NAMESPACE_RUNNER=runners
+      NS=minio NAMESPACE=gpu SECRET_NAME=gpu-token SUPERUSER_SECRET=scylla-superuser SCYLLA_POD=scylla-0 NODE_NAME=w1
+      ENV_NAME=fake ENVS_ROOT="$WORK/envs" REPO_ROOT="$WORK/repo" HOSTNAME=example.com NEXUS_HOST=nexus.example.com GRAFANA_HOST=grafana.example.com
+      DRY_RUN="${DRY_RUN:-false}" SKIP_SSO=false MODE=--ensure SECRET=mcp-grafana-token ns=observability ACCOUNT=mcp SOPS_FILE=/nonexistent
+      BOOTSTRAP_MODE=false CUSTOM_RUNNER_IMAGE=false GRAFANA_REMOTE_PROMETHEUS_SECRET=remote
+      PROMETHEUS_EXPORT_SECRET=export PROMETHEUS_EXPORT_USER=u UCE_GRAFANA_PG_SECRET=uce UCE_PG_DATABASE=d UCE_PG_RO_ROLE=r UCE_PG_DATASOURCE_READY=''
+      # shellcheck disable=SC1091
+      source "$WORK/xtrace.sh"
+      # shellcheck disable=SC1091
+      source "$WORK/reads-fn.sh"
+      [[ -z "${DEX_MARK:-}" ]] || DEX_CLIENT_SECRET_GRAFANA="$DEX_MARK"
+      [[ -z "${TRACE:-}" ]] || set -x
+      # shellcheck disable=SC1090
+      source "$WORK/$PIECE" ) 2>&1 < /dev/null; echo "rc=$?" )
+}
+stops() { # <output> <object>: the run stopped with a message that names the object, and wrote nothing
+  [[ "$1" == *"Could not read "*"$2"*"rc=1" ]] && ! grep -q '^WRITE' "$CALLS"
+}
+went() { # <output> <text>: the run went on, and printed or wrote the text
+  [[ "$1" == *rc=0 ]] && { [[ "$1" == *"$2"* ]] || grep -qF -e "$2" "$CALLS"; }
+}
+kept() { # <output>: the run went on and wrote nothing
+  [[ "$1" == *rc=0 ]] && ! grep -q '^WRITE' "$CALLS"
+}
+export_json="$(jq -nc --arg p "$MARK64" '{kind: "Secret", type: "kubernetes.io/basic-auth", data: {username: "dQ==", password: $p}}')"
+fresh_envs; mkdir -p "$WORK/repo/tools/sops"   # an encrypt.sh that writes what the script checks for
+cat > "$WORK/repo/tools/sops/encrypt.sh" <<EOF
+#!/bin/sh
+echo 'data: {password: "ENC[x]"}' > "$WORK/envs/\$1/secrets.sops/\$2"
+EOF
+chmod +x "$WORK/repo/tools/sops/encrypt.sh"
+n=0
+# What is read; the piece; the read; what it prints; the run when it is not there; the run when it is.
+while IFS='|' read -r what file target out absent present; do
+  n=$((n + 1))
+  for STATE in fail forbidden; do
+    got="$(piece "$file" "$target" "$out")"
+    check "$what cannot be read ($STATE) -> the run stops and nothing is written" stops "$got" "${target##* }"
+  done
+  STATE=absent; got="$(piece "$file" "$target" "$out")"
+  check "$what is not there -> $absent" went "$got" "$absent"
+  STATE=present; got="$(piece "$file" "$target" "$out")"
+  if [[ "$present" == kept ]]; then check "$what is there -> nothing is written" kept "$got"
+  else check "$what is there -> $present" went "$got" "$present"; fi
+done <<EOF
+resend-api-key in default|receivers.sh|-n default get secret resend-api-key|secret/x|api_key=unconfigured|Mirroring resend-api-key
+Grafana's admin password|admin.sh|get secret grafana|$MARK64|generated one|reusing the one
+Grafana's PostgreSQL login|grafana-pg.sh|get secret uce|$MARK64|Generated a r password|datasource=true
+the export credential|export.sh|get secret export|$export_json|Generating the export credential|kept
+pomerium-proxy|via.sh|get svc pomerium-proxy|service/x|behind-pomerium=false|behind-pomerium=true
+the ServiceMonitor CRD|crds.sh|get crd servicemonitors.monitoring.coreos.com|crd/x|installs-crds|kept
+MinIO's root login|minio.sh|get secret minio-root|secret/x|MINIO_ROOT_PASSWORD|kept
+Nexus' volume|nexus-pvc.sh|get pvc nexus-data|pvc/x|claim=new|claim=nexus-data
+Nexus' volume, second name|nexus-pvc.sh|get pvc nexus-nexus-data|pvc/x|claim=new|claim=nexus-nexus-data
+Nexus' admin login|nexus-admin.sh|get secret nexus-admin-credentials|secret/x|password=initial|kept
+Scylla's superuser|scylla.sh|get secret scylla-superuser|secret/x|ALTER ROLE|kept
+the GPU daemon's token|gpu.sh|get secret gpu-token|$MARK64|Minted a new|Reusing existing
+the worker node|join.sh|get node w1|node/w1|installs-agent|already-joined
+mcp-grafana's token|mcp.sh|get secret mcp-grafana-token|token|Token minted|nothing to do
+the runners' Nexus login|runner.sh|get secret nexus-credentials|secret/x|pod:|NEXUS_PASSWORD
+the runners' PostgreSQL login|runner.sh|get secret postgres-credentials|secret/x|pod:|POSTGRES_PASSWORD
+the runners' Harbor login|image.sh|get secret harbor-robot-runner|eA==|custom=false|custom=false
+EOF
+check "all 17 reads were tried" [ "$n" = 17 ]
+
+# The two Secrets that Alertmanager mounts: a placeholder only where there is none, never applied.
+for v in alertmanager-telegram:bot_token resend-api-key:api_key; do
+  name="${v%%:*}" key="${v#*:}" read_it="-n observability get secret ${v%%:*}"
+  for STATE in fail forbidden; do
+    got="$(piece receivers.sh "$read_it")"
+    check "$name cannot be read ($STATE) -> the run stops and no placeholder is written" stops "$got" "$name"
+    got="$(DRY_RUN=true piece receivers.sh "$read_it")"
+    check "$name cannot be read ($STATE), dry run -> stops, not reported as missing" stops "$got" "$name"
+  done
+  STATE=absent; got="$(piece receivers.sh "$read_it")"
+  check "$name is not there -> a placeholder, with kubectl create" \
+    bash -c '[[ "$1" == *rc=0 ]] && grep -q "$2=unconfigured" "$3" && ! grep -q "^WRITE.*apply" "$3"' _ "$got" "$key" "$CALLS"
+  STATE=present; got="$(piece receivers.sh "$read_it")"
+  check "$name is there -> nothing writes it" \
+    bash -c '[[ "$1" == *rc=0 ]] && ! grep -q "$2=unconfigured" "$3"' _ "$got" "$key" "$CALLS"
+done
+
+# The values of the live Grafana release, before an upgrade that could drop something.
+echo 'a: 1' > "$WORK/new-values.yaml"; HELM_VALUES='{"envFromSecret": "grafana-dex-secret"}'
+for STATE in fail forbidden values-fail values-forbidden; do
+  got="$(piece guard.sh)"
+  check "the live Grafana release cannot be read ($STATE) -> no upgrade" \
+    bash -c '[[ "$1" == *"Could not read "*rc=1 && "$1" != *upgrades* ]]' _ "$got"
+done
+STATE=absent; got="$(piece guard.sh)"; check "no Grafana release -> the installation goes on" went "$got" upgrades
+STATE=present; got="$(piece guard.sh)"
+check "a live Grafana release would lose its SSO Secret -> no upgrade" \
+  bash -c '[[ "$1" == *"envFromSecret grafana-dex-secret"*rc=1 ]]' _ "$got"
+echo 'envFromSecret: grafana-dex-secret' > "$WORK/new-values.yaml"; got="$(piece guard.sh)"
+check "a live Grafana release keeps what it has -> the upgrade goes on" went "$got" upgrades
+for c in alloy promtail; do
+  for STATE in fail forbidden; do
+    got="$(piece "$c.sh")"; check "the other log shipper ($c) cannot be read ($STATE) -> stops" stops "$got" observability
+  done
+  STATE=absent; got="$(piece "$c.sh")"; check "no $c release -> goes on" went "$got" one-shipper
+  STATE=present; got="$(piece "$c.sh")"; check "a $c release is seen" went "$got" two-shippers
+done
+
+# mcp-grafana's token: replaced only when Grafana refuses it, not when it gives no answer.
+STATE=present
+for v in "accepted:nothing to do" "refused:Token minted"; do
+  got="$(GRAFANA_SAYS="${v%%:*}" piece mcp.sh 'get secret mcp-grafana-token' "$MARK64")"
+  check "Grafana has ${v%%:*} the token -> ${v#*:}" went "$got" "${v#*:}"
+done
+
+got="$(GRAFANA_SAYS='' piece mcp.sh 'get secret mcp-grafana-token' "$MARK64")"
+check "Grafana gives no answer about the token -> stops, the token stays" \
+  bash -c '[[ "$1" == *"mcp-grafana-token"*rc=1 ]] && ! grep -q "^WRITE" "$2"' _ "$got" "$CALLS"
+
+# Harbor gives no answer about the runner image: runners that use it keep it.
+got="$(HARBOR_SAYS='\n503' piece image.sh 'get secret harbor-robot-runner' eA==)"
+check "no answer from Harbor, no runners yet -> the vanilla image" went "$got" custom=false
+# shellcheck disable=SC2016
+sed 's/^detect_custom_runner_image;/kubectl() { case "$*" in *runnerdeployment*) answer "$RUNNERS" harbor.example.com\/library\/github-runner:latest "$@" ;; *) echo eA== ;; esac; }; &/' "$WORK/image.sh" > "$WORK/image2.sh"
+got="$(RUNNERS=present HARBOR_SAYS='\n503' piece image2.sh)"
+check "no answer from Harbor, the runners use the custom image -> they keep it" went "$got" custom=true
+for RUNNERS in fail forbidden; do
+  got="$(RUNNERS="$RUNNERS" HARBOR_SAYS='\n503' piece image2.sh)"
+  check "no answer from Harbor or about the runners ($RUNNERS) -> stops" stops "$got" fake-runners
+done
+
+# The secret values under `bash -x`: in no trace, in no argument, in what the script writes only.
+echo 'register_dex_grafana_client' > "$WORK/register.sh"
+between observability.sh 'Create a secret for the Dex client secret' 'cat >> "\$grafana_values" <<EOF$' > "$WORK/dex-secret.sh"
+fn "$OBS" register_dex_grafana_client >> "$WORK/reads-fn.sh"
+unseen() { # <output>: the trace is there, without the value, and no call has it as an argument
+  [[ "$1" == *"+ "*rc=0 && "$1" != *"$MARK"* && "$1" != *"$MARK64"* ]] && ! grep -E '^(kubectl|helm|WRITE) ' "$CALLS" | grep -qF -e "$MARK" -e "$MARK64"
+}
+STATE=present
+got="$(TRACE=1 piece register.sh)"; check "bash -x: the Dex client secret of Grafana is not shown when it is registered" unseen "$got"
+got="$(TRACE=1 DEX_MARK="$MARK" piece dex-secret.sh)"
+check "bash -x: nor when it is written" unseen "$got"
+check "... and the Secret has it" grep -qF "$MARK64" "$CALLS"
+got="$(TRACE=1 piece admin.sh 'get secret grafana' "$MARK64")"; check "bash -x: Grafana's admin password is not shown" unseen "$got"
+got="$(TRACE=1 piece grafana-pg.sh 'get secret uce' "$MARK64")"; check "bash -x: nor its PostgreSQL password" unseen "$got"
+check "... and the Secret has it" grep -qF "$MARK64" "$CALLS"
+got="$(TRACE=1 piece export.sh 'get secret export' "$export_json")"; check "bash -x: nor the export credential" unseen "$got"
 
 # --- 5. the pins in the rendered manifests -------------------------------------------------------------
 echo "== 5. rendered manifests"

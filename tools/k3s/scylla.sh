@@ -491,10 +491,12 @@ fi
 # Provision Credentials Mode
 # ============================================================================
 ensure_superuser_secret() {
-  # Rotate the default cassandra/cassandra superuser password into a secret.
-  if kubectl -n "$NAMESPACE_SCYLLA" get secret "$SUPERUSER_SECRET" >/dev/null 2>&1; then
-    return 0
-  fi
+  # Rotate the default cassandra/cassandra superuser password into a secret. Only when the API server
+  # says that there is none: a failed read must not change the password that the Secret holds.
+  local live
+  live=$(provision::read_live "Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET}" \
+    -n "$NAMESPACE_SCYLLA" get secret "$SUPERUSER_SECRET" -o name) || exit 1
+  [[ -z "$live" ]] || return 0
 
   info "Rotating default cassandra superuser password..."
   local new_pass

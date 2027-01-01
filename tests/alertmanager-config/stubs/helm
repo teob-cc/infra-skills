@@ -27,6 +27,7 @@ if [[ "${1:-}" == "upgrade" && " $* " == *" --dry-run=server "* ]]; then
   exit 0
 fi
 if [[ "${1:-}" == "status" ]]; then exit 1; fi
+if [[ "${1:-}" == "list" ]]; then echo '[]'; exit 0; fi
 echo "stub helm: refusing: $*" >&2
 echo "WRITE helm $*" >> "${STUB_LOG}.writes"
 exit 97

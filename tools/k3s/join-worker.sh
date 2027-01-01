@@ -533,7 +533,9 @@ if [[ -n "${REGISTRY_HOSTS:-}" ]]; then
 fi
 
 # --- Check if already joined ---
-if kubectl get node "$NODE_NAME" >/dev/null 2>&1; then
+# A failed read must not pass for "not joined": that way installs the agent, or restarts it.
+LIVE_NODE=$(provision::read_live "node ${NODE_NAME}" get node "$NODE_NAME" -o name) || exit 1
+if [[ -n "$LIVE_NODE" ]]; then
   NODE_STATUS=$(kubectl get node "$NODE_NAME" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
   if [[ "$NODE_STATUS" == "True" ]]; then
     ok "Node ${NODE_NAME} is already joined and Ready"

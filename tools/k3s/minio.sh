@@ -93,7 +93,8 @@ log "namespace ${NS}, host ${MINIO_HOST}, image ${MINIO_IMAGE}"
 kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
 
 # Root credentials: generate once, keep forever (re-runs must not rotate them under a running server).
-if ! kubectl -n "$NS" get secret minio-root >/dev/null 2>&1; then
+live_root=$(provision::read_live "Secret ${NS}/minio-root" -n "$NS" get secret minio-root -o name) || exit 1
+if [[ -z "$live_root" ]]; then
   log "generating root credentials (secret minio-root)"
   kubectl -n "$NS" create secret generic minio-root \
     --from-literal=MINIO_ROOT_USER="admin-$(openssl rand -hex 4)" \

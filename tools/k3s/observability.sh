@@ -457,6 +457,13 @@ fi
 UCE_PG_DATABASE="${UCE_PG_DATABASE:-storeback}"
 UCE_PG_RO_ROLE="${UCE_PG_RO_ROLE:-grafana_ro}"
 UCE_GRAFANA_PG_SECRET="${UCE_GRAFANA_PG_SECRET:-grafana-uce-pg}"
+# An Opaque Secret with one key as JSON, the value from stdin (never an argument).
+# Usage: printf '%s' "$value" | opaque_secret_object NAME KEY
+opaque_secret_object() {
+  jq -Rs --arg n "$1" --arg ns "$NAMESPACE_OBSERVABILITY" --arg k "$2" \
+    '{apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {name: $n, namespace: $ns}, data: {($k): @base64}}'
+}
+
 # Flipped to "true" by ensure_grafana_pg_readonly once role+secret are in place.
 UCE_PG_DATASOURCE_READY="false"
 
@@ -479,16 +486,24 @@ UCE_PG_DATASOURCE_READY="false"
 # Best-effort by design: a cluster without the app DB yet (or without the CNPG
 # pod up) should still get Prometheus + Loki + every other dashboard. On failure
 # we warn and continue; the datasource is simply omitted.
-ensure_grafana_pg_readonly() {
+#
+# A password Secret that cannot be read is not "no password yet": that returns 1, before the role
+# gets a new password. The caller stops on it.
+ensure_grafana_pg_readonly() { provision::without_xtrace _ensure_grafana_pg_readonly; }
+_ensure_grafana_pg_readonly() {
   local ns="${NAMESPACE_OBSERVABILITY}"
   local pg_ns="${NAMESPACE_POSTGRES:-postgres}"
-  local pw=""
+  local pw="" pw_b64
 
   if [[ -n "${UCE_GRAFANA_PG_PASSWORD:-}" ]]; then
     pw="${UCE_GRAFANA_PG_PASSWORD}"
   else
-    pw="$(kubectl -n "$ns" get secret "$UCE_GRAFANA_PG_SECRET" \
-            -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+    pw_b64=$(provision::read_live "Secret ${ns}/${UCE_GRAFANA_PG_SECRET}" \
+      -n "$ns" get secret "$UCE_GRAFANA_PG_SECRET" -o jsonpath='{.data.password}') || return 1
+    pw=$(printf '%s' "$pw_b64" | base64 -d 2>/dev/null) || {
+      err "The password in Secret ${ns}/${UCE_GRAFANA_PG_SECRET} is not base64; nothing was changed."
+      return 1
+    }
   fi
 
   if [[ -z "$pw" ]]; then
@@ -546,9 +561,8 @@ SQL
 
   # Here and wherever this script writes a Secret: kubectl's error can hold the value (a refused
   # update prints the patch), so it is hidden and the script says what failed.
-  kubectl -n "$ns" create secret generic "$UCE_GRAFANA_PG_SECRET" \
-    --from-literal=password="$pw" \
-    --dry-run=client -o yaml | kubectl apply -f - >/dev/null 2>&1 || {
+  printf '%s' "$pw" | opaque_secret_object "$UCE_GRAFANA_PG_SECRET" password \
+    | kubectl apply -f - >/dev/null 2>&1 || {
     warn "Could not write Secret ${ns}/${UCE_GRAFANA_PG_SECRET} (kubectl's error is not shown, it can hold the password)."
     warn "Skipping the Postgres-UCE datasource; the shops dashboard will stay empty."
     UCE_PG_DATASOURCE_READY="false"
@@ -742,15 +756,24 @@ EOF
 # server.root_url, security.allow_embedding (a framing page would go blank), and every
 # datasource by name (Prometheus-<name> included). Only names and flags are compared,
 # never secret values. Exits the script on a regression unless
-# ALLOW_GRAFANA_REGRESSION=true. No live release (first install) passes.
-grafana_values_guard() {
-  local new_file="$1" live_json new_json lost
-  live_json=$(helm get values grafana -n "$NAMESPACE_OBSERVABILITY" -o json 2>/dev/null || true)
+# ALLOW_GRAFANA_REGRESSION=true. No live release (first install) passes; a release whose values
+# cannot be read does not. Both sets of values hold the admin password, so they reach jq on stdin.
+grafana_values_guard() { provision::without_xtrace _grafana_values_guard "$@"; }
+_grafana_values_guard() {
+  local new_file="$1" live_release live_json new_json lost
+  live_release=$(provision::read_helm_release "$NAMESPACE_OBSERVABILITY" grafana) || exit 1
+  [[ -n "$live_release" ]] || return 0
+  live_json=$(helm get values grafana -n "$NAMESPACE_OBSERVABILITY" -o json) || {
+    err "Could not read the values of the live Grafana release (Helm's error is above), so this run cannot tell"
+    err "what the upgrade would remove from it. Nothing was changed in Grafana; re-run when the cluster answers."
+    exit 1
+  }
   if [[ -z "$live_json" || "$live_json" == "null" ]]; then
     return 0
   fi
-  new_json=$(yq eval -o=json '.' "$new_file")
-  lost=$(jq -rn --argjson live "$live_json" --argjson new "$new_json" '
+  new_json=$(yq eval -o=json '.' "$new_file") || exit 1
+  lost=$(printf '%s\n%s\n' "$live_json" "$new_json" | jq -rs '
+    (if length == 2 then . else error("expected the live and the new values") end) | .[0] as $live | .[1] as $new |
     def sso: (.["grafana.ini"]["auth.generic_oauth"].enabled // "") | tostring;
     def dsnames: [.datasources["datasources.yaml"].datasources[]?.name];
     [ (if ($live|sso) == "true" and ($new|sso) != "true"
@@ -763,7 +786,10 @@ grafana_values_guard() {
           and ($new["grafana.ini"].security.allow_embedding // "" | tostring) != "true"
          then "grafana.ini security.allow_embedding (GRAFANA_FRAME_ANCESTORS)" else empty end),
       (($live|dsnames) - ($new|dsnames) | .[] | "datasource \(.)")
-    ] | .[]')
+    ] | .[]') || {
+    err "Could not compare the live Grafana values with the new ones. Nothing was changed in Grafana."
+    exit 1
+  }
   if [[ -z "$lost" ]]; then
     info "✓ New Grafana values keep the live release's SSO, root_url and datasources"
     return 0
@@ -1019,11 +1045,13 @@ prometheus_export_store_secret() { # <apply: true|false>
 # The export credential: reuse the cluster's Secret, restore it from the SOPS copy, or generate
 # it (first run, or an incomplete Secret). The password never leaves pipes: it is not printed,
 # not an argument, and the only file it touches is the git-ignored plaintext the store step
-# removes again.
-prometheus_export_ensure_secret() {
+# removes again. A Secret that cannot be read stops the step: a new password would cut off every
+# reading cluster.
+prometheus_export_ensure_secret() { provision::without_xtrace _prometheus_export_ensure_secret; }
+_prometheus_export_ensure_secret() {
   local ns="$NAMESPACE_OBSERVABILITY" json state
   local sops_file="${ENVS_ROOT}/${ENV_NAME}/secrets.sops/${PROMETHEUS_EXPORT_SECRET}.yaml"
-  json=$(kubectl -n "$ns" get secret "$PROMETHEUS_EXPORT_SECRET" -o json 2>/dev/null || true)
+  json=$(provision::read_live "Secret ${ns}/${PROMETHEUS_EXPORT_SECRET}" -n "$ns" get secret "$PROMETHEUS_EXPORT_SECRET" -o json) || return 1
   if [[ -z "$json" && -f "$sops_file" ]]; then
     log "Secret ${ns}/${PROMETHEUS_EXPORT_SECRET} missing; restoring it from ${sops_file#"${ENVS_ROOT}/"}"
     if ! sops -d "$sops_file" 2>/dev/null | kubectl apply -f - >/dev/null 2>&1; then
@@ -1032,7 +1060,7 @@ prometheus_export_ensure_secret() {
       err "which would cut off every reading cluster. Apply it (tools/sops/apply.sh ${ENV_NAME}) and re-run."
       return 1
     fi
-    json=$(kubectl -n "$ns" get secret "$PROMETHEUS_EXPORT_SECRET" -o json 2>/dev/null || true)
+    json=$(provision::read_live "Secret ${ns}/${PROMETHEUS_EXPORT_SECRET}" -n "$ns" get secret "$PROMETHEUS_EXPORT_SECRET" -o json) || return 1
   fi
   state=$(printf '%s' "${json:-null}" | jq -r --arg u "$PROMETHEUS_EXPORT_USER" '
     if . == null then "missing"
@@ -1212,8 +1240,58 @@ ensure_dns_records() {
   fi
 }
 
+# A labelled placeholder for a Secret that Alertmanager mounts. `create`: it fails when the Secret
+# is there after all, and leaves that one alone.
+# Usage: create_placeholder_secret NAME --from-literal=KEY=VALUE...
+create_placeholder_secret() {
+  local name="$1"; shift
+  kubectl -n "$NAMESPACE_OBSERVABILITY" create secret generic "$name" "$@" --dry-run=client -o yaml \
+    | kubectl label --local -f - -o yaml infra-skills/placeholder=true \
+    | kubectl create -f - >/dev/null || {
+    err "Could not create the placeholder Secret ${NAMESPACE_OBSERVABILITY}/${name} (kubectl's error is above); re-run."
+    return 1
+  }
+}
+
+# Sets GRAFANA_ADMIN_PASSWORD: the operator's, else the one in secret/grafana, else a new one. Only
+# a Secret that is not there, or has no password, leads to a new one: Grafana would not take it.
+resolve_grafana_admin_password() { provision::without_xtrace _resolve_grafana_admin_password; }
+_resolve_grafana_admin_password() {
+  local ns="$NAMESPACE_OBSERVABILITY" b64
+  if [[ -n "${GRAFANA_ADMIN_PASSWORD:-}" ]]; then
+    log "Grafana admin password: GRAFANA_ADMIN_PASSWORD from the environment."
+    return 0
+  fi
+  b64=$(provision::read_live "Secret ${ns}/grafana" -n "$ns" get secret grafana -o jsonpath='{.data.admin-password}') || return 1
+  GRAFANA_ADMIN_PASSWORD=$(printf '%s' "$b64" | base64 -d 2>/dev/null) || {
+    err "The admin-password in Secret ${ns}/grafana is not base64; nothing was changed."
+    return 1
+  }
+  if [[ -n "$GRAFANA_ADMIN_PASSWORD" ]]; then
+    log "Grafana admin password: reusing the one in secret/grafana (admin-password)."
+    return 0
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    GRAFANA_ADMIN_PASSWORD="$(openssl rand -base64 32 | tr -d '\n' | tr -d '=/' | cut -c1-24)"
+  else
+    GRAFANA_ADMIN_PASSWORD="$(dd if=/dev/urandom bs=1 count=32 2>/dev/null | base64 | tr -d '\n' | tr -d '=/' | cut -c1-24)"
+  fi
+  log "Grafana admin password: none in secret/grafana yet (first install) - generated one."
+}
+
+# Secret grafana-dex-secret, which the Grafana pod gets as environment (envFromSecret).
+write_grafana_dex_secret() { provision::without_xtrace _write_grafana_dex_secret; }
+_write_grafana_dex_secret() {
+  printf '%s' "$DEX_CLIENT_SECRET_GRAFANA" | opaque_secret_object grafana-dex-secret client-secret \
+    | kubectl apply -f - >/dev/null 2>&1 || {
+    err "Could not write Secret ${NAMESPACE_OBSERVABILITY}/grafana-dex-secret (kubectl's error is not shown, it can hold the client secret)"
+    return 1
+  }
+}
+
 # --- Register Dex client for Grafana ---
-register_dex_grafana_client() {
+register_dex_grafana_client() { provision::without_xtrace _register_dex_grafana_client; }
+_register_dex_grafana_client() {
   if [[ "$SKIP_SSO" == "true" ]]; then
     info "Skipping Dex client registration (--skip-sso)"
     return 0
@@ -1237,8 +1315,8 @@ register_dex_grafana_client() {
     return 1
   }
   
-  # Export for use in Grafana configuration
-  export DEX_CLIENT_SECRET_GRAFANA="$dex_client_secret"
+  # For the Grafana configuration below. Not exported: no child process needs it.
+  DEX_CLIENT_SECRET_GRAFANA="$dex_client_secret"
   
   info "✓ Dex client registered for Grafana"
   info "  Redirect URI: ${redirect_uris}"
@@ -1391,7 +1469,8 @@ if [[ "$SKIP_PROMTAIL" != "true" && "$LOG_SHIPPER" != "alloy" ]]; then
   log "=== Phase 2: Installing Promtail (log shipper) ==="
 
   # Going back from Alloy: both DaemonSets would ship every line twice.
-  if helm status alloy -n "$NAMESPACE_OBSERVABILITY" >/dev/null 2>&1; then
+  other_shipper=$(provision::read_helm_release "$NAMESPACE_OBSERVABILITY" alloy) || exit 1
+  if [[ -n "$other_shipper" ]]; then
     err "LOG_SHIPPER=promtail but the alloy release exists in ${NAMESPACE_OBSERVABILITY}; refusing to run both."
     err "  Roll back with: helm uninstall alloy -n ${NAMESPACE_OBSERVABILITY}, then re-run. Promtail resumes from its positions at the cutover, so lines Alloy shipped since then may be sent twice."
     exit 1
@@ -1588,7 +1667,8 @@ EOF
 
   # Promtail first, so the two never ship the same lines; Promtail writes its positions
   # on shutdown and Alloy picks them up. The gap delays logs, it does not lose them.
-  if helm status promtail -n "$NAMESPACE_OBSERVABILITY" >/dev/null 2>&1; then
+  other_shipper=$(provision::read_helm_release "$NAMESPACE_OBSERVABILITY" promtail) || exit 1
+  if [[ -n "$other_shipper" ]]; then
     log "Uninstalling the promtail release (replaced by Alloy) ..."
     helm uninstall promtail -n "$NAMESPACE_OBSERVABILITY" --wait --timeout 5m
   fi
@@ -1616,7 +1696,9 @@ if [[ "$SKIP_PROMETHEUS" != "true" && "$RULES_ONLY" != "true" ]]; then
   # Install Prometheus Operator CRDs to enable ServiceMonitor resources
   # This allows applications to define ServiceMonitors even if we use standalone Prometheus
   # Note: We install CRDs separately because we use standalone Prometheus, not Prometheus Operator
-  if ! kubectl get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1; then
+  live_crd=$(provision::read_live "CRD servicemonitors.monitoring.coreos.com" \
+    get crd servicemonitors.monitoring.coreos.com -o name) || exit 1
+  if [[ -z "$live_crd" ]]; then
     log "Installing Prometheus Operator CRDs..."
     
     # Try method 1: Install via prometheus-operator Helm chart (CRDs only, no operator)
@@ -1662,7 +1744,8 @@ if [[ "$SKIP_PROMETHEUS" != "true" && "$RULES_ONLY" != "true" ]]; then
       
       installed_count=0
       for crd_name in "${CRD_NAMES[@]}"; do
-        if ! kubectl get crd "$crd_name" >/dev/null 2>&1; then
+        live_crd=$(provision::read_live "CRD ${crd_name}" get crd "$crd_name" -o name) || exit 1
+        if [[ -z "$live_crd" ]]; then
           file_component=$(get_crd_file_component "$crd_name")
           if [[ -z "$file_component" ]]; then
             warn "  Unknown CRD: $crd_name, skipping"
@@ -1774,8 +1857,11 @@ if [[ "$SKIP_PROMETHEUS" != "true" ]]; then
       }
     fi
     DEADMAN_ENABLED=true
-  elif kubectl -n "$NAMESPACE_OBSERVABILITY" get secret alertmanager-deadman >/dev/null 2>&1; then
-    DEADMAN_ENABLED=true
+  else
+    # Like the other receiver Secrets below: one that cannot be read must not switch the receiver off.
+    live_secret=$(provision::read_live "Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman" \
+      -n "$NAMESPACE_OBSERVABILITY" get secret alertmanager-deadman -o name) || exit 1
+    [[ -z "$live_secret" ]] || DEADMAN_ENABLED=true
   fi
   if [[ "$DEADMAN_ENABLED" == "true" ]]; then
     info "Dead-man's switch on: Watchdog heartbeats go to the URL in Secret alertmanager-deadman"
@@ -1805,9 +1891,12 @@ if [[ "$SKIP_PROMETHEUS" != "true" ]]; then
   SLACK_RECEIVER_BLOCK=""
   slack_channel_re='^[#@]?[A-Za-z0-9._-]+$'
   slack_link_re='^https?://[A-Za-z0-9._~:/?#@!&=+%,;-]+$'
-  if kubectl -n "$NAMESPACE_OBSERVABILITY" get secret alertmanager-slack >/dev/null 2>&1; then
-    if ! kubectl -n "$NAMESPACE_OBSERVABILITY" get secret alertmanager-slack -o json 2>/dev/null \
-        | jq -e '(.data.token // "") | length > 0' >/dev/null; then
+  # "absent", "no" or "yes": does it have a token (jq prints nothing for no input).
+  slack_token=$(provision::read_live "Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-slack" \
+    -n "$NAMESPACE_OBSERVABILITY" get secret alertmanager-slack -o json \
+    | jq -rs 'if length == 0 then "absent" elif (.[0].data.token // "") != "" then "yes" else "no" end') || exit 1
+  if [[ "$slack_token" != "absent" ]]; then
+    if [[ "$slack_token" != "yes" ]]; then
       warn "Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-slack has no 'token' key; Slack receiver stays off"
     elif [[ ! "$ALERTMANAGER_SLACK_CHANNEL" =~ $slack_channel_re ]]; then
       err "ALERTMANAGER_SLACK_CHANNEL='${ALERTMANAGER_SLACK_CHANNEL}' is not a channel name or id (like \"#infra-alerts\" or C0123ABCD)"
@@ -4109,48 +4198,50 @@ EOF
   # The canonical secret lives in `default` (applied via SOPS; app workloads consume it
   # via envFrom); mirror it here so Alertmanager's extraSecretMounts can find it.
   # A dry run writes nothing: it only reports what is missing.
+  # Only an answer that a Secret is not there leads to a placeholder, and a placeholder or a copy is
+  # created, never applied: a real Secret cannot be replaced by it.
+  live_resend=$(provision::read_live "Secret ${NAMESPACE_OBSERVABILITY}/resend-api-key" \
+    -n "$NAMESPACE_OBSERVABILITY" get secret resend-api-key -o name) || exit 1
+  live_telegram=$(provision::read_live "Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-telegram" \
+    -n "$NAMESPACE_OBSERVABILITY" get secret alertmanager-telegram -o name) || exit 1
   if [[ "$DRY_RUN" == "true" ]]; then
-    for s in resend-api-key alertmanager-telegram; do
-      kubectl -n "$NAMESPACE_OBSERVABILITY" get secret "$s" >/dev/null 2>&1 \
-        || warn "Dry run: Secret ${NAMESPACE_OBSERVABILITY}/$s is missing; a real run creates a placeholder"
-    done
-  elif kubectl -n default get secret resend-api-key >/dev/null 2>&1; then
-    if ! kubectl -n "$NAMESPACE_OBSERVABILITY" get secret resend-api-key >/dev/null 2>&1; then
+    [[ -n "$live_resend" ]] \
+      || warn "Dry run: Secret ${NAMESPACE_OBSERVABILITY}/resend-api-key is missing; a real run creates a placeholder"
+    [[ -n "$live_telegram" ]] \
+      || warn "Dry run: Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-telegram is missing; a real run creates a placeholder"
+  elif [[ -z "$live_resend" ]]; then
+    source_resend=$(provision::read_live "Secret default/resend-api-key" \
+      -n default get secret resend-api-key -o name) || exit 1
+    if [[ -n "$source_resend" ]]; then
       info "Mirroring resend-api-key from default → ${NAMESPACE_OBSERVABILITY} for Alertmanager SMTP"
       kubectl -n default get secret resend-api-key -o yaml \
         | sed -E 's/^(  namespace:).*/\1 '"$NAMESPACE_OBSERVABILITY"'/; /(resourceVersion|uid|creationTimestamp):/d' \
-        | kubectl -n "$NAMESPACE_OBSERVABILITY" apply -f - >/dev/null 2>&1 || {
+        | kubectl -n "$NAMESPACE_OBSERVABILITY" create -f - >/dev/null 2>&1 || {
         err "Could not copy Secret default/resend-api-key to ${NAMESPACE_OBSERVABILITY} (kubectl's error is not shown, it can hold the key)"
         exit 1
       }
+    else
+      # Alertmanager mounts this Secret unconditionally; without it the pod never starts and
+      # `helm --wait` below times out, failing the whole step. A fresh self-service environment
+      # legitimately has no SMTP relay yet, so install a labelled placeholder: Alertmanager
+      # starts, email delivery fails (visibly, in its log) until the real key is applied.
+      warn "resend-api-key Secret not found in 'default' namespace -- creating a PLACEHOLDER."
+      warn "Email alert delivery is NOT configured. To enable it, apply the real Secret:"
+      warn "  sops -d \$INFRA_ENVS_ROOT/${ENV_NAME}/secrets.sops/resend-api-key.yaml | kubectl apply -f -"
+      warn "then re-run this script (it mirrors the key into ${NAMESPACE_OBSERVABILITY})."
+      create_placeholder_secret resend-api-key --from-literal=api_key=unconfigured || exit 1
     fi
-  elif ! kubectl -n "$NAMESPACE_OBSERVABILITY" get secret resend-api-key >/dev/null 2>&1; then
-    # Alertmanager mounts this Secret unconditionally; without it the pod never starts and
-    # `helm --wait` below times out, failing the whole step. A fresh self-service environment
-    # legitimately has no SMTP relay yet, so install a labelled placeholder: Alertmanager
-    # starts, email delivery fails (visibly, in its log) until the real key is applied.
-    warn "resend-api-key Secret not found in 'default' namespace -- creating a PLACEHOLDER."
-    warn "Email alert delivery is NOT configured. To enable it, apply the real Secret:"
-    warn "  sops -d \$INFRA_ENVS_ROOT/${ENV_NAME}/secrets.sops/resend-api-key.yaml | kubectl apply -f -"
-    warn "then re-run this script (it mirrors the key into ${NAMESPACE_OBSERVABILITY})."
-    kubectl -n "$NAMESPACE_OBSERVABILITY" create secret generic resend-api-key \
-      --from-literal=api_key=unconfigured --dry-run=client -o yaml \
-      | kubectl label --local -f - -o yaml infra-skills/placeholder=true \
-      | kubectl apply -f - >/dev/null
   fi
 
   # Alertmanager also mounts the alertmanager-telegram secret unconditionally, so a
   # missing one wedges the pod exactly like a missing resend-api-key. An env
   # provisioned without either has no Alertmanager at all — and nothing pages when
   # a public site goes down, which is exactly how such a gap gets discovered.
-  if [[ "$DRY_RUN" != "true" ]] && ! kubectl -n "$NAMESPACE_OBSERVABILITY" get secret alertmanager-telegram >/dev/null 2>&1; then
+  if [[ "$DRY_RUN" != "true" && -z "$live_telegram" ]]; then
     warn "alertmanager-telegram Secret not found in '${NAMESPACE_OBSERVABILITY}' namespace -- creating a PLACEHOLDER."
     warn "Telegram alert delivery is NOT configured. Apply the real Secret before relying on alerting:"
     warn "  sops -d \$INFRA_ENVS_ROOT/${ENV_NAME}/secrets.sops/alertmanager-telegram.yaml | kubectl apply -f -"
-    kubectl -n "$NAMESPACE_OBSERVABILITY" create secret generic alertmanager-telegram \
-      --from-literal=bot_token=unconfigured --from-literal=chat_id=0 --dry-run=client -o yaml \
-      | kubectl label --local -f - -o yaml infra-skills/placeholder=true \
-      | kubectl apply -f - >/dev/null
+    create_placeholder_secret alertmanager-telegram --from-literal=bot_token=unconfigured --from-literal=chat_id=0 || exit 1
   fi
 
   # Merge env-provided alert groups (fragments with a top-level 'groups:' list)
@@ -4537,25 +4628,10 @@ if [[ "$SKIP_GRAFANA" != "true" ]]; then
   # admin login and the API calls below failed until reset by hand (2026-10-11).
   # Precedence: GRAFANA_ADMIN_PASSWORD from the environment > the one in the chart's
   # secret/grafana (key admin-password) > generated, on first install only.
-  if [[ -n "${GRAFANA_ADMIN_PASSWORD:-}" ]]; then
-    log "Grafana admin password: GRAFANA_ADMIN_PASSWORD from the environment."
-  else
-    GRAFANA_ADMIN_PASSWORD="$(kubectl -n "$NAMESPACE_OBSERVABILITY" get secret grafana \
-      -o jsonpath='{.data.admin-password}' 2>/dev/null | base64 -d 2>/dev/null || true)"
-    if [[ -n "$GRAFANA_ADMIN_PASSWORD" ]]; then
-      log "Grafana admin password: reusing the one in secret/grafana (admin-password)."
-    else
-      if command -v openssl >/dev/null 2>&1; then
-        GRAFANA_ADMIN_PASSWORD="$(openssl rand -base64 32 | tr -d '\n' | tr -d '=/' | cut -c1-24)"
-      else
-        GRAFANA_ADMIN_PASSWORD="$(dd if=/dev/urandom bs=1 count=32 2>/dev/null | base64 | tr -d '\n' | tr -d '=/' | cut -c1-24)"
-      fi
-      log "Grafana admin password: none in secret/grafana yet (first install) - generated one."
-    fi
-  fi
-  
+  resolve_grafana_admin_password || exit 1
+
   # Read-only PG role + password secret for the "UCE - shops & activity" dashboard.
-  ensure_grafana_pg_readonly || true
+  ensure_grafana_pg_readonly || exit 1
 
   grafana_values=$(mktemp -t grafana-values-XXXX.yaml)
   trap 'rm -f "$grafana_values"' EXIT
@@ -4608,8 +4684,9 @@ if [[ "$SKIP_GRAFANA" != "true" ]]; then
   grafana_extra_datasources="$uce_pg_datasource_block"
   grafana_env_value_from="$uce_pg_env_block"
   if [[ -n "$GRAFANA_REMOTE_PROMETHEUS" ]]; then
-    remote_prom_keys=$(kubectl -n "$NAMESPACE_OBSERVABILITY" get secret "$GRAFANA_REMOTE_PROMETHEUS_SECRET" -o json 2>/dev/null \
-      | jq -r '.data // {} | keys[]' 2>/dev/null || true)
+    remote_prom_keys=$(provision::read_live "Secret ${NAMESPACE_OBSERVABILITY}/${GRAFANA_REMOTE_PROMETHEUS_SECRET}" \
+      -n "$NAMESPACE_OBSERVABILITY" get secret "$GRAFANA_REMOTE_PROMETHEUS_SECRET" -o json \
+      | jq -r '.data // {} | keys[]') || exit 1
     if [[ -z "$remote_prom_keys" ]]; then
       warn "Secret ${NAMESPACE_OBSERVABILITY}/${GRAFANA_REMOTE_PROMETHEUS_SECRET} is missing or empty; no remote Prometheus datasource this run."
     fi
@@ -4878,7 +4955,7 @@ EOF
   # Add GitHub SSO configuration if Dex is available. The grafana.ini key exists only here, so
   # what GRAFANA_FRAME_ANCESTORS asks of grafana.ini lands here too (grafana_ini_written).
   grafana_ini_written=false
-  if [[ "$SKIP_SSO" != "true" && -n "${DEX_CLIENT_SECRET_GRAFANA:-}" ]]; then
+  if [[ "$SKIP_SSO" != "true" ]] && provision::is_set DEX_CLIENT_SECRET_GRAFANA; then
     # GitHub org for the role mapping. secrets.plain is only a local cache and is often
     # stale or missing (secrets.sops is the truth), and a missing org used to drop the
     # whole SSO block with a warning - how prod lost SSO on 2026-08-23. Fall back to the
@@ -4889,8 +4966,9 @@ EOF
       github_org=$(provision::yaml_get "$oauth_file" .stringData.githubOrg)
     fi
     if [[ -z "$github_org" ]]; then
-      github_org=$(kubectl -n "$NAMESPACE_SSO" get configmap dex-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null \
-        | yq eval '[.connectors[] | select(.type == "github") | .config.orgs[0].name][0] // ""' - 2>/dev/null || true)
+      github_org=$(provision::read_live "ConfigMap ${NAMESPACE_SSO}/dex-config" \
+        -n "$NAMESPACE_SSO" get configmap dex-config -o jsonpath='{.data.config\.yaml}' \
+        | { yq eval '[.connectors[] | select(.type == "github") | .config.orgs[0].name][0] // ""' - 2>/dev/null || true; }) || exit 1
       [[ -n "$github_org" ]] && info "GitHub org for Grafana roles taken from the live Dex config: ${github_org}"
     fi
 
@@ -4898,12 +4976,7 @@ EOF
       log "Configuring GitHub SSO via Dex ..."
       
       # Create a secret for the Dex client secret
-      kubectl -n "$NAMESPACE_OBSERVABILITY" create secret generic grafana-dex-secret \
-        --from-literal=client-secret="${DEX_CLIENT_SECRET_GRAFANA}" \
-        --dry-run=client -o yaml | kubectl apply -f - 2>/dev/null || {
-        err "Could not write Secret ${NAMESPACE_OBSERVABILITY}/grafana-dex-secret (kubectl's error is not shown, it can hold the client secret)"
-        exit 1
-      }
+      write_grafana_dex_secret || exit 1
       
       cat >> "$grafana_values" <<EOF
 
@@ -4982,8 +5055,14 @@ EOF
 
   # With Pomerium in the sso namespace the UI goes through it (ensure_grafana_pomerium, after
   # the install) and the chart gets no ingress; without it the chart's ingress exposes Grafana.
+  # A failed read must not take the second way: that Grafana would be open to the internet.
   GRAFANA_VIA_POMERIUM=false
-  if [[ -n "${GRAFANA_HOST:-}" ]] && kubectl -n "$NAMESPACE_SSO" get svc pomerium-proxy >/dev/null 2>&1; then
+  live_pomerium=""
+  if [[ -n "${GRAFANA_HOST:-}" ]]; then
+    live_pomerium=$(provision::read_live "Service ${NAMESPACE_SSO}/pomerium-proxy" \
+      -n "$NAMESPACE_SSO" get svc pomerium-proxy -o name) || exit 1
+  fi
+  if [[ -n "$live_pomerium" ]]; then
     GRAFANA_VIA_POMERIUM=true
     info "Grafana will be exposed at: https://${GRAFANA_HOST}/ (behind Pomerium)"
   elif [[ -n "${GRAFANA_HOST:-}" ]]; then
@@ -5105,7 +5184,7 @@ if [[ "$SKIP_GRAFANA" != "true" ]]; then
   log "  Admin: admin (password: kubectl -n ${NAMESPACE_OBSERVABILITY} get secret grafana -o jsonpath='{.data.admin-password}' | base64 -d)"
   log "  Storage: ${GRAFANA_STORAGE_SIZE} (${GRAFANA_STORAGE_CLASS})"
   
-  if [[ "$SKIP_SSO" != "true" && -n "${DEX_CLIENT_SECRET_GRAFANA:-}" ]]; then
+  if [[ "$SKIP_SSO" != "true" ]] && provision::is_set DEX_CLIENT_SECRET_GRAFANA; then
     log "  SSO: Enabled (GitHub via Dex)"
   else
     log "  SSO: Disabled"

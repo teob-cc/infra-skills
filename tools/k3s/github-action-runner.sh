@@ -697,7 +697,11 @@ detect_custom_runner_image() {
   info "Checking if custom runner image exists in Harbor..."
   
   # Check if Harbor credentials are available
-  if ! kubectl -n harbor get secret harbor-robot-runner >/dev/null 2>&1; then
+  # (a failed read stops the run: without the detection the vanilla image replaces the custom one)
+  local live_robot
+  live_robot=$(provision::read_live "Secret harbor/harbor-robot-runner" \
+    -n harbor get secret harbor-robot-runner -o name) || exit 1
+  if [[ -z "$live_robot" ]]; then
     info "  Harbor credentials not found, skipping custom runner image detection"
     return 0
   fi
@@ -752,6 +756,18 @@ detect_custom_runner_image() {
       info "  ✓ Custom runner image found but no runner deployment exists"
       info "  Will create deployment with custom runner image"
       CUSTOM_RUNNER_IMAGE=true
+    fi
+  elif [[ "$api_check" != "200" && "$api_check" != "404" && "$CUSTOM_RUNNER_IMAGE" != "true" ]]; then
+    # No answer about the image. Runners that already use it keep it; the vanilla image would replace it.
+    local deployed_image
+    deployed_image=$(provision::read_live "RunnerDeployment ${NAMESPACE_RUNNER}/${ENV_NAME}-runners" -n "$NAMESPACE_RUNNER" \
+      get runnerdeployment "${ENV_NAME}-runners" -o jsonpath='{.spec.template.spec.image}') || exit 1
+    warn "  Harbor did not say whether ${custom_runner_image} exists (HTTP ${api_check})"
+    if [[ "$deployed_image" == "$custom_runner_image" ]]; then
+      warn "  The runners use it already, so they keep it"
+      CUSTOM_RUNNER_IMAGE=true
+    else
+      warn "  Will use vanilla runner image; re-run when Harbor answers, or pass --custom-runner"
     fi
   else
     info "  Custom runner image not found in Harbor: ${custom_runner_image}"
@@ -814,7 +830,11 @@ create_runner_deployment() {
   local maven_volume_mount=""
   local maven_volume=""
   
-  if kubectl -n "$NAMESPACE_RUNNER" get secret nexus-credentials >/dev/null 2>&1; then
+  # A failed read stops the run: the deployment below would be rewritten without the credentials.
+  local live
+  live=$(provision::read_live "Secret ${NAMESPACE_RUNNER}/nexus-credentials" \
+    -n "$NAMESPACE_RUNNER" get secret nexus-credentials -o name) || exit 1
+  if [[ -n "$live" ]]; then
     nexus_env_vars="
             - name: NEXUS_USERNAME
               valueFrom:
@@ -839,7 +859,9 @@ create_runner_deployment() {
     info "  Will inject NEXUS_USERNAME, NEXUS_PASSWORD, NEXUS_URL, NEXUS_REGISTRY into runner pods"
     
     # Check if Maven settings ConfigMap exists
-    if kubectl -n "$NAMESPACE_RUNNER" get configmap maven-settings >/dev/null 2>&1; then
+    live=$(provision::read_live "ConfigMap ${NAMESPACE_RUNNER}/maven-settings" \
+      -n "$NAMESPACE_RUNNER" get configmap maven-settings -o name) || exit 1
+    if [[ -n "$live" ]]; then
       maven_volume_mount="
         - name: maven-settings
           mountPath: /root/.m2
@@ -854,7 +876,9 @@ create_runner_deployment() {
   
   # Check if PostgreSQL credentials are available
   local postgres_env_vars=""
-  if kubectl -n "$NAMESPACE_RUNNER" get secret postgres-credentials >/dev/null 2>&1; then
+  live=$(provision::read_live "Secret ${NAMESPACE_RUNNER}/postgres-credentials" \
+    -n "$NAMESPACE_RUNNER" get secret postgres-credentials -o name) || exit 1
+  if [[ -n "$live" ]]; then
     postgres_env_vars="
             - name: POSTGRES_HOST
               valueFrom:
