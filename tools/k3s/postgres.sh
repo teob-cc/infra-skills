@@ -2599,7 +2599,7 @@ live_primary_pod() {
 # jq reads them as one input (-s): else only the last document decides its exit code.
 yaml_objects() {
   local docs
-  docs=$(yq eval -o=json -I=0 '[., [... | select(tag == "!!merge") | tag], [.. | select(tag == "!!map") |
+  docs=$(yq eval -o=json -I=0 '[., [... | select(tag == "!!merge") | tag], [.. | select(kind == "map") |
     [to_entries | .[] | [.key, (.key | tag), (.value | tag)]]]]' - 2>/dev/null) || return 1
   printf '%s\n' "$docs" | jq -c -s 'def flat: if type != "object" then empty
       elif (.items | type) == "array" then .items[] | flat else . end;
@@ -2999,10 +2999,12 @@ ensure_backup_s3_secret() {
 # Every step is a no-op when it is already in place (user add re-sets the same key).
 ensure_minio_bucket_and_user() {
   local ns="$NAMESPACE_MINIO" access secret_key
-  access=$(kubectl -n "$NAMESPACE_POSTGRES" get secret "$PG_BACKUP_S3_SECRET" \
-             -o jsonpath='{.data.ACCESS_KEY_ID}' | base64 -d)
-  secret_key=$(kubectl -n "$NAMESPACE_POSTGRES" get secret "$PG_BACKUP_S3_SECRET" \
-             -o jsonpath='{.data.ACCESS_SECRET_KEY}' | base64 -d)
+  access=$(provision::read_live "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET}" -n "$NAMESPACE_POSTGRES" \
+             get secret "$PG_BACKUP_S3_SECRET" -o jsonpath='{.data.ACCESS_KEY_ID}') || return 1
+  secret_key=$(provision::read_live "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET}" -n "$NAMESPACE_POSTGRES" \
+             get secret "$PG_BACKUP_S3_SECRET" -o jsonpath='{.data.ACCESS_SECRET_KEY}') || return 1
+  access=$(printf '%s' "$access" | base64 -d) && secret_key=$(printf '%s' "$secret_key" | base64 -d) || {
+    err "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET}: a value is not valid base64"; return 1; }
   if [[ -z "$access" || -z "$secret_key" ]]; then
     err "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET} lacks ACCESS_KEY_ID or ACCESS_SECRET_KEY"
     return 1
@@ -3051,7 +3053,9 @@ ensure_backup_object_store() {
   wal_archive_enabled || return 0
   log "=== Phase 1c: Backup object store (MinIO) ==="
 
-  if ! kubectl -n "$NAMESPACE_MINIO" get deploy minio >/dev/null 2>&1; then
+  local live_minio
+  live_minio=$(provision::read_live "Deployment ${NAMESPACE_MINIO}/minio" -n "$NAMESPACE_MINIO" get deploy minio -o name) || exit 1
+  if [[ -z "$live_minio" ]]; then
     err "PG_WAL_ARCHIVE=minio, but there is no MinIO in namespace ${NAMESPACE_MINIO}."
     err "Run tools/k3s/minio.sh ${ENV_NAME} first (tools/up.sh: add minio to UP_OPTIONAL_STEPS)."
     exit 1

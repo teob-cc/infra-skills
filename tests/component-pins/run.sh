@@ -65,7 +65,7 @@ fn() { # <file> <name>: one function of a script, from `name() {` to the closing
 fn_if() { # like fn, but nothing for a function the script does not have (an older script)
   sed -n "/^$2() {\$/,/^}\$/p" "$1"
 }
-# What a stubbed kubectl read does: answer <present|absent|fail> <output> <kubectl args...>, the way
+# What a stubbed kubectl read does: answer <present|absent|fail|forbidden> <output> <kubectl args...>, the way
 # kubectl does it: NotFound is an error unless --ignore-not-found is given, a timeout always is one.
 # shellcheck disable=SC2329
 answer() {
@@ -73,6 +73,7 @@ answer() {
   case "$state" in
     present) printf '%s' "$out" ;;
     absent) [[ "$*" == *--ignore-not-found* ]] || { echo 'Error from server (NotFound): not found' >&2; return 1; } ;;
+    forbidden) echo 'Error from server (Forbidden): this user cannot get the resource' >&2; return 1 ;;
     *) echo 'Unable to connect to the server: net/http: TLS handshake timeout' >&2; return 1 ;;
   esac
 }
@@ -145,11 +146,12 @@ done < <(yq '.images | del(.pullPolicy) | to_entries | .[] | .key + "\t" + .valu
 # --- 2. CloudNativePG and the Barman Cloud plugin ------------------------------------------------
 echo "== 2. postgres.sh: operator drift, plugin minimum"
 { cat "$WORK/xtrace.sh"
-  for f in read_live live_primary_pod yaml_objects secret_in_file saved_copy only_secret secret_manifest ensure_generated_secret pg_backup_s3_manifest \
+  for f in live_primary_pod yaml_objects secret_in_file saved_copy only_secret secret_manifest ensure_generated_secret pg_backup_s3_manifest \
            pg_readonly_manifest ensure_cluster_login_secret; do fn_if "$PG" "$f"; done
   for f in warn_cnpg_chart_drift install_cnpg_operator cnpg_operator_minor install_barman_plugin \
            ensure_backup_s3_secret ensure_pg_readonly_secret create_postgres_cluster pg_readonly_role_json \
-           ensure_pg_readonly_role ensure_cluster_backup deploy_postgres_exporter; do fn "$PG" "$f"; done
+           ensure_pg_readonly_role ensure_cluster_backup deploy_postgres_exporter ensure_backup_object_store \
+           ensure_minio_bucket_and_user; do fn "$PG" "$f"; done
 } > "$WORK/pg.sh"
 # Two functions that create_postgres_cluster calls; a stub there, the real one when asked for.
 for f in enable_pgvector_extension warn_pg_hba_md5; do fn "$PG" "$f" > "$WORK/$f.sh"; done
@@ -205,6 +207,8 @@ pg() {
         *"get secret postgres-cluster-superuser"*) answer "${SUPERUSER:-present}" c3VwZXJzZWNyZXQ= "$@" ;;
         *"get secret postgres-cluster-app"*) answer "${APP:-present}" secret/app "$@" ;;
         *"get secret ro "*) answer "${RO:-${SECRET:-present}}" secret/ro "$@" ;;
+        *"get deploy minio"*) answer "${MINIO:-present}" deployment/minio "$@" ;;
+        *"get secret s3 "*ACCESS*) answer "${S3_FIELDS:-present}" bWFya2VyLXMz "$@" ;;
         *"get secret"*) answer "${SECRET:-present}" secret/x "$@" ;;
         *"get pod"*) answer "${PODS:-present}" postgres-cluster-1 "$@" ;;
         *"rollout status"*) ;;
@@ -218,11 +222,11 @@ pg() {
       esac
     }
     SKIP_OPERATOR=false FORCE_CLEANUP=false REPO_ROOT="${CASE_REPO:-/nonexistent}" ENVS_ROOT="$WORK/envs"
-    CNPG_NAMESPACE=cnpg-system NAMESPACE_POSTGRES=postgres ENV_NAME=fake
+    CNPG_NAMESPACE=cnpg-system NAMESPACE_POSTGRES=postgres NAMESPACE_MINIO=minio ENV_NAME=fake
     CNPG_VERSION="$PIN_CHART" CNPG_IMAGE_TAG="${CASE_TAG-$PIN_TAG}" BARMAN_PLUGIN_CHART_VERSION=9.9.9
     BARMAN_PLUGIN_NAME=barman PG_BACKUP_OBJECTSTORE=store PG_BACKUP_SERVER_NAME='' PG_BACKUP_BUCKET=b
     PG_BACKUP_S3_SECRET=s3 PG_BACKUP_S3_USER=u PG_BACKUP_SOPS_FILE=s3.yaml
-    PG_BACKUP_SCHEDULE=x
+    PG_BACKUP_SCHEDULE=x PG_BACKUP_RETENTION=7d PG_BACKUP_ENDPOINT=http://minio.test
     PG_READONLY_ROLE="${RO_ROLE-}" PG_READONLY_SECRET=ro PG_READONLY_SOPS_FILE=ro.yaml PG_RECOVER_FROM=''
     barman_plugin_json() { echo '{}'; }
     # Every POSTGRES_* setting of the Cluster manifest.
@@ -516,6 +520,8 @@ a merged name, with another document after it~{kind: Secret, metadata: {namespac
 a name that is there twice~{kind: Secret, metadata: {name: $name, namespace: postgres, name: other}, $vals}
 metadata that is there twice~{kind: Secret, metadata: {name: $name, namespace: postgres}, $vals, metadata: {labels: {a: b}}}
 a !!binary name~{kind: Secret, metadata: {name: !!binary $(printf '%s' "$name" | base64), namespace: postgres}, $vals}
+a name that is there twice, in a map with a tag~{kind: Secret, metadata: !a {name: $name, namespace: postgres, name: other}, $vals}
+a !!binary name in a map with a tag~{kind: Secret, metadata: !a {name: !!binary $(printf '%s' "$name" | base64), namespace: postgres}, $vals}
 a !!binary key~{kind: Secret, metadata: {!!binary bmFtZQ==: $name, namespace: postgres}, $vals}
 EOF
   while IFS='~' read -r what text; do
@@ -669,11 +675,26 @@ check "PostgreSQL exporter: unreadable Secret -> exit 1" contains "$out" "rc=1"
 out="$(APP=absent pg x x deploy_postgres_exporter)"
 check "PostgreSQL exporter: no Secret -> a skip" bash -c '[[ "$1" == *rc=0 && ! -s "$2" ]]' _ "$out" "$CALLS"
 
+for st in fail forbidden; do
+  out="$(MINIO=$st pg x x ensure_backup_object_store)"
+  check "MinIO: unreadable Deployment ($st) -> exit 1, names it, not 'no MinIO', nothing changed" \
+    bash -c '[[ "$1" == *"Could not read Deployment minio/minio"*rc=1 && "$1" != *"there is no MinIO"* && ! -s "$2" ]]' _ "$out" "$CALLS"
+  out="$(S3_FIELDS=$st COND=1 pg x x ensure_minio_bucket_and_user)"
+  check "MinIO: the plugin's key cannot be read ($st) -> exit 1, names the Secret, no MinIO user" \
+    bash -c '[[ "$1" == *"Could not read Secret postgres/s3"*rc=1 && "$1" != *lacks* && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+out="$(MINIO=absent pg x x ensure_backup_object_store)"
+check "MinIO: absent -> exit 1, says that there is none" bash -c '[[ "$1" == *"there is no MinIO"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+out="$(pg x x ensure_backup_object_store)"
+check "MinIO: present -> bucket, user and ObjectStore" \
+  bash -c '[[ "$1" == *rc=0 ]] && grep -q "exec -i deploy/minio" "$2" && grep -q "^kind: ObjectStore" "$3"' _ "$out" "$CALLS" "$WORK/applied"
+check "MinIO: the plugin's key is not in kubectl's arguments" not_called marker-s3
+
 # --- 3. the MySQL exporter's password --------------------------------------------------------------
 echo "== 3. mysql.sh: exporter user and Secret carry the same password"
 { cat "$WORK/xtrace.sh"
   sed -n "/^MYSQL_ROOT_SH='/,/'\$/p" "$MY"
-  for f in read_live live_mysql_pod get_mysql_root_password get_mysql_pod get_mysql_host secret_manifest plain_password exporter_login; do fn_if "$MY" "$f"; done
+  for f in live_mysql_pod get_mysql_root_password get_mysql_pod get_mysql_host secret_manifest plain_password exporter_login; do fn_if "$MY" "$f"; done
   for f in mysql_root apply_mysql_secret; do fn "$MY" "$f"; done
   for f in install_percona_operator create_mysql_instance deploy_mysql_exporter provision_credentials; do fn "$MY" "$f"; done
   # Its dashboard JSON has a lone } too, so this one is cut up to the line that calls it.
@@ -711,7 +732,7 @@ chmod +x "$WORK/bin/mysql"
 # USER_PW is the password that the user exporter has in MySQL (none: there is no such user), LOGIN_ERROR
 # what its login says instead; HOST=fail|empty: get_mysql_host; RAND=fail|short: openssl rand.
 # SQL=<text>: the statement with that text fails; SECRET_WRITE=fail, APPLY=fail, HELM=fail; B64: the mode
-# of broken_base64; TRACE=1: set -x. A Secret that kubectl got is in secret.yaml, its values, encoded and
+# of broken_base64; TRACE=1: set -x. CLUSTER_SECRET: the Secret of a cluster that is absent, SECRET_KEYS its keys. A Secret that kubectl got is in secret.yaml, its values, encoded and
 # decoded, in secret-values; every other manifest is in exporter.yaml.
 # shellcheck disable=SC2329  # helpers of the sourced function
 my() {
@@ -748,6 +769,7 @@ my() {
       *"get secret mysql-exporter-credentials"*)
         local name=''; [[ "$*" != *'{.metadata.name}/'* ]] || name=mysql-exporter-credentials/
         answer "${EXPORTER_SECRET:-present}" "$name$(printf '%s' "$live" | command base64)" "$@" ;;
+      *"get secret mysql-secrets"*go-template*) answer "${CLUSTER_SECRET:-absent}" "mysql-secrets:${SECRET_KEYS- heartbeat monitor operator orchestrator replication root xtrabackup} " "$@" ;;
       *"get secret"*) answer "${ROOT_SECRET:-present}" cm9vdHB3 "$@" ;;
       *"get pods"*) answer "${PODS:-present}" mysql-0 "$@" ;;
       *"get ns observability"*) answer "${OBS_NS:-present}" ns "$@" ;;
@@ -923,6 +945,17 @@ check "bash -x: a new cluster's passwords are not in the trace" [ "$leaked" = no
 check "MySQL cluster: its Secret has seven different passwords, and comes before the cluster" \
   bash -c '[[ "$1" == "mysql-secrets heartbeat monitor operator orchestrator replication root xtrabackup 7" && "$(head -1 "$2")" == "secret mysql-secrets" && "$(sed -n 2p "$2")" == "kubectl apply -f -"* ]]' _ \
   "$(yq -o=json "$WORK/secret.yaml" | jq -r '[.metadata.name] + (.data | keys) + [.data | map(@base64d | select(length == 32)) | unique | length] | join(" ")')" "$CALLS"
+for st in fail forbidden; do
+  out="$(CLUSTER=absent CLUSTER_AFTER=present CLUSTER_SECRET=$st my "" create_mysql_instance)"
+  check "MySQL cluster absent, its Secret cannot be read ($st) -> exit 1, names it, nothing written" \
+    bash -c '[[ "$1" == *"Could not read Secret mysql/mysql-secrets"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+out="$(CLUSTER=absent CLUSTER_AFTER=present CLUSTER_SECRET=present my "" create_mysql_instance)"
+check "MySQL cluster absent, its Secret is there -> the Secret is kept, the cluster is made" \
+  bash -c '[[ "$1" == *rc=0 && "$(cat "$2")" == "kubectl apply -f -" ]]' _ "$out" "$CALLS"
+out="$(CLUSTER=absent CLUSTER_AFTER=present CLUSTER_SECRET=present SECRET_KEYS=' root operator' my "" create_mysql_instance)"
+check "MySQL cluster absent, its Secret has a part of the keys -> exit 1, names the others, nothing written" \
+  bash -c '[[ "$1" == *"lacks: monitor replication orchestrator heartbeat xtrabackup"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
 out="$(CLUSTER=absent CLUSTER_AFTER=fail my "" create_mysql_instance)"
 check "MySQL cluster: unreadable after the wait -> exit 1" contains "$out" "rc=1"
 out="$(CLEANUP=true HELM=fail my "" install_percona_operator)"

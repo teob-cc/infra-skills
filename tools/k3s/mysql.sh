@@ -900,7 +900,7 @@ create_mysql_instance() {
   # Create namespace
   kubectl get ns "$NAMESPACE_MYSQL" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_MYSQL"
 
-  # Check if cluster already exists. For a new one this writes fresh passwords into its Secret.
+  # Check if cluster already exists. For a new one this writes fresh passwords, unless its Secret is there.
   local live_cluster
   live_cluster=$(provision::read_live "PerconaServerMySQL ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}" \
     -n "$NAMESPACE_MYSQL" get perconaservermysql "$MYSQL_CLUSTER_NAME" -o name) || exit 1
@@ -925,17 +925,36 @@ create_mysql_instance() {
     # If only root is provided, the internal secret gets partially populated and
     # the bootstrap sidecar fails (missing operator/heartbeat keys). The operator
     # auto-generates missing keys in secretsName but does NOT re-sync to internal secret.
-    info "Generating MySQL credentials (all required keys)..."
-    provision::xtrace_off
-    local root_pass
-    root_pass=$(openssl rand -base64 24 | tr -d '\n')
+    # A Secret without its cluster is kept: a run that stopped between the two left it, or the cluster
+    # was deleted and its volume still has these passwords. Only the names of its keys are read.
+    local live_secret k missing=''
+    live_secret=$(provision::read_live "Secret ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}-secrets" \
+      -n "$NAMESPACE_MYSQL" get secret "${MYSQL_CLUSTER_NAME}-secrets" \
+      -o go-template='{{.metadata.name}}:{{range $k, $v := .data}}{{if $v}} {{$k}}{{end}}{{end}} ') || exit 1
+    if [[ -n "$live_secret" ]]; then
+      for k in root operator monitor replication orchestrator heartbeat xtrabackup; do
+        [[ "$live_secret" == *" $k "* ]] || missing+=" $k"
+      done
+      if [[ -n "$missing" ]]; then
+        err "Secret ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}-secrets is there without the cluster, and lacks:${missing}"
+        err "The cluster does not start with a part of them, and this script does not overwrite the others."
+        err "Add the missing keys, or delete the Secret when no data needs its passwords; then re-run."
+        exit 1
+      fi
+      info "Secret ${MYSQL_CLUSTER_NAME}-secrets is already there: the new cluster gets its passwords"
+    else
+      info "Generating MySQL credentials (all required keys)..."
+      provision::xtrace_off
+      local root_pass
+      root_pass=$(openssl rand -base64 24 | tr -d '\n')
 
-    local k extra=()
-    for k in operator monitor replication orchestrator heartbeat xtrabackup; do
-      extra+=("$k" "$(openssl rand -base64 24 | tr -d '\n')")
-    done
-    apply_mysql_secret "${MYSQL_CLUSTER_NAME}-secrets" root "$root_pass" "${extra[@]}"
-    provision::xtrace_restore
+      local extra=()
+      for k in operator monitor replication orchestrator heartbeat xtrabackup; do
+        extra+=("$k" "$(openssl rand -base64 24 | tr -d '\n')")
+      done
+      apply_mysql_secret "${MYSQL_CLUSTER_NAME}-secrets" root "$root_pass" "${extra[@]}"
+      provision::xtrace_restore
+    fi
 
     # Create the MySQL cluster
     info "Creating single-instance MySQL cluster..."
