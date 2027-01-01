@@ -1107,6 +1107,22 @@ helm_args() { grep -E '^helm upgrade (--install )?pomerium' "$WORK/t9-same/kubec
 check "T9 apply: the comparison and the upgrade give Helm the same arguments in the same order" \
   bash -c '[[ "$1" == 0 && -n "$2" && "$2" == "$3" ]]' _ "$rc" \
   "$(helm_args grep -v -- --dry-run=client)" "$(helm_args sed -n 's/ --dry-run=client -o json//p')"
+# Two values files that set the same route: the caller's wins over SOURCE, in the upgrade and in the comparison.
+routes_to() { printf 'config: {routes: [{from: "https://a.example.test", to: "http://%s"}]}\n' "$2" > "$WORK/$1"; }
+live_to() { yq -r '.routes[0].to' "$WORK/t9-order/kubectl.log.secret" 2>/dev/null; }
+order() { # <always|if-changed>: its exit status
+  local rc=0
+  PRELUDE="$(s_prelude t9-order)" run_new t9-order provision::pomerium_upgrade "$1" "$WORK/t9-order/source.yaml" sso \
+    upgrade --install pomerium "$REPO/charts/pomerium" -n sso --values "$WORK/t9-order/caller.yaml" || rc=$?
+  echo "$rc"
+}
+setup_t t9-order none; routes_to t9-order/source.yaml source-1; routes_to t9-order/caller.yaml caller-1
+check "T9 two values files: the caller's wins over the routes file in the upgrade" test "$(order always) $(live_to)" = "0 http://caller-1"
+run_new t9-order provision::pomerium_restart_done sso
+routes_to t9-order/source.yaml source-2
+check "T9 two values files: another value that the caller's hides is no change for the comparison" test "$(order if-changed) $(live_to)" = "2 http://caller-1"
+routes_to t9-order/caller.yaml caller-2
+check "T9 two values files: another value of the caller's is a change, and goes live" test "$(order if-changed) $(live_to)" = "0 http://caller-2"
 
 # ===== U. the review of dd77dc7 (INFRA-263 comment 21762) ===========================================
 WRITES='applied secret|annotate|rollout|^helm upgrade pomerium|^helm upgrade --install'
