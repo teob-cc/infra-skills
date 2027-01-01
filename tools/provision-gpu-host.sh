@@ -214,15 +214,13 @@ ok "SSH connectivity verified"
 # address> <port> <own address> <port>". Tailscale SSH runs a command through `su -l`, which drops the
 # variable; such a login, which is to port 22 of the tailnet address, has tailscaled among its parent
 # processes and prints "tailscaled". Prints nothing when neither is there.
+# One line, with no exclamation mark: the login shell reads it first, and tcsh accepts no line break
+# inside quotes.
 # shellcheck disable=SC2016  # expanded on the host
-LOGIN_PATH_CMD='sh -c '\''if [ -n "$SSH_CONNECTION" ]; then echo "$SSH_CONNECTION"; exit; fi
-p=$$
-while [ "${p:-0}" -gt 1 ]; do
-  name=""; parent=""
-  while read -r k v; do case $k in Name:) name=$v ;; PPid:) parent=$v ;; esac; done <"/proc/$p/status"
-  if [ "$name" = tailscaled ]; then echo tailscaled; exit; fi
-  p=$parent
-done'\'''
+LOGIN_PATH_CMD='sh -c '\''if [ -n "$SSH_CONNECTION" ]; then echo "$SSH_CONNECTION"; exit; fi; p=$$; '\
+'while [ "${p:-0}" -gt 1 ]; do name=""; parent=""; '\
+'while read -r k v; do case $k in Name:) name=$v ;; PPid:) parent=$v ;; esac; done <"/proc/$p/status"; '\
+'if [ "$name" = tailscaled ]; then echo tailscaled; exit; fi; p=$parent; done'\'
 
 # login_port_22 <output of LOGIN_PATH_CMD>: the login came in on port 22. Sets login_addr to the host's
 # own address of this login, empty when that is not known (Tailscale SSH). Any other text fails.
