@@ -3,16 +3,24 @@
 # <envs>) and answers the few reads kafka.sh and scylla.sh make.
 #   STUB_HELM_LIST    the JSON of `helm list` (default: no release)
 #   STUB_HELM_VALUES  the JSON of `helm get values` (default: null)
+#                     either one can be timeout or forbidden: that read fails
 set -uo pipefail
 line="helm $*"
 root="${INFRA_ENVS_ROOT:-/nonexistent}"
 echo "${line//$root/<envs>}" >>"${STUB_LOG:-/dev/null}"
+answer() { # <STUB value> <default>
+  case "$1" in
+    timeout) echo "Error: Kubernetes cluster unreachable: net/http: TLS handshake timeout" >&2; exit 1 ;;
+    forbidden) echo "Error: query: failed to query with labels: secrets is forbidden" >&2; exit 1 ;;
+    *) echo "${1:-$2}" ;;
+  esac
+}
 case "$*" in
   "show crds "*)
     printf '%s\n' "apiVersion: apiextensions.k8s.io/v1" "kind: CustomResourceDefinition" \
       "metadata:" "  name: stub-crds-of.${2:-chart}" ;;
-  "list "*) echo "${STUB_HELM_LIST:-[]}" ;;
-  "get values "*) echo "${STUB_HELM_VALUES:-null}" ;;
+  "list "*) answer "${STUB_HELM_LIST:-}" '[]' ;;
+  "get values "*) answer "${STUB_HELM_VALUES:-}" null ;;
   "repo list"*) ;;
 esac
 exit 0

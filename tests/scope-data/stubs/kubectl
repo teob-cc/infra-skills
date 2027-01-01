@@ -15,6 +15,9 @@
 #   ... Ready condition jsonpath  True;  ... .data.password jsonpath: a fake password
 #   get secret ... -o json        a Secret with a fake password and sasl.jaas.config
 #   other -o json                 {"items":[]}
+#   get crd kafkas.kafka.strimzi.io   found, unless STUB_NO_KAFKA_CRD=1
+#   a read whose arguments hold STUB_READ fails as STUB_READ_IS says: timeout, forbidden, or
+#                                 absent (NotFound, or nothing with --ignore-not-found)
 #   create configmap ... --dry-run=client -o yaml   a ConfigMap whose data values are the
 #                                 sha256 of the files (--from-file) or the literals
 set -uo pipefail
@@ -71,7 +74,21 @@ if [[ "$args" == *" create configmap "* && "$args" == *" --dry-run=client "* ]];
   exit 0
 fi
 
+if [[ -n "${STUB_READ:-}" && "$args" == *" $STUB_READ"* ]]; then
+  case "${STUB_READ_IS:-}" in
+    timeout) echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1 ;;
+    forbidden) echo "Error from server (Forbidden): this user cannot get the resource" >&2; exit 1 ;;
+    absent) [[ "$args" == *" --ignore-not-found "* ]] && exit 0
+      echo "Error from server (NotFound): not found" >&2; exit 1 ;;
+  esac
+fi
+
 case "$args" in
+  *" get crd kafkas.kafka.strimzi.io "*)
+    [[ "${STUB_NO_KAFKA_CRD:-}" == 1 ]] || echo customresourcedefinition.apiextensions.k8s.io/kafkas.kafka.strimzi.io
+    exit 0 ;;
+  *" get configmap "*jsonpath*.data.clusterId*) printf '%s' "${STUB_RECORDED_ID:-}"; exit 0 ;;
+  *" get secret "*" -o name "*) echo secret/stub; exit 0 ;;
   *" get ns "*|*" get namespace "*)
     target=""; prev=""
     for a in "$@"; do [[ "$prev" == "ns" || "$prev" == "namespace" ]] && target="$a"; prev="$a"; done

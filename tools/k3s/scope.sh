@@ -426,7 +426,11 @@ EOF
 # operator in its own namespace, e.g. `kafka` on test) collides with it: stop before anything is made.
 check_strimzi_releases() {
   local releases others
-  releases=$(helm list -A -o json 2>/dev/null) || releases='[]'
+  releases=$(helm list -A -o json) || {
+    err "could not read the Helm releases (Helm's error is above), so this cannot tell whether a Strimzi operator"
+    err "  already runs outside ${STRIMZI_OPERATOR_NAMESPACE}; nothing was installed, re-run when the cluster answers"
+    return 1
+  }
   others=$(jq -r --arg ns "$STRIMZI_OPERATOR_NAMESPACE" \
     '[.[]? | select((.chart // "") | startswith("strimzi-kafka-operator")) | select(.namespace != $ns) | "\(.namespace)/\(.name)"] | join(", ")' \
     <<<"$releases" 2>/dev/null || true)

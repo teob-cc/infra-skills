@@ -5,6 +5,11 @@ set -uo pipefail
 echo "helm $*" >>"${STUB_LOG:?}"
 case " $* " in
   *" status "*) [[ "${STUB_HELM_RELEASE:-}" == 1 ]]; exit ;;
-  *" list "*) echo "${STUB_HELM_LIST:-[]}"; exit 0 ;;
+  *" list "*)   # STUB_HELM_LIST: the list, or timeout or forbidden
+    case "${STUB_HELM_LIST:-}" in
+      timeout) echo "Error: Kubernetes cluster unreachable: TLS handshake timeout" >&2; exit 1 ;;
+      forbidden) echo "Error: query: failed to query with labels: secrets is forbidden" >&2; exit 1 ;;
+    esac
+    echo "${STUB_HELM_LIST:-[]}"; exit 0 ;;
 esac
 exit 0

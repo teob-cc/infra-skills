@@ -125,6 +125,12 @@ check "up: a Strimzi release outside strimzi-operator (kafka.sh's default Kafka)
 state strimzi-own
 STUB_HELM_LIST='[{"name":"strimzi-cluster-operator","namespace":"strimzi-operator","chart":"strimzi-kafka-operator-1.3.1"}]' scope strimzi-own up --yes
 check "up: the scopes' own Strimzi release in strimzi-operator is fine" bash -c '[[ "$1" == 0 ]]' _ "$(rc strimzi-own)"
+for how in timeout forbidden; do
+  state "strimzi-$how"
+  STUB_HELM_LIST=$how scope "strimzi-$how" up --yes
+  check "up: the Helm releases cannot be read ($how) -> the run stops before any node" \
+    bash -c '[[ "$1" != 0 ]] && grep -q "could not read the Helm releases" "$2" && ! grep -q "^cloud " "$3"' _ "$(rc "strimzi-$how")" "$WORK/strimzi-$how.err" "$WORK/strimzi-$how.log"
+done
 check "up: five NetworkPolicies in scope-primary, managed by infra-skills-scope" \
   jq -e 'length == 5 and all(.[]; .metadata.namespace == "scope-primary" and .metadata.labels["app.kubernetes.io/managed-by"] == "infra-skills-scope")' <<<"$NP"
 check "up: default deny ingress selects every pod" \
