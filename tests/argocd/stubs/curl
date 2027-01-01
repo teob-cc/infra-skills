@@ -1,3 +1,14 @@
 #!/usr/bin/env bash
-# Stand-in for curl in tests/argocd/run.sh: Dex answers as its issuer, everything else is empty.
-case "$*" in *dex.fake.example.com/.well-known*) echo '{"issuer":"https://dex.fake.example.com"}' ;; esac
+# Stand-in for curl in tests/argocd/run.sh: Dex answers as its issuer, Harbor's API is ready, uses its own
+# accounts and takes a configuration ($STUB_STATE/oidc.json); everything else is empty. Calls go to $STUB_LOG.
+printf 'curl %s\n' "$*" >> "${STUB_LOG:-/dev/null}"
+case "$*" in
+  *dex.fake.example.com/.well-known*) echo '{"issuer":"https://dex.fake.example.com","authorization_endpoint":"https://dex.fake.example.com/auth","token_endpoint":"https://dex.fake.example.com/token"}' ;;
+  *http_code*https://dex.fake.example.com/*) printf '\n400' ;;
+  */api/v2.0/registries\?page_size=100) echo '[{"name":"dockerhub","id":1}]' ;;
+  *http_code*/api/v2.0/systeminfo) printf 200 ;;
+  */api/v2.0/systeminfo) echo '{"auth_mode":"db_auth"}' ;;
+  */api/v2.0/configurations)
+    for a in "$@"; do [[ "$a" != @* ]] || cat "${a#@}" > "${STUB_STATE:?}/oidc.json"; done; printf '\n200' ;;
+  *http_code*/api/v2.0/*) printf '\n404' ;;
+esac

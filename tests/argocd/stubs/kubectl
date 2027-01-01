@@ -14,8 +14,8 @@
 #                      Dex's Deployment fails; late: the ConfigMap, once the script has waited for Dex;
 #                      argocd: argocd-secret, after it has printed the right answer; end: Dex's ConfigMap,
 #                      once the script has read Argo CD's client secret
-#   STUB_APPLY_FAIL    Secret | ConfigMap: the API server rejects a write of this kind, and its message
-#                      quotes the object, as the real one can; late: the ConfigMap, once the script has
+#   STUB_APPLY_FAIL    Secret | ConfigMap: the API server rejects a write of this kind for Dex, or of the
+#                      object with this name, and its message quotes the object, as the real one can; late: the ConfigMap, once the script has
 #                      waited for Dex
 #   STUB_FAIL_TEXT     how that message begins (default: Error from server (Forbidden):)
 #   STUB_APPLY_LOST    Secret | ConfigMap: the write succeeds, but the object keeps its old value;
@@ -40,6 +40,10 @@
 #   STUB_FAIL_AFTER    ConfigMap | restart | note: this change is made, and then kubectl fails all the same
 #   STUB_NO_DEX        1: there is no Deployment of Dex
 #   STUB_ARGOCD_OIDC   the client secret in argocd-secret (default: the one in the Helm values)
+#   STUB_READ          part of a get command: this read answers as STUB_READ_IS says: timeout, forbidden,
+#                      absent, or the text to print
+#   STUB_THERE         "<kind>/<name> ...": objects that are there (get ... -o name prints them)
+#   STUB_PULL          <user>/<password> in harbor-node-pull (default: there is no such Secret)
 #   STUB_WEBHOOK       the webhook secret in argocd-secret (default: stub-value)
 #   A pod list answers like a Deployment in the middle of a restart: two pods, one not ready.
 set -uo pipefail
@@ -57,6 +61,7 @@ write() { # write <apply|replace> <file>
   printf -- '---\n%s\n' "$doc" >> "$STUB_LOG.applied"
   name=$(yq '.metadata.name' <<<"$doc")
   kind=$(yq '.kind' <<<"$doc")
+  [[ "$name" != "${STUB_APPLY_FAIL:-}" ]] || { printf 'Error from server (Forbidden): error when applying patch:\n%s\n' "$doc" >&2; exit 1; }
   [[ "$name" == dex-c* ]] || return 0
   if [[ "$kind" == ConfigMap && -n "${STUB_CHANGE:-}" && ! ( "$STUB_CHANGE" == once && -e "$S/changed" ) ]]; then
     touch "$S/changed"
@@ -92,6 +97,15 @@ write() { # write <apply|replace> <file>
 }
 fail_after() { [[ "${STUB_FAIL_AFTER:-}" != "$1" ]] || { echo "Unable to connect to the server: EOF" >&2; exit 1; }; }
 [[ "${1:-}" == -n ]] && shift 2
+if [[ -n "${STUB_READ:-}" && "$*" == "get "*"$STUB_READ"* ]]; then
+  case "${STUB_READ_IS:-}" in
+    timeout) echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1 ;;
+    forbidden) echo "Error from server (Forbidden): $2 \"$3\" is forbidden: User \"ci\" cannot get resource \"$2\"" >&2; exit 1 ;;
+    absent) [[ "$*" != *--ignore-not-found* ]] || exit 0; echo "Error from server (NotFound): $2 \"$3\" not found" >&2; exit 1 ;;
+    *) printf %s "$STUB_READ_IS"; exit 0 ;;
+  esac
+fi
+if [[ "$* " == "get "*" -o name "* && " ${STUB_THERE:-} " == *" $2/$3 "* ]]; then echo "$2/$3"; exit 0; fi
 case "$*" in
   "config current-context") echo stub-fake ;;
   "rollout status "*)
@@ -122,7 +136,11 @@ case "$*" in
     [[ "${STUB_READ_FAIL:-}" != deploy ]] || { echo "Unable to connect to the server" >&2; exit 1; }
     [[ -z "${STUB_NO_DEX:-}" ]] || exit 0
     if [[ "$6" == name ]]; then echo deployment.apps/dex; else cat "$S/dex.json"; fi ;;
+  "get pods -o json") echo '{"items": [{"status": {"containerStatuses": [{"ready": true}]}}]}' ;;
+  "get pods "*"{.metadata.name}"*) echo "pod True" ;;
+  "get pods "*".items[*].metadata.name"*) printf pod ;;
   "get pods "*) printf 'True False' ;;
+  "get clusterissuer "*jsonpath*) printf True ;;
   "get configmap dex-config"*)
     [[ "${STUB_READ_FAIL:-}" != config && ! ( "${STUB_READ_FAIL:-}" == late && "$(cat "$STUB_LOG")" == *"rollout status"* ) && ! ( "${STUB_READ_FAIL:-}" == end && "$(cat "$STUB_LOG")" == *"get secret argocd-secret "*clientSecret* ) ]] || { echo "Unable to connect to the server" >&2; exit 1; }
     [[ -e "$S/dex-config.yaml" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
@@ -133,7 +151,9 @@ case "$*" in
     [[ "${STUB_READ_FAIL:-}" != secret ]] || { echo "Unable to connect to the server" >&2; exit 1; }
     f="$S/secrets/$3"; [[ -f "$f" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
     [[ "$*" != *jsonpath* ]] || base64 < "$f" | tr -d '\n' ;;
-  "get secret harbor-node-pull "*) exit 1 ;;
+  "get secret harbor-node-pull "*)
+    [[ -n "${STUB_PULL:-}" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
+    case "$*" in *username*) printf %s "${STUB_PULL%%/*}" | base64 ;; *password*) printf %s "${STUB_PULL#*/}" | base64 ;; *) echo secret/harbor-node-pull ;; esac ;;
   "get secret argocd-secret "*clientSecret*)
     v=${STUB_ARGOCD_OIDC-$(yq '.configs.secret.extra."oidc.default.clientSecret"' "$S/values.yaml")}
     [[ -z "${STUB_END_DROP:-}" ]] || { yq -i 'del(.staticClients[] | select(.id == "argocd"))' "$S/dex-config.yaml"; bump; }
@@ -145,7 +165,8 @@ case "$*" in
     v=""; for a in "$@"; do [[ "$a" == --from-literal=secret=* ]] && v=${a#--from-literal=secret=}; done
     N=$4 V=$v yq -n '.kind = "Secret" | .metadata.name = strenv(N) | .stringData.secret = strenv(V)' ;;
   "apply -f "*) write apply "$3" ;;
+  "apply -n sso -f "*) write apply "$5" ;;
   "replace -f "*) write replace "$3" ;;
-  "delete "*) ;;
+  "delete "*|"annotate secret harbor-ingress "*) ;;
   *) echo "kubectl stub: unexpected: $*" >&2; exit 1 ;;
 esac

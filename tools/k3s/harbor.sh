@@ -173,22 +173,35 @@ if grep -qE '^[[:space:]]*(export[[:space:]]+)?HARBOR_ADMIN_PASSWORD=' "${ENVS_R
   err "generated at first install and kept only in the cluster (harbor/harbor-core)."
   exit 1
 fi
-if [[ -z "${HARBOR_ADMIN_PASSWORD:-}" ]]; then
-  HARBOR_ADMIN_PASSWORD=$(kubectl -n "$NAMESPACE_HARBOR" get secret harbor-core \
-    -o jsonpath='{.data.HARBOR_ADMIN_PASSWORD}' 2>/dev/null | base64 -d 2>/dev/null || true)
-  [[ -n "$HARBOR_ADMIN_PASSWORD" ]] && info "Keeping the admin password of the installed Harbor (harbor/harbor-core)"
-fi
-if [[ -z "${HARBOR_ADMIN_PASSWORD:-}" && "$PRIVACY_ONLY" == "true" ]]; then
-  err "--privacy-only needs an installed Harbor: ${NAMESPACE_HARBOR}/harbor-core has no HARBOR_ADMIN_PASSWORD"
-  exit 1
-fi
-if [[ -z "${HARBOR_ADMIN_PASSWORD:-}" ]]; then
+# A read that fails stops the run: a new password would go into harbor-core with the upgrade below,
+# while Harbor's database keeps the old one. It runs without xtrace, as every use of the password does.
+resolve_admin_password() {
+  if [[ -z "${HARBOR_ADMIN_PASSWORD:-}" ]]; then
+    local encoded
+    encoded=$(provision::read_live "Secret ${NAMESPACE_HARBOR}/harbor-core" -n "$NAMESPACE_HARBOR" get secret harbor-core \
+      -o jsonpath='{.data.HARBOR_ADMIN_PASSWORD}') || exit 1
+    HARBOR_ADMIN_PASSWORD=$(printf '%s' "$encoded" | base64 -d) || {
+      err "The HARBOR_ADMIN_PASSWORD in Secret ${NAMESPACE_HARBOR}/harbor-core is not valid base64"
+      exit 1
+    }
+    if [[ -n "$HARBOR_ADMIN_PASSWORD" ]]; then
+      info "Keeping the admin password of the installed Harbor (harbor/harbor-core)"
+      return 0
+    fi
+  else
+    return 0
+  fi
+  if [[ "$PRIVACY_ONLY" == "true" ]]; then
+    err "--privacy-only needs an installed Harbor: ${NAMESPACE_HARBOR}/harbor-core has no HARBOR_ADMIN_PASSWORD"
+    exit 1
+  fi
   info "HARBOR_ADMIN_PASSWORD not set - generating random password..."
   HARBOR_ADMIN_PASSWORD=$(openssl rand -base64 32 | tr -d '\n')
   info "Generated Harbor admin password (length: ${#HARBOR_ADMIN_PASSWORD})"
   info "This password will be stored in Harbor's secret and can be retrieved with:"
   info "  kubectl -n harbor get secret harbor-core -o jsonpath='{.data.HARBOR_ADMIN_PASSWORD}' | base64 -d"
-fi
+}
+provision::without_xtrace resolve_admin_password
 
 log "Starting Registry provisioning for environment: ${ENV_NAME}"
 
@@ -272,21 +285,18 @@ register_dex_client() {
   
   # Register Harbor as a Dex client
   local redirect_uris="https://${HARBOR_HOST}/c/oidc/callback"
-  local dex_client_secret
-  
-  dex_client_secret=$(provision::dex_register_client "harbor" "Harbor" "$redirect_uris" "$NAMESPACE_SSO") || {
+
+  # Kept for the Harbor configuration; not exported, so no child process gets it in its environment.
+  DEX_CLIENT_SECRET=$(provision::dex_register_client "harbor" "Harbor" "$redirect_uris" "$NAMESPACE_SSO") || {
     err "Failed to register Dex client for Harbor"
     exit 1
   }
-  
-  # Export for use in Harbor configuration
-  export DEX_CLIENT_SECRET="$dex_client_secret"
   
   info "✓ Dex client registered for Harbor"
   info "  Redirect URI: ${redirect_uris}"
 }
 
-full_run && register_dex_client
+full_run && provision::without_xtrace register_dex_client
 
 # ============================================================================
 # Phase 3: Harbor Installation
@@ -307,7 +317,10 @@ install_harbor() {
   
   # Check if TLS secret already exists to prevent rate limiting
   local tls_secret_name="${TLS_SECRET_NAME}"
-  if kubectl -n "$NAMESPACE_HARBOR" get secret "$tls_secret_name" >/dev/null 2>&1; then
+  local live_tls live_release
+  live_tls=$(provision::read_live "Secret ${NAMESPACE_HARBOR}/${tls_secret_name}" \
+    -n "$NAMESPACE_HARBOR" get secret "$tls_secret_name" -o name) || exit 1
+  if [[ -n "$live_tls" ]]; then
     info "TLS secret '$tls_secret_name' already exists - will reuse it"
     # An install from before certSource=secret has the chart own this secret; the upgrade below
     # drops it from the release, and without this annotation Helm would delete the live
@@ -337,7 +350,9 @@ install_harbor() {
   # jq -R reads the password from stdin, so it is on no command line here either.
   ADMIN_VALUES_FILE=$(mktemp)
   trap 'rm -f "$ADMIN_VALUES_FILE"' EXIT
+  provision::xtrace_off
   printf '%s' "$HARBOR_ADMIN_PASSWORD" | jq -Rs '{harborAdminPassword: .}' > "$ADMIN_VALUES_FILE"
+  provision::xtrace_restore
   common_args+=(-f "$ADMIN_VALUES_FILE")
 
   # Storage configuration with defaults
@@ -352,7 +367,8 @@ install_harbor() {
   local cluster_issuer="${CLUSTER_ISSUER:-letsencrypt-prod}"
   
   # Check if Harbor is already installed to avoid re-provisioning ingress
-  if helm list -n "$NAMESPACE_HARBOR" 2>/dev/null | grep -q "^harbor"; then
+  live_release=$(provision::read_helm_release "$NAMESPACE_HARBOR" harbor) || exit 1
+  if [[ -n "$live_release" ]]; then
     info "Harbor already installed - updating without modifying ingress..."
     
     # Update Harbor without touching ingress configuration to avoid cert-manager rate limits
@@ -771,22 +787,20 @@ configure_harbor_oidc() {
   # Configure OIDC - use Dex from SSO namespace
   local dex_issuer="https://${DEX_HOST}"
   local config_payload
-  config_payload=$(cat <<EOF
-{
-  "auth_mode": "oidc_auth",
-  "oidc_name": "GitHub SSO",
-  "oidc_endpoint": "${dex_issuer}",
-  "oidc_client_id": "harbor",
-  "oidc_client_secret": "${DEX_CLIENT_SECRET}",
-  "oidc_scope": "openid,profile,email,groups",
-  "oidc_verify_cert": false,
-  "oidc_auto_onboard": true,
-  "oidc_user_claim": "preferred_username",
-  "oidc_groups_claim": "groups",
-  "oidc_admin_group": "${github_org_for_harbor}:admins"
-}
-EOF
-)
+  # The client secret goes to jq on stdin: a here-document would put it in a temporary file.
+  config_payload=$(printf '%s' "$DEX_CLIENT_SECRET" | jq -Rs --arg issuer "$dex_issuer" --arg org "$github_org_for_harbor" '{
+    auth_mode: "oidc_auth",
+    oidc_name: "GitHub SSO",
+    oidc_endpoint: $issuer,
+    oidc_client_id: "harbor",
+    oidc_client_secret: .,
+    oidc_scope: "openid,profile,email,groups",
+    oidc_verify_cert: false,
+    oidc_auto_onboard: true,
+    oidc_user_claim: "preferred_username",
+    oidc_groups_claim: "groups",
+    oidc_admin_group: ($org + ":admins")
+  }') || return 1
   
   info "Applying Harbor OIDC configuration..."
   info "  Dex issuer: ${dex_issuer}"
@@ -902,7 +916,8 @@ configure_harbor() {
   info "✓ Harbor configuration completed"
 }
 
-full_run && configure_harbor
+# Without xtrace: the admin password is an argument of most calls in there.
+full_run && provision::without_xtrace configure_harbor
 
 # ============================================================================
 # Phase 4b: Pull credentials and private projects
@@ -979,7 +994,10 @@ YAML
 # it is never rotated automatically.
 ensure_node_pull_credentials() {
   NODE_PULL_USER="" NODE_PULL_PASS=""
-  if ! kubectl -n "$NAMESPACE_HARBOR" get secret "$NODE_PULL_SECRET" >/dev/null 2>&1; then
+  local live_pull
+  live_pull=$(provision::read_live "Secret ${NAMESPACE_HARBOR}/${NODE_PULL_SECRET}" \
+    -n "$NAMESPACE_HARBOR" get secret "$NODE_PULL_SECRET" -o name) || return 1
+  if [[ -z "$live_pull" ]]; then
     local f
     for f in "${ENVS_ROOT}/${ENV_NAME}/secrets.sops/"*.yaml; do
       [[ -f "$f" ]] || continue
@@ -990,8 +1008,12 @@ ensure_node_pull_credentials() {
       fi
     done
   fi
-  NODE_PULL_USER=$(kubectl -n "$NAMESPACE_HARBOR" get secret "$NODE_PULL_SECRET" -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || true)
-  NODE_PULL_PASS=$(kubectl -n "$NAMESPACE_HARBOR" get secret "$NODE_PULL_SECRET" -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
+  live_pull=$(provision::read_live "Secret ${NAMESPACE_HARBOR}/${NODE_PULL_SECRET}" \
+    -n "$NAMESPACE_HARBOR" get secret "$NODE_PULL_SECRET" -o jsonpath='{.data.username}') || return 1
+  NODE_PULL_USER=$(printf '%s' "$live_pull" | base64 -d 2>/dev/null || true)
+  live_pull=$(provision::read_live "Secret ${NAMESPACE_HARBOR}/${NODE_PULL_SECRET}" \
+    -n "$NAMESPACE_HARBOR" get secret "$NODE_PULL_SECRET" -o jsonpath='{.data.password}') || return 1
+  NODE_PULL_PASS=$(printf '%s' "$live_pull" | base64 -d 2>/dev/null || true)
   if [[ -n "$NODE_PULL_USER" && -n "$NODE_PULL_PASS" ]] && pull_credential_valid "$NODE_PULL_USER" "$NODE_PULL_PASS"; then
     info "✓ Pull-only robot ${NODE_PULL_USER}: credential in ${NAMESPACE_HARBOR}/${NODE_PULL_SECRET} is valid"
     return 0
@@ -1308,7 +1330,11 @@ ensure_private_projects() {
         return 1
       fi ;;
   esac
-  if kubectl get ns "$NAMESPACE_ARGOCD" >/dev/null 2>&1 && ! kubectl -n "$NAMESPACE_ARGOCD" get secret repo-harbor-charts >/dev/null 2>&1; then
+  local live_argocd live_charts
+  live_argocd=$(provision::read_live "namespace ${NAMESPACE_ARGOCD}" get ns "$NAMESPACE_ARGOCD" -o name) || return 1
+  live_charts=$(provision::read_live "Secret ${NAMESPACE_ARGOCD}/repo-harbor-charts" \
+    -n "$NAMESPACE_ARGOCD" get secret repo-harbor-charts -o name) || return 1
+  if [[ -n "$live_argocd" && -z "$live_charts" ]]; then
     err "ArgoCD is installed but ${NAMESPACE_ARGOCD}/repo-harbor-charts is missing - not making the projects private"
     return 1
   fi
@@ -1381,7 +1407,7 @@ pull_credentials_and_private_projects() {
   ensure_private_projects "$node_auth_rc"
 }
 
-if ! pull_credentials_and_private_projects; then
+if ! provision::without_xtrace pull_credentials_and_private_projects; then
   err "Phase 4b failed - ${HARBOR_PRIVATE_PROJECT_NAMES[*]} are not provably private (see above)"
   exit 1
 fi

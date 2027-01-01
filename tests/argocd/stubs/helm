@@ -1,5 +1,17 @@
 #!/usr/bin/env bash
 # Stand-in for helm in tests/argocd/run.sh: keeps the values file of `helm upgrade` in $STUB_STATE.
+# STUB_HELM_LIST is what `helm list -o json` prints (default: no release), or timeout or forbidden.
 printf 'helm %s\n' "$*" >> "${STUB_LOG:?}"
-[[ "$1 ${2:-}" == "upgrade --install" ]] || exit 0
-while [[ $# -gt 0 ]]; do [[ "$1" == -f ]] && cp "$2" "${STUB_STATE:?}/values.yaml"; shift; done
+if [[ "$1" == list ]]; then
+  case "${STUB_HELM_LIST:-}" in
+    timeout) echo 'Error: query: failed to query with labels: net/http: TLS handshake timeout' >&2; exit 1 ;;
+    forbidden) echo 'Error: query: failed to query with labels: secrets is forbidden: User "ci" cannot list resource "secrets"' >&2; exit 1 ;;
+    *) printf '%s\n' "${STUB_HELM_LIST:-[]}"; exit 0 ;;
+  esac
+fi
+[[ "$1" == upgrade ]] || exit 0
+while [[ $# -gt 0 ]]; do
+  [[ "$1" != -f ]] || cp "$2" "${STUB_STATE:?}/values.yaml"
+  [[ "$1 ${2:-}" != "--values -" ]] || cat >"${STUB_STATE:?}/values.yaml"
+  shift
+done
