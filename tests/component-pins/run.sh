@@ -1406,6 +1406,12 @@ check "resend-api-key is the placeholder, dry run -> said, nothing written" \
 got="$(TRACE=1 piece receivers.sh "$read_it" "$(in_observability .)")"
 check "bash -x: the key is not shown when it is copied" \
   bash -c '[[ "$1" == *"+ "*rc=0 && "$1" != *"$2"* ]]' _ "$got" "$MARK64"
+for c in 'no api_key|{"other":"eA=="}' 'an empty api_key|{"api_key":""}' 'an api_key that is not base64|{"api_key":"!!!"}' 'no data|null'; do
+  ALSO_PRINTS="$(jq -nc --argjson d "${c#*|}" '{apiVersion: "v1", kind: "Secret", type: "Opaque", data: $d}')"
+  got="$(piece receivers.sh "$read_it" "$(in_observability .)")"
+  check "resend-api-key is the placeholder, the one in default has ${c%%|*} -> stops and says so, the placeholder stays" \
+    bash -c '[[ "$1" == *"default/resend-api-key"*"no usable value for: api_key"*rc=1 ]] && ! grep -q "^WRITE.*resend\|^WRITE.*replace" "$2"' _ "$got" "$CALLS"
+done
 ALSO='' ALSO_PRINTS=''
 got="$(piece receivers.sh "$read_it" "$(in_observability .)")"
 check "resend-api-key is the placeholder and there is no real one -> the placeholder stays, with a warning" \
@@ -1423,7 +1429,11 @@ STATE=absent
 got="$(NS_STATE=absent DRY_RUN=true piece namespace.sh)"
 check "the namespace is missing, dry run -> said, not created" bash -c '[[ "$1" == *"is missing"*rc=0 ]] && ! grep -q "^WRITE" "$2"' _ "$got" "$CALLS"
 got="$(NS_STATE=fail DRY_RUN=true piece namespace.sh)"; check "the namespace cannot be read, dry run -> stops" stops "$got" observability
+for c in fail forbidden; do
+  got="$(NS_STATE="$c" piece namespace.sh)"; check "the namespace cannot be read ($c) -> stops, not created" stops "$got" observability
+done
 got="$(NS_STATE=absent piece namespace.sh)"; check "the namespace is missing -> created" went "$got" "create ns observability"
+got="$(NS_STATE=present piece namespace.sh)"; check "the namespace is there -> not created" kept "$got"
 
 # The export: a failure is an exit code, also of the run that goes on with the other steps.
 for STATE in fail forbidden; do
@@ -1452,11 +1462,12 @@ grafana_exec() { # what kubectl exec prints for the wget in Grafana's pod
     200) echo '{"login":"admin"}'; return 0 ;;
     timeout) echo 'wget: download timed out' >&2 ;;
     api) echo 'Unable to connect to the server: net/http: TLS handshake timeout' >&2; return 1 ;;
+    exec-401) echo 'error: unable to upgrade connection: HTTP/1.1 401 Unauthorized' >&2; return 1 ;;   # about the exec, not Grafana
     *) echo "wget: server returned error: HTTP/1.1 $GRAFANA_HTTP Some Words" >&2 ;;
   esac
   echo 'command terminated with exit code 1' >&2; return 1
 }
-for GRAFANA_HTTP in timeout api 500 503 403; do
+for GRAFANA_HTTP in timeout api exec-401 500 503 403; do
   got="$(piece login2.sh)"
   check "Grafana answers the admin login with $GRAFANA_HTTP -> the password is not reset" \
     bash -c '[[ "$1" == *"not reset"*goes-on*rc=0 ]] && ! grep -q reset-admin-password "$2"' _ "$got" "$CALLS"
@@ -1502,6 +1513,10 @@ check "Grafana gives no answer about the token -> stops, the token stays" \
 # Harbor gives no answer about the runner image: runners that are there keep the one they have, and
 # without runners the run stops before it changes anything.
 STATE=present
+no_image() { # <output>: stopped with the two ways on, nothing written or deleted
+  [[ "$1" == *"Harbor (harbor.example.com) did not say"*"run this again"*"--custom-runner"*rc=1 ]] &&
+    ! grep -q '^WRITE\|delete runnerdeployment' "$CALLS"
+}
 got="$(HARBOR_SAYS='\n503' piece image.sh 'get secret harbor-robot-runner' "$robot_json")"
 check "no answer from Harbor, no runners yet -> stops, with the two ways on" no_image "$got"
 for c in fail forbidden; do
@@ -1531,21 +1546,6 @@ got="$(RUNNERS=present HARBOR_SAYS='[]\n200' piece image2.sh)"; check "Harbor do
 got="$(RUNNERS=absent HARBOR_SAYS='[{"digest": "x"}]\n200' piece image2.sh)"; check "Harbor has the image, no runners yet -> the custom image" went "$got" custom=true
 got="$(RUNNERS=present RUN_NOW=example.com/own:1 HARBOR_SAYS='[{"digest": "x"}]\n200' piece image2.sh)"
 check "Harbor has the image, the runners use another one -> they keep it" went "$got" custom=false
-
-# The bootstrap runners go when the regular ones are there, not before the reads that can stop the run.
-ALSO='get runnerdeployment fake-bootstrap-runners'
-for c in nexus-credentials postgres-credentials; do
-  for STATE in fail forbidden; do
-    got="$(piece runner.sh "get secret $c")"
-    check "$c cannot be read ($STATE) -> the bootstrap runners stay" \
-      bash -c '[[ "$1" == *"Could not read "*rc=1 ]] && ! grep -q "delete runnerdeployment" "$2"' _ "$got" "$CALLS"
-  done
-done
-STATE=absent; got="$(piece runner.sh 'get secret nexus-credentials')"
-check "the bootstrap runners are deleted after the regular ones are applied" \
-  bash -c '[[ "$1" == *rc=0 ]] && [[ "$(grep -n "^WRITE apply" "$2" | cut -d: -f1)" -lt "$(grep -n "delete runnerdeployment fake-bootstrap-runners" "$2" | cut -d: -f1)" ]]' _ "$got" "$CALLS"
-ALSO=''
-
 # The same through the script's own calls, in its own order.
 { for f in apply_runner_secret github_app_values secret_values copy_nexus_credentials copy_postgres_credentials runner_image_in_harbor; do fn_if "$RUNNERS_SH" "$f"; done
   echo 'regular_runner_replicas() { echo 2; }'
@@ -1594,6 +1594,21 @@ STATE=absent; got="$(ARC_CRD=absent RUNNERS=fail HARBOR_SAYS='\n000' in_order)"
 check "a first installation without Harbor or its robot -> the vanilla image" \
   eval '[[ "$got" == *rc=0 ]] && written_image summerwind/actions-runner:v2.336.0-ubuntu-24.04'
 STATE=present ALSO=''
+
+# The bootstrap runners go when the regular ones are there, not before the reads that can stop the run.
+ALSO='get runnerdeployment fake-bootstrap-runners'
+for c in nexus-credentials postgres-credentials; do
+  for STATE in fail forbidden; do
+    got="$(piece runner.sh "get secret $c")"
+    check "$c cannot be read ($STATE) -> the bootstrap runners stay" \
+      bash -c '[[ "$1" == *"Could not read "*rc=1 ]] && ! grep -q "delete runnerdeployment" "$2"' _ "$got" "$CALLS"
+  done
+done
+STATE=absent; got="$(piece runner.sh 'get secret nexus-credentials')"
+check "the bootstrap runners are deleted after the regular ones are applied" \
+  bash -c '[[ "$1" == *rc=0 ]] && [[ "$(grep -n "^WRITE apply" "$2" | cut -d: -f1)" -lt "$(grep -n "delete runnerdeployment fake-bootstrap-runners" "$2" | cut -d: -f1)" ]]' _ "$got" "$CALLS"
+ALSO=''
+
 # The runners' copy of the PostgreSQL login, by the script and by the job in the cluster. One read of
 # many fails (number PG_BAD): then nothing is written, or what the Secret says, never a default.
 export PG_DIR="$WORK/pg" CALLS; mkdir -p "$PG_DIR/bin"

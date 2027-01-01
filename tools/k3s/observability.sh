@@ -654,10 +654,10 @@ ensure_grafana_admin_login() {
     return 0
   fi
   # busybox wget: "wget: server returned error: HTTP/1.1 401 Unauthorized". Anything else (a timeout, a
-  # 5xx, a kubectl error) says nothing about the password.
-  if ! [[ "$answer" =~ HTTP/[0-9.]+\ 401 ]]; then
+  # 5xx, a kubectl error, also a 401 about the exec itself) says nothing about the password.
+  if ! [[ "$answer" =~ server\ returned\ error:\ HTTP/[0-9.]+\ 401 ]]; then
     warn "Grafana did not say whether it accepts the configured admin password ($(
-      [[ "$answer" =~ HTTP/[0-9.]+\ ([0-9]{3}) ]] && echo "HTTP ${BASH_REMATCH[1]}" || echo "no HTTP answer")) - not reset."
+      [[ "$answer" =~ server\ returned\ error:\ HTTP/[0-9.]+\ ([0-9]{3}) ]] && echo "HTTP ${BASH_REMATCH[1]}" || echo "no HTTP answer")) - not reset."
     warn "  Re-run when Grafana answers; the mcp-grafana step needs that login."
     return 0
   fi
@@ -1294,7 +1294,8 @@ _resend_key_state() {
 }
 # Copy Secret default/resend-api-key to namespace observability, over the placeholder with that
 # RESOURCE_VERSION when one is given (a conflict when it has changed since). Returns 2 when the API
-# server says that there is no Secret to copy, 1 after an error. The key stays in pipes and variables.
+# server says that there is no Secret to copy, 1 after an error, also when that Secret has no usable
+# api_key. The key stays in pipes and variables.
 mirror_resend_key() { provision::without_xtrace _mirror_resend_key "$@"; }
 _mirror_resend_key() { # [RESOURCE_VERSION]
   local doc answer rc=0 verb=create
@@ -1302,9 +1303,9 @@ _mirror_resend_key() { # [RESOURCE_VERSION]
   [[ -n "$doc" ]] || return 2
   [[ -z "${1:-}" ]] || verb=replace
   doc=$(printf '%s' "$doc" | jq -ce --arg ns "$NAMESPACE_OBSERVABILITY" --arg rv "${1:-}" '
-      select(.kind == "Secret" and (.data // {}) != {}) | {apiVersion, kind, type, data,
+      select(.kind == "Secret" and (.data.api_key | type == "string" and (@base64d | length > 0))) | {apiVersion, kind, type, data,
         metadata: ({name: "resend-api-key", namespace: $ns} + if $rv == "" then {} else {resourceVersion: $rv} end)}' 2>/dev/null) || {
-    err "Secret default/resend-api-key holds no key that can be copied"; return 1
+    err "Secret default/resend-api-key is there, but has no usable value for: api_key"; return 1
   }
   answer=$(printf '%s\n' "$doc" | kubectl -n "$NAMESPACE_OBSERVABILITY" "$verb" -f - 2>&1) || rc=$?
   [[ "$rc" == 0 ]] || { provision::_secret_write_error "Secret 'resend-api-key'" "$NAMESPACE_OBSERVABILITY" "$rc" "$answer"; return 1; }
@@ -1385,11 +1386,11 @@ _register_dex_grafana_client() {
 log "Starting observability stack provisioning for environment: ${ENV_NAME}"
 
 # Create namespace; a dry run only says that it is missing.
-if [[ "$DRY_RUN" == "true" ]]; then
-  live_ns=$(provision::read_live "Namespace ${NAMESPACE_OBSERVABILITY}" get ns "$NAMESPACE_OBSERVABILITY" -o name) || exit 1
-  [[ -n "$live_ns" ]] || warn "Dry run: namespace ${NAMESPACE_OBSERVABILITY} is missing; a real run creates it"
-else
-  kubectl get ns "$NAMESPACE_OBSERVABILITY" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_OBSERVABILITY"
+live_ns=$(provision::read_live "Namespace ${NAMESPACE_OBSERVABILITY}" get ns "$NAMESPACE_OBSERVABILITY" -o name) || exit 1
+if [[ -z "$live_ns" && "$DRY_RUN" == "true" ]]; then
+  warn "Dry run: namespace ${NAMESPACE_OBSERVABILITY} is missing; a real run creates it"
+elif [[ -z "$live_ns" ]]; then
+  kubectl create ns "$NAMESPACE_OBSERVABILITY"
 fi
 
 # Sync dashboards-only mode (no installs/upgrades)
