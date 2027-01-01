@@ -45,6 +45,9 @@
 #   STUB_THERE         "<kind>/<name> ...": objects that are there (get ... -o name prints them)
 #   STUB_PULL          <user>/<password> in harbor-node-pull (default: there is no such Secret)
 #   STUB_WEBHOOK       the webhook secret in argocd-secret (default: stub-value)
+#   STUB_HARBOR_ADMIN  the admin password in harbor-core (default: there is no such Secret)
+#   STUB_RUNNER_ROBOT  <user>/<password> in harbor-robot-runner (default: there is no such Secret)
+#   STUB_LACKS         <Secret>/<key>: that Secret is there without this key
 #   A pod list answers like a Deployment in the middle of a restart: two pods, one not ready.
 set -uo pipefail
 S=${STUB_STATE:?}
@@ -105,6 +108,19 @@ if [[ -n "${STUB_READ:-}" && "$*" == "get "*"$STUB_READ"* ]]; then
     *) printf %s "$STUB_READ_IS"; exit 0 ;;
   esac
 fi
+secret() { # secret <name> [<key> <value>]...: a Secret of the API server, as -o json, -o name or one key of it;
+  # no value in an argument of jq, which the suite can record
+  local name=$1 data='{}'; shift
+  while (( $# )); do
+    [[ "$name/$1" == "${STUB_LACKS:-}" ]] || data=$(K=$1 V=$2 jq -c '.[env.K] = (env.V | @base64)' <<<"$data"); shift 2
+  done
+  case "$all " in
+    *" -o name"*) echo "secret/$name" ;;
+    *" -o json "*) N=$name jq '{apiVersion: "v1", kind: "Secret", metadata: {name: env.N}, data: .}' <<<"$data" ;;
+    *jsonpath*) K=$(sed -n 's/.*jsonpath={\.data\.\(.*\)}.*/\1/p' <<<"$all" | tr -d '\\') jq -j '.[env.K] // ""' <<<"$data" ;;
+  esac
+}
+all="$*"
 if [[ "$* " == "get "*" -o name "* && " ${STUB_THERE:-} " == *" $2/$3 "* ]]; then echo "$2/$3"; exit 0; fi
 case "$*" in
   "config current-context") echo stub-fake ;;
@@ -139,6 +155,7 @@ case "$*" in
   "get pods -o json") echo '{"items": [{"status": {"containerStatuses": [{"ready": true}]}}]}' ;;
   "get pods "*"{.metadata.name}"*) echo "pod True" ;;
   "get pods "*".items[*].metadata.name"*) printf pod ;;
+  "get pods -l component=core "*) printf True ;;
   "get pods "*) printf 'True False' ;;
   "get clusterissuer "*jsonpath*) printf True ;;
   "get configmap dex-config"*)
@@ -153,12 +170,18 @@ case "$*" in
     [[ "$*" != *jsonpath* ]] || base64 < "$f" | tr -d '\n' ;;
   "get secret harbor-node-pull "*)
     [[ -n "${STUB_PULL:-}" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
-    case "$*" in *username*) printf %s "${STUB_PULL%%/*}" | base64 ;; *password*) printf %s "${STUB_PULL#*/}" | base64 ;; *) echo secret/harbor-node-pull ;; esac ;;
+    secret harbor-node-pull username "${STUB_PULL%%/*}" password "${STUB_PULL#*/}" ;;
+  "get secret harbor-robot-runner"*)
+    [[ -n "${STUB_RUNNER_ROBOT:-}" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
+    secret harbor-robot-runner username "${STUB_RUNNER_ROBOT%%/*}" password "${STUB_RUNNER_ROBOT#*/}" ;;
+  "get secret harbor-core "*)
+    [[ -n "${STUB_HARBOR_ADMIN:-}" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
+    secret harbor-core HARBOR_ADMIN_PASSWORD "$STUB_HARBOR_ADMIN" secretKey other ;;
   "get secret argocd-secret "*clientSecret*)
     v=${STUB_ARGOCD_OIDC-$(yq '.configs.secret.extra."oidc.default.clientSecret"' "$S/values.yaml")}
     [[ -z "${STUB_END_DROP:-}" ]] || { yq -i 'del(.staticClients[] | select(.id == "argocd"))' "$S/dex-config.yaml"; bump; }
     printf %s "$v" | base64; [[ "${STUB_READ_FAIL:-}" != argocd ]] || { echo "Unable to connect to the server" >&2; exit 1; } ;;
-  "get secret argocd-secret "*) printf %s "${STUB_WEBHOOK:-stub-value}" | base64 ;;
+  "get secret argocd-secret "*) secret argocd-secret webhook.github.secret "${STUB_WEBHOOK:-stub-value}" server.secretkey other ;;
   "get certificate "*jsonpath*) printf True ;;
   get\ *) ;;
   "create secret generic "*)

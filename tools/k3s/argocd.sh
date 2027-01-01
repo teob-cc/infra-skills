@@ -259,15 +259,17 @@ register_dex_client
 # Phase 3: GitHub Credentials
 # ============================================================================
 
-# Apply the Secret on stdin. kubectl's message is not shown: it can quote the Secret.
-# The manifest is read into a variable first, so that a command that failed to make it applies nothing.
-apply_secret() { # NAME
-  provision::without_xtrace _apply_secret "$1"
+# Apply the Secret that COMMAND prints, when COMMAND succeeds: one that failed can have printed all of
+# it, or half. kubectl's message is not shown: it can quote the Secret.
+apply_secret() { # NAME COMMAND...
+  provision::without_xtrace _apply_secret "$@"
 }
 _apply_secret() {
   local manifest answer rc=0
-  manifest=$(cat)
-  [[ -n "$manifest" ]] || { err "No manifest for Secret ${NAMESPACE_ARGOCD}/$1"; return 1; }
+  manifest=$(set -o pipefail; "${@:2}") && [[ -n "$manifest" ]] || {
+    err "Could not make the manifest for Secret ${NAMESPACE_ARGOCD}/$1 - not applied"
+    return 1
+  }
   answer=$(printf '%s\n' "$manifest" | kubectl apply -f - 2>&1) || rc=$?
   [[ $rc == 0 ]] || { provision::_secret_write_error "Secret '$1'" "$NAMESPACE_ARGOCD" "$rc" "$answer"; return 1; }
 }
@@ -294,7 +296,8 @@ apply_github_credentials() {
   
   # Apply GitHub App credentials (for Argo CD repo access)
   info "Applying GitHub App credentials to ${NAMESPACE_ARGOCD}..."
-  yq eval ".metadata.namespace = \"$NAMESPACE_ARGOCD\" | .metadata.name = \"github-app-credentials\"" "$github_app_file" | apply_secret github-app-credentials || {
+  apply_secret github-app-credentials \
+    yq eval ".metadata.namespace = \"$NAMESPACE_ARGOCD\" | .metadata.name = \"github-app-credentials\"" "$github_app_file" || {
     err "Failed to apply github-app-credentials to namespace $NAMESPACE_ARGOCD"
     exit 1
   }
@@ -306,7 +309,8 @@ apply_github_credentials() {
     -n "$NAMESPACE_ARGOCD" get secret github-oauth-credentials -o name) || exit 1
   if [[ -z "$live_oauth" ]]; then
     info "Applying GitHub OAuth credentials to ${NAMESPACE_ARGOCD}..."
-    yq eval ".metadata.namespace = \"$NAMESPACE_ARGOCD\" | .metadata.name = \"github-oauth-credentials\"" "$github_oauth_file" | apply_secret github-oauth-credentials || {
+    apply_secret github-oauth-credentials \
+      yq eval ".metadata.namespace = \"$NAMESPACE_ARGOCD\" | .metadata.name = \"github-oauth-credentials\"" "$github_oauth_file" || {
       err "Failed to apply github-oauth-credentials to namespace $NAMESPACE_ARGOCD"
       exit 1
     }
@@ -323,17 +327,14 @@ apply_github_credentials
 # Phase 4: Argo CD Provisioning
 # ============================================================================
 
-# Exports ARGOCD_WEBHOOK_SECRET: the one argocd-secret holds, a new one when the API server says that
-# there is none. After a failed read the run stops: GitHub signs with the secret it was given.
+# Exports ARGOCD_WEBHOOK_SECRET: the one argocd-secret holds, a new one only when the API server says
+# that there is no argocd-secret. After a failed read, or without the key in it, the run stops: GitHub
+# signs with the secret it was given.
 read_webhook_secret() {
-  local encoded
-  encoded=$(provision::read_live "Secret ${NAMESPACE_ARGOCD}/argocd-secret" -n "$NAMESPACE_ARGOCD" \
-    get secret argocd-secret -o jsonpath='{.data.webhook\.github\.secret}') || return 1
-  ARGOCD_WEBHOOK_SECRET=$(printf '%s' "$encoded" | base64 -d) || {
-    err "webhook.github.secret in Secret ${NAMESPACE_ARGOCD}/argocd-secret is not valid base64"
-    return 1
-  }
-  if [[ -n "$ARGOCD_WEBHOOK_SECRET" ]]; then
+  local live
+  live=$(provision::_read_secret "$NAMESPACE_ARGOCD" argocd-secret webhook.github.secret) || return 1
+  if [[ -n "$live" ]]; then
+    ARGOCD_WEBHOOK_SECRET=$(printf '%s' "$live" | jq -j '."webhook.github.secret"') || return 1
     info "Using existing GitHub webhook secret"
   else
     ARGOCD_WEBHOOK_SECRET=$(openssl rand -hex 20) && [[ -n "$ARGOCD_WEBHOOK_SECRET" ]] || {
@@ -576,7 +577,8 @@ YAML
       values_mode=(--reuse-values)
     fi
     info "Argo CD already installed - upgrading (release values reused, script values on top)..."
-    if ! helm upgrade --install argocd argo-cd/argo-cd "${helm_args[@]}" "${values_mode[@]}" -f "$values_file"; then
+    # Helm's output is not shown: the values hold the webhook secret and the key of the Dex client.
+    if ! provision::_helm_quiet upgrade --install argocd argo-cd/argo-cd "${helm_args[@]}" "${values_mode[@]}" -f "$values_file"; then
       err "helm upgrade of argocd failed. A 'conflict' (argocd-secret, argocd-cm, a CRD, ...) means a"
       err "field Helm sets was changed by another manager (kubectl patch/edit); see the comment above"
       err "the values in this script, then re-run with ARGOCD_FORCE_CONFLICTS=true."
@@ -586,7 +588,10 @@ YAML
     fi
   else
     info "Installing Argo CD via Helm..."
-    helm upgrade --install argocd argo-cd/argo-cd "${helm_args[@]}" --create-namespace -f "$values_file"
+    provision::_helm_quiet upgrade --install argocd argo-cd/argo-cd "${helm_args[@]}" --create-namespace -f "$values_file" || {
+      err "Argo CD could not be installed (see above)"
+      exit 1
+    }
   fi
   rm -f "$values_file"
   trap - EXIT
@@ -662,6 +667,20 @@ provision_argocd
 # Phase 5: Configure Argo CD Resources
 # ============================================================================
 
+# The repository credential of the envs repo, from the GitHub App file. The private key stays in pipes: no
+# variable, no argument, no here-document.
+repo_credential() { # APP_FILE REPO_URL
+  yq -o=json '.stringData' "$1" | jq --arg ns "$NAMESPACE_ARGOCD" --arg url "$2" '{
+    apiVersion: "v1", kind: "Secret",
+    metadata: {name: "repo-argocd-infra", namespace: $ns,
+               labels: {"argocd.argoproj.io/secret-type": "repository"}},
+    stringData: {type: "git", url: $url,
+                 githubAppID: (.githubAppID | tostring),
+                 githubAppInstallationID: (.githubAppInstallationID | tostring),
+                 githubAppPrivateKey: (.githubAppPrivateKey | sub("\n+$"; "") + "\n")}
+  }'
+}
+
 configure_argocd_resources() {
   log "=== Phase 5: Configure Argo CD Resources ==="
   
@@ -697,7 +716,6 @@ YAML
     warn "GitHub App credentials file not found: $app_file"
     warn "Repository credentials not configured - you'll need to add them manually"
   else
-    # The private key stays in pipes: no variable, no argument, no here-document.
     local complete
     complete=$(yq -o=json '.stringData // {}' "$app_file" |
       jq '[.githubAppID, .githubAppInstallationID, .githubAppPrivateKey] | all((. // "") != "")') || {
@@ -705,15 +723,7 @@ YAML
       exit 1
     }
     if [[ "$complete" == true ]]; then
-      yq -o=json '.stringData' "$app_file" | jq --arg ns "$NAMESPACE_ARGOCD" --arg url "$repo_url" '{
-        apiVersion: "v1", kind: "Secret",
-        metadata: {name: "repo-argocd-infra", namespace: $ns,
-                   labels: {"argocd.argoproj.io/secret-type": "repository"}},
-        stringData: {type: "git", url: $url,
-                     githubAppID: (.githubAppID | tostring),
-                     githubAppInstallationID: (.githubAppInstallationID | tostring),
-                     githubAppPrivateKey: (.githubAppPrivateKey | sub("\n+$"; "") + "\n")}
-      }' | apply_secret repo-argocd-infra || {
+      apply_secret repo-argocd-infra repo_credential "$app_file" "$repo_url" || {
         err "Repository credentials not configured"
         exit 1
       }
@@ -726,11 +736,13 @@ YAML
   
   # Credential for the app charts in Harbor (oci://harbor.<HOSTNAME>/library/charts), needed
   # once harbor.sh has made the library project private. From harbor.sh's pull-only robot.
-  if provision::argocd_harbor_charts_repo "harbor.${HOSTNAME}" "$NAMESPACE_ARGOCD"; then
-    info "✓ Repository credential repo-harbor-charts (harbor.${HOSTNAME}/library/charts)"
-  else
-    warn "No harbor/harbor-node-pull secret yet - repo-harbor-charts not created; run tools/k3s/harbor.sh ${ENV_NAME}"
-  fi
+  local charts_rc=0
+  provision::argocd_harbor_charts_repo "harbor.${HOSTNAME}" "$NAMESPACE_ARGOCD" || charts_rc=$?
+  case "$charts_rc" in
+    0) info "✓ Repository credential repo-harbor-charts (harbor.${HOSTNAME}/library/charts)" ;;
+    2) warn "No harbor/harbor-node-pull secret yet - repo-harbor-charts not created; run tools/k3s/harbor.sh ${ENV_NAME}" ;;
+    *) err "Repository credential repo-harbor-charts not written (see above)"; exit 1 ;;
+  esac
 
   # Create root application (apps-of-apps pattern).
   # The root renders envs/<env>/apps recursively: the <app>-app.yaml Applications plus plain

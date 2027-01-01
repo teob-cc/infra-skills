@@ -32,7 +32,11 @@
 #   6. argocd.sh, harbor.sh and identity.sh: a read that fails (timeout, forbidden) stops the run, which
 #      names the object, before anything is replaced, generated or installed; "not found" and an object
 #      that is there do what they did; under bash -x no password, client secret, webhook secret or private
-#      key is in the output or in an argument; a Dex that cannot be restarted ends identity.sh.
+#      key is in the output or in an argument; a Dex that cannot be restarted ends identity.sh; a Secret
+#      without the wanted key, a Helm record without a status and a list of robots that cannot be read are
+#      no "not found"; a producer that prints a Secret and fails applies nothing; messages do not quote
+#      what kubectl, Helm or Harbor repeat of the submitted values; the new GitHub orgs count only when
+#      the live ConfigMap and the running Dex have them; GitHub's tokens are in no argument.
 # Usage: tests/argocd/run.sh   (needs yq, jq; one check of 4 needs the real helm, skipped without it)
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -637,7 +641,7 @@ check "Dex ready: the last lines do not say otherwise" bash -c '! grep -q "NOT r
 harbor() { # harbor <Deployment without replicas>: the validation of harbor.sh and its last line, everything else in order
   STUB_NO_REPLICAS=$1 bash -euo pipefail -c '
     source "$1/tools/provision-common.sh"; info() { echo "$*"; }; warn() { echo "$*"; }; log() { :; }; sleep() { :; }
-    kubectl() { case "$*" in *availableReplicas*|*"rollout status"*) command kubectl "$@" ;; *) printf True ;; esac; }
+    kubectl() { case "$*" in *availableReplicas*|*"rollout status"*) command kubectl "$@" ;; *"secret harbor-robot-runner"*) echo "{\"kind\":\"Secret\",\"data\":{\"username\":\"cm9ib3Q=\",\"password\":\"cHc=\"}}" ;; *) printf True ;; esac; }
     NAMESPACE_SSO=sso NAMESPACE_HARBOR=harbor HARBOR_HOST="" DEX_READY=true
     source "$2"; validate_deployment; eval "$(tail -1 "$1/tools/k3s/harbor.sh")"' _ "$REPO" "$WORK/harbor.sh" 2>&1
 }
@@ -768,7 +772,9 @@ stopped() { # stopped <tag> <message> <call that must not follow>
   [[ "$(rc "$1")" != 0 ]] && grep -qF -e "$2" "$WORK/$1.out" && ! called "$3" && ! grep -q "All validations passed" "$WORK/$1.out"
 }
 value() { yq "$1" "$STUB_STATE/values.yaml"; }
-release() { printf '[{"name":"%s","namespace":"%s","status":"deployed"}]' "$1" "$2"; }
+release() { # release <name> <namespace> [status]: a record of Helm
+  printf '[{"name":"%s","namespace":"%s","status":"%s","chart":"%s-1.0.0"}]' "$1" "$2" "${3:-deployed}" "$1"
+}
 none() { # none <file> <marker...>: holds no marker, as it is or in base64
   local f=$1 m; shift
   for m in "$@"; do ! grep -qF -e "$m" -e "$(printf %s "$m" | base64 | tr -d '\n')" "$f" || return 1; done
@@ -780,7 +786,7 @@ for how in timeout forbidden; do
   fresh "a-oauth-$how"; STUB_READ="secret github-oauth-credentials" STUB_READ_IS=$how run "a-oauth-$how" argocd
   check "argocd.sh, github-oauth-credentials cannot be read ($how): stops, names it, does not write it" bash -c '[[ "$1" == yes0 ]]' _ \
     "$(stopped "a-oauth-$how" "Secret argocd/github-oauth-credentials" "upgrade --install" && echo yes)$(writes Secret/github-oauth-credentials)"
-  fresh "a-hook-$how"; STUB_READ=webhook STUB_READ_IS=$how run "a-hook-$how" argocd
+  fresh "a-hook-$how"; STUB_READ="secret argocd-secret" STUB_READ_IS=$how run "a-hook-$how" argocd
   check "argocd.sh, the webhook secret cannot be read ($how): stops, names it, installs nothing" \
     stopped "a-hook-$how" "Secret argocd/argocd-secret" "helm upgrade"
   fresh "a-helm-$how"; STUB_HELM_LIST=$how run "a-helm-$how" argocd
@@ -790,52 +796,117 @@ done
 fresh a-absent; STUB_READ="secret github-oauth-credentials" STUB_READ_IS=absent run a-absent argocd
 check "argocd.sh, no github-oauth-credentials: written once" test "$(rc a-absent)$(writes Secret/github-oauth-credentials)" = 01
 check "argocd.sh, no release: a first installation" bash -c '[[ "$1" == yes ]] && ! grep -qE "upgrade .*reuse-values" "$2"' _ "$(called "upgrade --install argocd" && echo yes)" "$STUB_LOG"
-fresh a-nohook; STUB_READ=webhook STUB_READ_IS=absent run a-nohook argocd
-check "argocd.sh, no webhook secret: a new one reaches the values" bash -c '[[ "$1" =~ ^0[0-9a-f]{40}$ ]]' _ "$(rc a-nohook)$(value .configs.secret.githubSecret)"
+fresh a-nohook; STUB_READ="secret argocd-secret -o json" STUB_READ_IS=absent run a-nohook argocd
+check "argocd.sh, no argocd-secret: a new webhook secret reaches the values" bash -c '[[ "$1" =~ ^0[0-9a-f]{40}$ ]]' _ "$(rc a-nohook)$(value .configs.secret.githubSecret)"
+for st in pending-upgrade pending-install failed; do
+  fresh "a-$st"; STUB_HELM_LIST=$(release argocd argocd "$st") run "a-$st" argocd
+  check "argocd.sh, the release is there as $st: not a first installation, its values are kept" grep -qE "upgrade --install argocd .*--(reset-then-)?reuse-values" "$STUB_LOG"
+done
+for c in 'no status|[{"name":"argocd","namespace":"argocd","chart":"argocd-1.0.0"}]' 'an empty status|[{"name":"argocd","namespace":"argocd","status":"","chart":"argocd-1.0.0"}]' \
+  'no JSON|Error' 'half a list|[{"name":"argocd"' 'no list|{"name":"argocd"}'; do
+  tag="a-record-${c%%|*}" tag=${tag// /-}; fresh "$tag"; STUB_HELM_LIST=${c#*|} run "$tag" argocd
+  check "argocd.sh, helm list answers with ${c%%|*}: stops, says so, installs nothing" stopped "$tag" "Could not read the Helm releases in argocd" "helm upgrade"
+done
+fresh a-nokey; STUB_LACKS=argocd-secret/webhook.github.secret run a-nokey argocd
+check "argocd.sh, argocd-secret has no webhook secret: stops, names the key, installs nothing" \
+  stopped a-nokey "Secret argocd/argocd-secret is there, but has no usable value for: webhook.github.secret" "helm upgrade"
 fresh a-there; STUB_WEBHOOK=webhook-marker STUB_THERE="secret/github-oauth-credentials" STUB_HELM_LIST=$(release argocd argocd) run a-there argocd
 check "argocd.sh, all of it there: the OAuth Secret is not written, the webhook secret stays, an upgrade that keeps the values" bash -c \
   '[[ "$1" == "0 0 webhook-marker" ]] && grep -qE "upgrade --install argocd .*--(reset-then-)?reuse-values" "$2"' _ \
   "$(rc a-there) $(writes Secret/github-oauth-credentials) $(value .configs.secret.githubSecret)" "$STUB_LOG"
 check "argocd.sh: the repository Secret has the App's key" test \
   "$(yq -N 'select(.metadata.name == "repo-argocd-infra") | .stringData | .type + " " + .githubAppID + " " + .githubAppPrivateKey' "$STUB_LOG.applied" | xargs)" = "git 1 not-a-key"
-fresh a-x; newtmp; X=1 STUB_WEBHOOK=webhook-marker TMPDIR=$T PATH="$WORK/argv:$PATH" run a-x argocd
+fresh a-x; newtmp; X=1 STUB_WEBHOOK=webhook-marker STUB_PULL=robot/pull-marker STUB_THERE=ns/argocd TMPDIR=$T PATH="$WORK/argv:$PATH" run a-x argocd
 check "argocd.sh, bash -x: runs to the end, traced" bash -c '[[ "$1" == 0 ]] && grep -q "All validations passed" "$2" && grep -q "^+ " "$2"' _ "$(rc a-x)" "$WORK/a-x.out"
-check "argocd.sh, bash -x: webhook secret, App key and client secret not in the output" none "$WORK/a-x.out" webhook-marker not-a-key secret-in-dex
-check "argocd.sh, bash -x: none of them in an argument" none "$STUB_LOG" webhook-marker not-a-key secret-in-dex
+check "argocd.sh, bash -x: webhook secret, App key, client secret and the pull robot's password not in the output" none "$WORK/a-x.out" webhook-marker not-a-key secret-in-dex pull-marker
+check "argocd.sh, bash -x: none of them in an argument" none "$STUB_LOG" webhook-marker not-a-key secret-in-dex pull-marker
+check "argocd.sh: the repository Secret for the charts has the pull robot's password" test \
+  "$(yq -N 'select(.metadata.name == "repo-harbor-charts") | .stringData | .username + " " + .password' "$STUB_LOG.applied")" = "robot pull-marker"
 fresh a-reject; STUB_APPLY_FAIL=github-app-credentials run a-reject argocd
 check "argocd.sh, the App's Secret is rejected: stops, without the key in the message" bash -c \
   '[[ "$1" != 0 ]] && grep -q "github-app-credentials" "$2" && ! grep -q not-a-key "$2"' _ "$(rc a-reject)" "$WORK/a-reject.out"
+# A command that prints all of a Secret and then fails: what it printed is not applied.
+mkdir "$WORK/breaking"
+for c in yq jq; do
+  printf '#!/bin/bash\n%s "$@"; rc=$?\n[[ -z "${BREAK:-}" || "${0##*/} $*" != $BREAK ]] || exit 1\nexit "$rc"\n' "$(command -v "$c")" >"$WORK/breaking/$c"
+done
+chmod +x "$WORK/breaking/"*
+for c in 'github-app-credentials|yq eval .metadata.namespace*"github-app-credentials"*' \
+  'github-oauth-credentials|yq eval .metadata.namespace*"github-oauth-credentials"*' 'repo-argocd-infra|jq *"repo-argocd-infra"*'; do
+  name=${c%%|*}; fresh "a-broken-$name"; BREAK=${c#*|} STUB_READ="secret github-oauth-credentials" STUB_READ_IS=absent PATH="$WORK/breaking:$PATH" run "a-broken-$name" argocd
+  check "argocd.sh, making $name prints it and fails: stops, names it, does not apply it" bash -c '[[ "$1" != 0 && "$2" == 0 ]] && grep -q "$3.* not applied" "$4"' _ \
+    "$(rc "a-broken-$name")" "$(writes "Secret/$name")" "$name" "$WORK/a-broken-$name.out"
+done
+for how in timeout forbidden; do
+  fresh "a-pull-$how"; STUB_THERE=ns/argocd STUB_READ="secret harbor-node-pull" STUB_READ_IS=$how run "a-pull-$how" argocd
+  check "argocd.sh, harbor-node-pull cannot be read ($how): fails, names it, does not call it absent" bash -c \
+    '[[ "$1" != 0 ]] && grep -q "Secret harbor/harbor-node-pull" "$2" && ! grep -qE "No harbor/harbor-node-pull|All validations passed" "$2"' _ "$(rc "a-pull-$how")" "$WORK/a-pull-$how.out"
+done
+fresh a-nopull; STUB_THERE=ns/argocd run a-nopull argocd
+check "argocd.sh, no harbor-node-pull: says so, and the run goes on to its end" bash -c \
+  '[[ "$1" == 0 ]] && grep -q "No harbor/harbor-node-pull" "$2" && grep -q "All validations passed" "$2"' _ "$(rc a-nopull)" "$WORK/a-nopull.out"
+for c in "first|[]" "upgrade|$(release argocd argocd)"; do
+  tag=a-helmfail-${c%%|*}; fresh "$tag"; STUB_HELM_FAIL=1 STUB_WEBHOOK=webhook-marker STUB_HELM_LIST=${c#*|} run "$tag" argocd
+  check "argocd.sh, helm upgrade fails (${c%%|*}): stops with Helm's exit code, without the values that Helm quotes" bash -c \
+    '[[ "$1" != 0 && "$3" == yes ]] && grep -q "Helm failed (exit 1)" "$2" && ! grep -q "All validations passed" "$2"' _ \
+    "$(rc "$tag")" "$WORK/$tag.out" "$(none "$WORK/$tag.out" webhook-marker secret-in-dex && echo yes)"
+done
 
 harborclient() { yq -i '.staticClients += {"id": "harbor", "name": "Harbor", "secret": "harbor-marker", "redirectURIs": ["https://harbor.fake.example.com/c/oidc/callback"]}' \
   "$STUB_STATE/dex-config.yaml"; annotated; }
-PW=$(printf admin-marker | base64)
 for how in timeout forbidden; do
   fresh "h-pw-$how"; harborclient; STUB_READ="secret harbor-core" STUB_READ_IS=$how run "h-pw-$how" harbor
   check "harbor.sh, harbor-core cannot be read ($how): stops, names it, installs nothing" stopped "h-pw-$how" "Secret harbor/harbor-core" "helm upgrade"
   check "harbor.sh, harbor-core cannot be read ($how): no password generated" bash -c '! grep -q "generating random" "$1"' _ "$WORK/h-pw-$how.out"
-  fresh "h-helm-$how"; harborclient; STUB_READ="secret harbor-core" STUB_READ_IS=$PW STUB_HELM_LIST=$how run "h-helm-$how" harbor
+  fresh "h-helm-$how"; harborclient; STUB_HARBOR_ADMIN=admin-marker STUB_HELM_LIST=$how run "h-helm-$how" harbor
   check "harbor.sh, helm list fails ($how): stops, says so, no first installation" stopped "h-helm-$how" "Could not read the Helm releases in harbor" "helm upgrade"
   fresh "h-tls-$how"; harborclient; STUB_READ="secret harbor-ingress" STUB_READ_IS=$how run "h-tls-$how" harbor
   check "harbor.sh, the TLS Secret cannot be read ($how): stops, names it, installs nothing" stopped "h-tls-$how" "Secret harbor/harbor-ingress" "helm upgrade"
 done
+fresh h-nokey; harborclient; STUB_HARBOR_ADMIN=admin-marker STUB_LACKS=harbor-core/HARBOR_ADMIN_PASSWORD run h-nokey harbor
+check "harbor.sh, harbor-core has no admin password: stops, names the key, generates none, installs nothing" bash -c '[[ "$1" == yes ]] && ! grep -q "generating random" "$2"' _ \
+  "$(stopped h-nokey "Secret harbor/harbor-core is there, but has no usable value for: HARBOR_ADMIN_PASSWORD" "helm upgrade" && echo yes)" "$WORK/h-nokey.out"
 fresh h-new; harborclient; STUB_READ="secret harbor-core" STUB_READ_IS=absent run h-new harbor
 check "harbor.sh, no harbor-core, no release: a first installation with a new password" bash -c \
   '[[ ${#1} == 44 ]] && grep -q "upgrade --install harbor" "$2" && ! grep -q -- "--reuse-values" "$2"' _ "$(value .harborAdminPassword)" "$STUB_LOG"
 fresh h-x; harborclient; newtmp
-X=1 STUB_READ="secret harbor-core" STUB_READ_IS=$PW STUB_THERE="secret/harbor-ingress" STUB_HELM_LIST=$(release harbor harbor) TMPDIR=$T PATH="$WORK/argv:$PATH" run h-x harbor
+ready() { # ready <tag> [bash option]: harbor.sh on a Harbor with an admin password, its robots, a certificate and a release
+  # HARBOR_PRIVATE_PROJECTS=false: the step on the nodes needs ssh
+  STUB_HARBOR_ADMIN=admin-marker STUB_PULL=robot/pull-marker STUB_RUNNER_ROBOT='robot$runner/runner-marker' HARBOR_PRIVATE_PROJECTS=false \
+    STUB_THERE="secret/harbor-ingress ns/argocd" STUB_HELM_LIST=$(release harbor harbor) run "$1" harbor
+}
+X=1 TMPDIR=$T PATH="$WORK/argv:$PATH" ready h-x
+check "harbor.sh, all of it there, bash -x: runs to its end" bash -c '[[ "$1" == 0 ]] && grep -q "Registry provisioning completed" "$2"' _ "$(rc h-x)" "$WORK/h-x.out"
 check "harbor.sh, all of it there: the password stays, an upgrade that keeps the values and the certificate" bash -c \
   '[[ "$1" == admin-marker ]] && grep -q "upgrade .*harbor .*--reuse-values" "$2" && grep -q "annotate secret harbor-ingress" "$2"' _ "$(value .harborAdminPassword)" "$STUB_LOG"
 check "harbor.sh: Dex's client secret reaches Harbor's configuration" test \
   "$(jq -r '.oidc_client_secret + " " + .oidc_endpoint + " " + .oidc_admin_group' "$STUB_STATE/oidc.json")" = "harbor-marker https://dex.fake.example.com fake-org:admins"
-check "harbor.sh, bash -x: traced, without the client secret and the admin password" bash -c 'grep -q "^+ " "$1" && [[ "$2" == yes ]]' _ \
-  "$WORK/h-x.out" "$(none "$WORK/h-x.out" harbor-marker admin-marker && echo yes)"
-check "harbor.sh, bash -x: neither of them in an argument" none "$STUB_LOG" harbor-marker admin-marker
+check "harbor.sh, bash -x: traced, without the client secret, the admin password and those of the robots" bash -c 'grep -q "^+ " "$1" && [[ "$2" == yes ]]' _ \
+  "$WORK/h-x.out" "$(none "$WORK/h-x.out" harbor-marker admin-marker pull-marker runner-marker && echo yes)"
+check "harbor.sh, bash -x: none of them in an argument" none "$STUB_LOG" harbor-marker admin-marker pull-marker runner-marker
+for c in "HTTP 500|500 {}" "no answer|000 " "no JSON|200 <html>" "no auth_mode|200 {}"; do
+  tag="h-info-${c%%|*}" tag=${tag// /-}; fresh "$tag"; harborclient; STUB_SYSTEMINFO=${c#*|} ready "$tag"
+  code=${c#*|} code=${code%% *}
+  check "harbor.sh, /systeminfo answers with ${c%%|*}: stops, says so, leaves Harbor's configuration as it is" stopped "$tag" \
+    "GET /api/v2.0/systeminfo answered HTTP $code" "/api/v2.0/configurations"
+done
+fresh h-helmfail; harborclient; STUB_HELM_FAIL=1 ready h-helmfail
+check "harbor.sh, helm upgrade fails: stops with Helm's exit code, without the values that Helm quotes" bash -c \
+  '[[ "$1" != 0 && "$3" == yes ]] && grep -q "Helm failed (exit 1)" "$2" && ! grep -q "provisioning completed" "$2"' _ \
+  "$(rc h-helmfail)" "$WORK/h-helmfail.out" "$(none "$WORK/h-helmfail.out" admin-marker && echo yes)"
+fresh h-oidc; harborclient; STUB_CONFIG_CODE=500 ready h-oidc
+check "harbor.sh, Harbor refuses the OIDC configuration: stops with the HTTP status, without the client secret that Harbor quotes" bash -c \
+  '[[ "$1" != 0 && "$3" == yes ]] && grep -q "configurations answered HTTP 500" "$2"' _ \
+  "$(rc h-oidc)" "$WORK/h-oidc.out" "$(none "$WORK/h-oidc.out" harbor-marker && echo yes)"
 sed -n '/^ensure_node_pull_credentials() {/,/^}/p; /^ensure_private_projects() {/,/^}/p; /^http_[a-z]*() {/,/}$/p' "$REPO/tools/k3s/harbor.sh" >"$WORK/pull.sh"
-pull() { # pull <tag> <function> [argument]: that function of harbor.sh; the calls to Harbor's API go to $STUB_LOG
+pull() { # pull <tag> <function> [argument]: that function of harbor.sh; the calls to Harbor's API go to $STUB_LOG.
+  # ROBOTS: what its list of robots answers, body and code (default: none); VALID: what a login with a credential
+  # says: 0 accepted, 1 refused, 2 no answer (default: only robot/pull-marker is accepted)
   local rc=0
   bash -euo pipefail -c '
     source "$1/tools/provision-common.sh"; info() { echo "$*"; }; warn() { echo "$*"; }; err() { echo "$*"; }
-    harbor_api() { echo "api $*" >>"$STUB_LOG"; printf "[]\n500"; }; pull_credential_valid() { [[ "$1/$2" == robot/pull-marker ]]; }
+    harbor_api() { echo "api $*" >>"$STUB_LOG"; case "$1 $2" in "GET /robots"*) printf "%b" "${ROBOTS-[]\n200}" ;; *) printf "[]\n500" ;; esac; }
+    pull_credential_valid() { [[ -z "${VALID:-}" ]] || return "$VALID"; [[ "$1/$2" == robot/pull-marker ]]; }
     ENVS_ROOT=$INFRA_ENVS_ROOT ENV_NAME=fake NAMESPACE_HARBOR=harbor NAMESPACE_ARGOCD=argocd NODE_PULL_SECRET=harbor-node-pull NODE_PULL_ROBOT=node-pull
     HARBOR_PRIVATE_PROJECTS=true HARBOR_PRIVATE_PROJECT_NAMES=(library)
     source "$2"; shift 2; "$@"' _ "$REPO" "$WORK/pull.sh" "$2" ${3:+"$3"} >"$WORK/$1.out" 2>&1 || rc=$?
@@ -850,7 +921,20 @@ for how in timeout forbidden; do
   done
 done
 fresh p-absent; STUB_READ="secret harbor-node-pull" STUB_READ_IS=absent pull p-absent ensure_node_pull_credentials
-check "harbor.sh, no harbor-node-pull: asks Harbor for a robot" called "api POST /robots"
+check "harbor.sh, no harbor-node-pull and no such robot: asks Harbor for one" called "api POST /robots"
+for c in 'HTTP 500|[]\n500' 'no answer|\n000' 'no list|{"errors": []}\n200' 'half a list|[{"name": "robot\n200' 'a robot without a name|[{"id": 3}]\n200' 'nothing|\n200'; do
+  tag="p-list-${c%%|*}" tag=${tag// /-}; fresh "$tag"; STUB_READ="secret harbor-node-pull" STUB_READ_IS=absent ROBOTS=${c#*|} pull "$tag" ensure_node_pull_credentials
+  check "harbor.sh, the list of robots answers with ${c%%|*}: stops, says so, creates no robot" stopped "$tag" "Could not read Harbor's robot accounts" "api POST"
+done
+fresh p-robot; STUB_READ="secret harbor-node-pull" STUB_READ_IS=absent ROBOTS='[{"name": "robot$node-pull", "id": 3}]\n200' pull p-robot ensure_node_pull_credentials
+check "harbor.sh, the robot is there without its credential: stops, creates no second one" stopped p-robot "Robot node-pull exists" "api POST"
+fresh p-unsure; STUB_PULL=robot/pull-marker VALID=2 pull p-unsure ensure_node_pull_credentials
+check "harbor.sh, Harbor does not say whether it accepts harbor-node-pull: stops, replaces nothing" stopped p-unsure "Nothing is replaced on that guess" "api "
+fresh p-refused; STUB_PULL=robot/old VALID=1 pull p-refused ensure_node_pull_credentials
+check "harbor.sh, Harbor refuses harbor-node-pull: asks for a new robot" called "api POST /robots"
+fresh p-lacks; STUB_PULL=robot/pull-marker STUB_LACKS=harbor-node-pull/password pull p-lacks ensure_node_pull_credentials
+check "harbor.sh, harbor-node-pull has no password: stops, names the key, asks Harbor for nothing" stopped p-lacks \
+  "Secret harbor/harbor-node-pull is there, but has no usable value for: password" "api "
 fresh p-there; STUB_PULL=robot/pull-marker pull p-there ensure_node_pull_credentials
 check "harbor.sh, harbor-node-pull is there: kept, asks Harbor for no robot" bash -c '[[ "$1" == 0 ]] && ! grep -q "^api " "$2"' _ "$(rc p-there)" "$STUB_LOG"
 fresh p-noargo; STUB_READ="ns argocd" STUB_READ_IS=absent pull p-noargo ensure_private_projects 0
@@ -890,6 +974,38 @@ check "identity.sh, bash -x: neither in an argument" none "$STUB_LOG" github-mar
 fresh i-restart; STUB_RESTART_FAIL=1 STUB_THERE=$ALL STUB_HELM_LIST=$(release dex sso) identity i-restart
 check "identity.sh --skip-pomerium, Dex cannot be restarted after a change of the orgs: exits non-zero, not 'all validations passed'" bash -c \
   '[[ "$1" != 0 && "$2" -gt 0 ]] && ! grep -q "All validations passed" "$3"' _ "$(rc i-restart)" "$(writes ConfigMap/dex-config)" "$WORK/i-restart.out"
+fresh i-reject; STUB_APPLY_FAIL=github-oauth-credentials STUB_THERE="${ALL% *}" STUB_READ="deploy dex -o name" STUB_READ_IS=absent identity i-reject
+check "identity.sh, GitHub's OAuth Secret is rejected: stops, names it, without the client secret that kubectl quotes" bash -c \
+  '[[ "$1" != 0 && "$3" == yes ]] && grep -q "Could not write .*github-oauth-credentials" "$2" && ! grep -q "All validations passed" "$2"' _ \
+  "$(rc i-reject)" "$WORK/i-reject.out" "$(none "$WORK/i-reject.out" github-marker && echo yes)"
+fresh i-helmfail; STUB_HELM_FAIL=1 STUB_THERE="${ALL% *}" STUB_READ="deploy dex -o name" STUB_READ_IS=absent identity i-helmfail
+check "identity.sh, Dex cannot be installed: stops with Helm's exit code, without the client secret that Helm quotes" bash -c \
+  '[[ "$1" != 0 && "$3" == yes ]] && grep -q "Helm failed (exit 1)" "$2" && ! grep -q "All validations passed" "$2"' _ \
+  "$(rc i-helmfail)" "$WORK/i-helmfail.out" "$(none "$WORK/i-helmfail.out" github-marker && echo yes)"
+fresh i-rollout; STUB_ROLLOUT_FAIL=dex STUB_THERE=$ALL STUB_HELM_LIST=$(release dex sso) identity i-rollout
+check "identity.sh, the rollout of Dex does not finish while the old pods answer: exits non-zero, not 'all validations passed'" bash -c \
+  '[[ "$1" != 0 ]] && ! grep -q "All validations passed" "$2"' _ "$(rc i-rollout)" "$WORK/i-rollout.out"
+orgs() { yq '[.connectors[].config.orgs[].name] | join(" ")' "$STUB_STATE/$1.yaml"; }
+fresh i-orgs; STUB_THERE=$ALL STUB_HELM_LIST=$(release dex sso) identity i-orgs
+check "identity.sh, a change of the orgs: Dex runs them, and the run says so" bash -c '[[ "$1" == "0 fake-org fake-org" ]] && grep -q "connector orgs now: fake-org" "$2"' _ \
+  "$(rc i-orgs) $(orgs dex-config) $(orgs loaded)" "$WORK/i-orgs.out"
+fresh i-back; STUB_LATE_RESTORE=once STUB_THERE=$ALL STUB_HELM_LIST=$(release dex sso) identity i-back
+check "identity.sh, something puts the old orgs back during the restart: written again, and Dex runs the new ones" test \
+  "$(rc i-back) $(orgs dex-config) $(orgs loaded)" = "0 fake-org fake-org"
+for c in "STUB_LATE_RESTORE=always|are put back each time" "STUB_APPLY_LOST=ConfigMap|are not kept by the API server"; do
+  tag="i-${c%%=*}"; fresh "$tag"; (export "${c%%|*}"; STUB_THERE=$ALL STUB_HELM_LIST=$(release dex sso) identity "$tag")
+  check "identity.sh, the new orgs ${c#*|}: exits non-zero, and does not say that Dex has them" bash -c \
+    '[[ "$1" != 0 && "$3" == a ]] && ! grep -qE "connector orgs now|All validations passed" "$2"' _ "$(rc "$tag")" "$WORK/$tag.out" "$(orgs dex-config)"
+done
+
+fresh github; openssl genrsa -out "$WORK/app.pem" 2048 2>/dev/null
+K=$(cat "$WORK/app.pem") yq -i '.stringData.githubAppPrivateKey = strenv(K)' "$INFRA_ENVS_ROOT/shared/secrets.plain/github-app-credentials.yaml"
+PATH="$WORK/argv:$PATH" bash -xeuo pipefail -c 'unset GITHUB_API_URL; ENV_NAME=fake; source "$1/tools/provision-common.sh"
+  provision::github_validate_credentials; provision::github_get_installation_token >"$2"' _ "$REPO" "$WORK/github.token" >"$WORK/github.out" 2>&1 </dev/null && rc=0 || rc=$?
+check "GitHub App: the credentials are accepted, and the installation token is returned" test "$rc $(cat "$WORK/github.token")" = "0 installation-marker"
+check "GitHub App, bash -x: neither token in the output" bash -c '! grep -qE "eyJ|installation-marker" "$1"' _ "$WORK/github.out"
+check "GitHub App: three requests, no JWT and no installation token in an argument" bash -c '[[ "$1" == 3 ]] && ! grep -qE "eyJ|installation-marker" "$2"' _ \
+  "$(grep -c "^curl .*https://api.github.com/" "$STUB_LOG")" "$STUB_LOG"
 
 echo
 if (( fails )); then echo "$fails check(s) failed" >&2; exit 1; fi

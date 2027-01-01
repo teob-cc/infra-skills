@@ -1,14 +1,38 @@
 #!/usr/bin/env bash
 # Stand-in for curl in tests/argocd/run.sh: Dex answers as its issuer, Harbor's API is ready, uses its own
-# accounts and takes a configuration ($STUB_STATE/oidc.json); everything else is empty. Calls go to $STUB_LOG.
+# accounts, has no robots and takes a configuration ($STUB_STATE/oidc.json); everything else is empty. Calls
+# go to $STUB_LOG. As in curl, the code that -w asks for follows the body, and -o /dev/null drops the body.
+#   STUB_SYSTEMINFO   "<code> <body>": what /systeminfo answers once Harbor is ready
+#   STUB_ROBOTS       the same for the list of robots
+#   STUB_CONFIG_CODE  the code for a new configuration; not 200: the body quotes what was sent
+#   STUB_LOGIN_CODE   the code for a login at /v2/ (default 200)
+#   GitHub's API answers a request that has an Authorization header, from -H or from the file of -K
 printf 'curl %s\n' "$*" >> "${STUB_LOG:-/dev/null}"
-case "$*" in
+says() { # says <code> <body>
+  [[ " $args " == *" -o /dev/null "* ]] || printf %s "$2"
+  [[ "$args" != *'\n%{http_code}'* ]] || printf '\n'
+  [[ "$args" != *'%{http_code}'* ]] || printf %s "$1"
+}
+args=$*
+case "$args" in
+  *https://api.github.com/*)
+    cfg=""; p=""; for a in "$@"; do case "$p" in -K|--config) cfg=$(cat "$a") ;; esac; p=$a; done
+    case "$args $cfg" in
+      *"Authorization: Bearer eyJ"*) echo '{"token": "installation-marker"}' ;;
+      *"Authorization: token installation-marker"*) echo '{"login": "fake-org"}' ;;
+      *) echo '{"message": "Bad credentials"}' ;;
+    esac ;;
   *dex.fake.example.com/.well-known*) echo '{"issuer":"https://dex.fake.example.com","authorization_endpoint":"https://dex.fake.example.com/auth","token_endpoint":"https://dex.fake.example.com/token"}' ;;
   *http_code*https://dex.fake.example.com/*) printf '\n400' ;;
+  *http_code*/protected) printf 200 ;;
   */api/v2.0/registries\?page_size=100) echo '[{"name":"dockerhub","id":1}]' ;;
-  *http_code*/api/v2.0/systeminfo) printf 200 ;;
-  */api/v2.0/systeminfo) echo '{"auth_mode":"db_auth"}' ;;
+  *"-o /dev/null"*/api/v2.0/systeminfo*) says 200 '' ;;
+  */api/v2.0/systeminfo*) v=${STUB_SYSTEMINFO:-'200 {"auth_mode":"db_auth"}'}; says "${v%% *}" "${v#* }" ;;
+  *" GET "*/api/v2.0/robots\?*) v=${STUB_ROBOTS:-200 []}; says "${v%% *}" "${v#* }" ;;
   */api/v2.0/configurations)
-    for a in "$@"; do [[ "$a" != @* ]] || cat "${a#@}" > "${STUB_STATE:?}/oidc.json"; done; printf '\n200' ;;
-  *http_code*/api/v2.0/*) printf '\n404' ;;
+    for a in "$@"; do [[ "$a" != @* ]] || cat "${a#@}" > "${STUB_STATE:?}/oidc.json"; done
+    if [[ "${STUB_CONFIG_CODE:-200}" == 200 ]]; then says 200 ''
+    else says "$STUB_CONFIG_CODE" "{\"errors\":[{\"message\":\"cannot store $(jq -c . "$STUB_STATE/oidc.json" | sed 's/"/\\"/g')\"}]}"; fi ;;
+  *http_code*/api/v2.0/*) says 404 '' ;;
+  *https://harbor.fake.example.com/v2/) says "${STUB_LOGIN_CODE:-200}" '' ;;
 esac

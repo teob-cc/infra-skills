@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Stand-in for helm in tests/argocd/run.sh: keeps the values file of `helm upgrade` in $STUB_STATE.
-# STUB_HELM_LIST is what `helm list -o json` prints (default: no release), or timeout or forbidden.
+# STUB_HELM_LIST is the list of releases that `helm list -o json` chooses from, by its flags as in
+# tests/stub-helm-list.sh (default: no release), or timeout or forbidden.
+# STUB_HELM_FAIL=1: an upgrade fails with an error that quotes its values file, as a template error can.
 printf 'helm %s\n' "$*" >> "${STUB_LOG:?}"
 if [[ "$1" == list ]]; then
   case "${STUB_HELM_LIST:-}" in
     timeout) echo 'Error: query: failed to query with labels: net/http: TLS handshake timeout' >&2; exit 1 ;;
     forbidden) echo 'Error: query: failed to query with labels: secrets is forbidden: User "ci" cannot list resource "secrets"' >&2; exit 1 ;;
-    *) printf '%s\n' "${STUB_HELM_LIST:-[]}"; exit 0 ;;
+    *) exec "$(dirname "$0")/../../stub-helm-list.sh" "${STUB_HELM_LIST:-[]}" "$@" ;;
   esac
 fi
 [[ "$1" == upgrade ]] || exit 0
@@ -15,3 +17,4 @@ while [[ $# -gt 0 ]]; do
   [[ "$1 ${2:-}" != "--values -" ]] || cat >"${STUB_STATE:?}/values.yaml"
   shift
 done
+[[ -z "${STUB_HELM_FAIL:-}" ]] || { echo "Error: UPGRADE FAILED: failed to parse: $(cat "$STUB_STATE/values.yaml")" >&2; exit 1; }
