@@ -988,6 +988,11 @@ check "identity.sh, the rollout of Dex does not finish while the old pods answer
 orgs() { yq '[.connectors[].config.orgs[].name] | join(" ")' "$STUB_STATE/$1.yaml"; }
 fresh i-orgs; STUB_THERE=$ALL STUB_HELM_LIST=$(release dex sso) identity i-orgs
 check "identity.sh, a change of the orgs: Dex runs them, and the run says so" bash -c '[[ "$1" == "0 fake-org fake-org" ]] && grep -q "connector orgs now: fake-org" "$2"' _ \
+fresh i-reject-x; newtmp; X=1 STUB_APPLY_FAIL=github-oauth-credentials STUB_THERE="${ALL% *}" STUB_READ="deploy dex -o name" STUB_READ_IS=absent \
+  TMPDIR=$T PATH="$WORK/argv:$PATH" identity i-reject-x
+check "identity.sh, bash -x, GitHub's OAuth Secret is rejected: stops, names it, without the client secret in the trace" bash -c \
+  '[[ "$1" != 0 && "$3" == yes ]] && grep -q "^+ " "$2" && grep -q "Could not write .*github-oauth-credentials" "$2"' _ \
+  "$(rc i-reject-x)" "$WORK/i-reject-x.out" "$(none "$WORK/i-reject-x.out" github-marker not-a-key && none "$STUB_LOG" github-marker not-a-key && echo yes)"
   "$(rc i-orgs) $(orgs dex-config) $(orgs loaded)" "$WORK/i-orgs.out"
 fresh i-back; STUB_LATE_RESTORE=once STUB_THERE=$ALL STUB_HELM_LIST=$(release dex sso) identity i-back
 check "identity.sh, something puts the old orgs back during the restart: written again, and Dex runs the new ones" test \

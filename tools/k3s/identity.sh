@@ -293,6 +293,15 @@ YAML
   info "✓ cert-manager provisioned successfully"
 }
 
+# Apply the OAuth Secret of this file. kubectl's message about a rejected Secret can quote it, so it is
+# captured and classified with xtrace off, and not shown.
+apply_oauth_secret() { provision::without_xtrace _apply_oauth_secret "$1"; } # FILE
+_apply_oauth_secret() {
+  local answer rc=0
+  answer=$(kubectl apply -n "$NAMESPACE_SSO" -f "$1" 2>&1) || rc=$?
+  [[ $rc == 0 ]] || { provision::_secret_write_error "the Secret of ${1##*/}" "$NAMESPACE_SSO" "$rc" "$answer"; return 1; }
+}
+
 validate_github_oauth_app() {
   log "=== Phase 2: GitHub OAuth Validation ==="
   
@@ -398,13 +407,7 @@ validate_github_oauth_app() {
   # Apply OAuth credentials to cluster
   info "Applying OAuth credentials to cluster..."
   kubectl get ns "$NAMESPACE_SSO" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_SSO"
-  # kubectl's message is not shown: it can quote the Secret.
-  local answer rc=0
-  answer=$(kubectl apply -n "$NAMESPACE_SSO" -f "$oauth_file" 2>&1) || rc=$?
-  if [[ $rc != 0 ]]; then
-    provision::without_xtrace provision::_secret_write_error "the Secret of ${oauth_file##*/}" "$NAMESPACE_SSO" "$rc" "$answer"
-    exit 1
-  fi
+  apply_oauth_secret "$oauth_file" || exit 1
   info "✓ OAuth credentials applied to namespace: $NAMESPACE_SSO"
   
   return 0
