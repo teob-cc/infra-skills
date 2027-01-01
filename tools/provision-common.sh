@@ -726,7 +726,8 @@ provision::dns_check_wildcard() {
 #   GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY (from github-app-credentials.yaml)
 #   GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, GITHUB_ORG (from github-oauth-credentials.yaml if ENV_NAME is set)
 # Returns 0 if GitHub App credentials are present.
-provision::github_read_credentials() {
+provision::github_read_credentials() { provision::without_xtrace provision::_github_read_credentials "$@"; }
+provision::_github_read_credentials() {
   local envs_root app_file oauth_file
   envs_root=$(provision::envs_root)
   app_file="${envs_root}/shared/secrets.plain/github-app-credentials.yaml"
@@ -778,7 +779,8 @@ provision::github_app_mint_jwt() {
 }
 
 # Validate credentials: obtain installation token and check org accessibility.
-provision::github_validate_credentials() {
+provision::github_validate_credentials() { provision::without_xtrace provision::_github_validate_credentials "$@"; }
+provision::_github_validate_credentials() {
   local api_url="${GITHUB_API_URL:-https://api.github.com}"
   local ok=0
 
@@ -836,7 +838,8 @@ provision::github_validate_credentials() {
 # Usage: provision::github_get_installation_token
 # Requires: GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY to be set
 # Returns: Installation token via stdout
-provision::github_get_installation_token() {
+provision::github_get_installation_token() { provision::without_xtrace provision::_github_get_installation_token "$@"; }
+provision::_github_get_installation_token() {
   local api_url="${GITHUB_API_URL:-https://api.github.com}"
   
   if ! provision::github_read_credentials; then
