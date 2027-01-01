@@ -21,6 +21,9 @@
 #   intended via Tailscale when enabled. Further ports are opt-in in env.properties: UFW_ALLOW_MINECRAFT=true (25565/tcp),
 #   UFW_ALLOW_WG1=true (81/udp, a second WireGuard interface).
 # - sshd takes keys only: password login and X11 forwarding are turned off (provision::sshd_hardening_script).
+# - The NodePort range (30000-32767) is closed on the public interfaces, which UFW cannot do
+#   (provision::nodeport_guard_script). Without that a server is not marked as provisioned and k3s does not start.
+#   PUBLIC_INTERFACES in env.properties names the interfaces when they cannot be told from the default routes.
 # - K3S_AUDIT_LOG=true in env.properties turns on the Kubernetes API audit log (about 1 GB at most); off by default.
 # - NIC for VLAN link is auto-detected on the remote as the default route's iface.
 # - You can override with REMOTE_IFACE via env.properties if desired.
@@ -120,7 +123,7 @@ if [[ ! -f "${ENV_FILE}" ]]; then
 fi
 
 # The tailnet tag and the host switches come from this file only, never from the operator's shell.
-unset TAILSCALE_TAG UFW_ALLOW_MINECRAFT UFW_ALLOW_WG1 K3S_AUDIT_LOG
+unset TAILSCALE_TAG UFW_ALLOW_MINECRAFT UFW_ALLOW_WG1 K3S_AUDIT_LOG PUBLIC_INTERFACES
 # shellcheck disable=SC1090
 source "${ENV_FILE}"
 
@@ -153,6 +156,8 @@ TAILSCALE_TAG=$(provision::tailscale_tag "${ENV_FILE}") || exit 1
 UFW_ALLOW_MINECRAFT=$(provision::host_switch UFW_ALLOW_MINECRAFT "${ENV_FILE}") || exit 1
 UFW_ALLOW_WG1=$(provision::host_switch UFW_ALLOW_WG1 "${ENV_FILE}") || exit 1
 K3S_AUDIT_LOG=$(provision::host_switch K3S_AUDIT_LOG "${ENV_FILE}") || exit 1
+# Names of interfaces, checked now rather than on the server after its OS is installed.
+provision::nodeport_guard_script "${PUBLIC_INTERFACES:-}" >/dev/null || exit 1
 
 SSH_PORT_RESCUE=22
 SSH_PORT_FINAL=22
@@ -658,7 +663,8 @@ function tailscale::get_device_id(){
 
 # Get Tailscale IP address by hostname
 # Returns the first IPv4 address from the device's addresses list
-function tailscale::get_device_ip(){
+function tailscale::get_device_ip(){ tailscale::get_device_ips "$1" | head -1; }
+function tailscale::get_device_ips(){ # one per device with this name
   local hostname="$1"
   local tailnet
   tailnet=$(tailscale::get_tailnet)
@@ -671,7 +677,7 @@ function tailscale::get_device_ip(){
   if [[ -n "$out" ]] && command -v jq >/dev/null 2>&1; then
     # Extract first IPv4 address from addresses array (Tailscale IPs start with 100.x.x.x)
     # Simplified jq filter: find device by hostname, get first IPv4 address starting with 100
-    printf '%s' "$out" | jq -r ".devices[] | select(.hostname == \"$hostname\") | .addresses[] | select(startswith(\"100.\")) | select(contains(\":\") | not)" 2>/dev/null | head -1
+    printf '%s' "$out" | jq -r ".devices[] | select(.hostname == \"$hostname\") | .addresses[] | select(startswith(\"100.\")) | select(contains(\":\") | not)" 2>/dev/null
   fi
 }
 
@@ -691,35 +697,6 @@ function tailscale::delete_device(){
     warn "Failed to delete Tailscale device ${device_id}: ${out}"
     return 1
   fi
-}
-
-# Remove all existing Tailscale devices matching a hostname (cleanup before re-provisioning)
-function tailscale::cleanup_stale_devices(){
-  local hostname="$1"
-  if ! tailscale::read_api_token 2>/dev/null; then
-    dbg "Tailscale API token not available; skipping stale device cleanup"
-    return 0
-  fi
-  local tailnet
-  tailnet=$(tailscale::get_tailnet)
-  if [[ -z "$tailnet" || "$tailnet" == "tailnet" ]]; then
-    tailnet="-"
-  fi
-  local out
-  out=$(tailscale::api GET "/tailnet/${tailnet}/devices" 2>/dev/null || true)
-  if [[ -z "$out" ]]; then
-    return 0
-  fi
-  local device_ids
-  device_ids=$(printf '%s' "$out" | jq -r ".devices[] | select(.hostname == \"${hostname}\") | .id" 2>/dev/null || true)
-  if [[ -z "$device_ids" ]]; then
-    dbg "No stale Tailscale devices found for hostname ${hostname}"
-    return 0
-  fi
-  info "Cleaning up stale Tailscale devices for ${hostname}..."
-  while IFS= read -r did; do
-    [[ -n "$did" ]] && tailscale::delete_device "$did" || true
-  done <<< "$device_ids"
 }
 
 # Configure device settings via API
@@ -1232,6 +1209,13 @@ skip_if_done() {
 }
 
 if [[ -f "$MARKER_COMPLETE" ]]; then
+  # Finished once is not guarded now: ask again. A server from before the guard (step 2c) stays as it is.
+  if ! is_step_done "02c-nodeport-guard" && [[ ! -e /etc/systemd/system/infra-nodeport-guard.service ]]; then
+    echo "[postinstall] WARNING: this server is from before the NodePort guard: ports 30000-32767 answer on its public address."
+  elif ! /usr/local/sbin/infra-nodeport-guard-check || ! systemctl is-enabled --quiet infra-nodeport-guard.service; then
+    echo "[postinstall] ERROR: postinstall already applied, but the NodePort guard does not hold now (see NodePorts in .claude/skills/provision/SKILL.md)."
+    exit 1
+  fi
   echo "[INFO] Postinstall already applied; exiting."
   exit 0
 fi
@@ -1308,6 +1292,22 @@ APT_TIMEOUT_EOF
   done
   systemctl daemon-reload
   mark_step "02b-apt-daily-timeout"
+fi
+
+# Step 2c: Close the NodePort range on the public interfaces. UFW cannot: Kubernetes redirects those ports before
+# UFW sees them. The text comes from provision::nodeport_guard_script.
+# It runs before Tailscale and k3s and stops the postinstall when it fails: until then there are no NodePorts, SSH
+# is open as it was, and no completion marker is written, so the next run starts here again. It is not skipped
+# when it has run before: it replaces its rules in one step. It also installs nftables when that is missing, which
+# is why step 2 does not: an installation that an older version began has step 2 behind it.
+echo "[postinstall] Closing the NodePort range on the public interfaces"
+if (
+@NODEPORT_GUARD@
+); then
+  mark_step "02c-nodeport-guard"
+else
+  echo "[postinstall] ERROR: the NodePort range is not closed (see [nodeport-guard] above). Stopped; nothing after this step has run."
+  exit 1
 fi
 
 # Step 3: Configure locales
@@ -1509,7 +1509,17 @@ else
 fi
 
 # Step 11: Bring up Tailscale with auth key
-if skip_if_done "11-tailscale-up" "Tailscale authentication"; then
+# A server that lost its login since that step (its device was deleted, or the login failed) logs in anew, when there
+# is a key for it. Nobody has checked the new login, so step 15 does not switch UFW on; the server remembers that in a
+# file (its dot: step 17 lists the finished steps), also for this script run by hand later. The marker stays: a run that
+# breaks off before the new login finds the same state.
+TS_LOGIN_LOST=false
+if is_step_done "11-tailscale-up" && [[ -n "@TAILSCALE_AUTHKEY@" ]] && ! tailscale status --peers=false >/dev/null 2>&1; then
+  echo "[postinstall] Tailscale is not logged in, although an earlier run did that step: doing it again."
+  TS_LOGIN_LOST=true
+  touch "$MARKER_DIR/.tailscale-login-unchecked"
+fi
+if [[ "$TS_LOGIN_LOST" != true ]] && skip_if_done "11-tailscale-up" "Tailscale authentication"; then
   :
 else
   echo "[postinstall] Bringing up Tailscale with provided auth key..."
@@ -1545,6 +1555,18 @@ else
 fi
 
 # Step 12: Validate Tailscale and get IP for k3s config
+# Step 13 writes the server's Tailscale address into the k3s config. When the current address is not a tls-san entry
+# there (a login by hand since then, a new device), step 13 runs again. It gets the address from step 12, which so runs
+# again whenever step 13 still has to.
+if [[ "@WORKER_MODE@" != "true" ]] && is_step_done "13-k3s-config" && tailscale status --peers=false >/dev/null 2>&1; then
+  TS_NOW=$(tailscale ip -4 2>/dev/null | head -1 || true)
+  if [[ -n "$TS_NOW" ]] && ! awk -v ip="$TS_NOW" '/^[^ #-]/ { on = /^tls-san:/; next }
+    on { sub(/^ *- */, ""); gsub(/["\047 ]/, ""); if ($0 == ip) found = 1 } END { exit !found }' /etc/rancher/k3s/config.yaml; then
+    echo "[postinstall] The k3s config does not have this server's Tailscale address ${TS_NOW}: writing it again."
+    rm -f "$MARKER_DIR/13-k3s-config"
+  fi
+fi
+is_step_done "13-k3s-config" || rm -f "$MARKER_DIR/12-tailscale-validate"
 if skip_if_done "12-tailscale-validate" "Tailscale validation and IP detection"; then
   :
 else
@@ -1701,11 +1723,16 @@ TRAEFIK_EOF
 
     # Kubernetes API audit log, opt-in (env.properties K3S_AUDIT_LOG). The text comes from
     # provision::k3s_audit_files_script; step 14b checks that k3s starts with it.
+    # What step 14b took out, because k3s did not start with it, stays out.
     if [[ "@K3S_AUDIT_LOG@" == "true" ]]; then
+      if [[ -e /etc/rancher/k3s/20-infra-audit.yaml.failed ]]; then
+        echo "[postinstall] The API audit log stays off: k3s did not start with it (/etc/rancher/k3s/20-infra-audit.yaml.failed)"
+      else
       (
 @K3S_AUDIT_FILES@
       )
       echo "[postinstall] Wrote the API audit policy and its k3s drop-in (config.yaml.d/20-infra-audit.yaml)"
+      fi
     fi
 
     # If k3s already exists, request certificate rotation to pick up new SANs (will be applied after restart)
@@ -1782,6 +1809,11 @@ if skip_if_done "14b-traefik-config" "Traefik externalTrafficPolicy configuratio
   :
 else
   if [[ "@WORKER_MODE@" != "true" ]]; then
+    # systemd would hold k3s back too (its drop-in from step 2c), but the wait below would blame the audit log.
+    if ! /usr/local/sbin/infra-nodeport-guard-check; then
+      echo "[postinstall] ERROR: the NodePort guard does not hold (see [nodeport-guard] above), so k3s is not started. Stopped."
+      exit 1
+    fi
     echo "[postinstall] Starting k3s temporarily to configure Traefik..."
     systemctl start k3s 2>/dev/null || true
     
@@ -1851,17 +1883,39 @@ else
 fi
 
 # Step 15: Enable UFW after Tailscale is confirmed
+# An earlier run that left it off, for want of Tailscale, does not count.
+if is_step_done "15-ufw-enable" && ! LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+  rm -f "$MARKER_DIR/15-ufw-enable"
+fi
 if skip_if_done "15-ufw-enable" "UFW enablement after Tailscale"; then
   :
 else
   echo "[postinstall] Checking if Tailscale is ready before enabling UFW..."
   TS_CONFIGURED=false
+  # A server that was in the tailnet before this run (no auth key): UFW closes the public SSH, so it goes on only when
+  # the provisioner could log in at this address. The same after a new login of step 11, in this run or an
+  # earlier one: UFW stays off until a run of the provisioner that comes here has checked it. None does once this
+  # script has completed: then the operator switches UFW on by hand (provision::firewall_notice). UFW that is on
+  # already stays on.
+  TS_LOGIN=true
+  if LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+    :
+  elif [[ -e "$MARKER_DIR/.tailscale-login-unchecked" || -z "@TAILSCALE_AUTHKEY@" ]]; then
+    [[ -n "@TAILSCALE_LOGIN_IP@" && "@TAILSCALE_LOGIN_IP@" == "$(tailscale ip -4 2>/dev/null | head -1)" ]] || TS_LOGIN=false
+  fi
   # Check if Tailscale is configured
   if tailscale status --peers=false >/dev/null 2>&1; then
     TS_CONFIGURED=true
   fi
   
-  if [[ "$TS_CONFIGURED" == "true" ]]; then
+  if [[ "$TS_CONFIGURED" == "true" && "$TS_LOGIN" != "true" ]]; then
+    if [[ -n "@TAILSCALE_AUTHKEY@" ]]; then
+      echo "[postinstall] WARNING: this server had lost its Tailscale login and was logged in anew: nobody has checked yet that you can log in over Tailscale."
+    else
+      echo "[postinstall] WARNING: the computer that runs the provisioner could not log in to this server over Tailscale."
+    fi
+    echo "[postinstall] NOT enabling UFW: it closes the public SSH, and that would lock you out."
+  elif [[ "$TS_CONFIGURED" == "true" ]]; then
     # Wait up to 60 seconds for Tailscale interface to be ready
     TS_INTERFACE_UP=false
     for i in {1..60}; do
@@ -1902,6 +1956,9 @@ else
     echo "[postinstall] To enable UFW after Tailscale is working: sudo ufw --force enable"
   fi
   mark_step "15-ufw-enable"
+fi
+if LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+  rm -f "$MARKER_DIR/.tailscale-login-unchecked"
 fi
 
 # Step 16: SSH hardening - disable root login, password login and X11 forwarding
@@ -1955,6 +2012,13 @@ SSHD_EOF
 fi
 
 # Step 17: Mark completion and reboot
+# Never complete while NodePorts may be open (step 2c): no marker, no reboot, and the next run repeats step 2c.
+if ! is_step_done "02c-nodeport-guard" || ! /usr/local/sbin/infra-nodeport-guard-check \
+  || ! systemctl is-enabled --quiet infra-nodeport-guard.service; then
+  echo "[postinstall] ERROR: the NodePort guard does not hold (sudo /usr/local/sbin/infra-nodeport-guard-check). Not marked as complete."
+  echo "[postinstall] Fix the cause, then run this script again on the host, as root: bash $0"
+  exit 1
+fi
 echo "[postinstall] Postinstall completion summary:"
 echo "[postinstall] ============================================"
 ls -1 "$MARKER_DIR" | sed 's/^/[postinstall]   ✓ /'
@@ -1973,11 +2037,12 @@ POSTINSTALL_EOF
 # Run a command with a hard wall-clock deadline (seconds). ssh's ConnectTimeout only bounds
 # the TCP connect; a server that accepts the connection and then never finishes authentication
 # (e.g. Tailscale SSH waiting for a browser "check") would otherwise hang a wait loop forever.
-# macOS has no coreutils `timeout`, so fall back to gtimeout or perl's alarm.
+# macOS has no coreutils `timeout`, so fall back to gtimeout or perl's alarm. timeout can outlive a run that
+# is killed, so it does not get the copy of stderr (200) of provision::notice_at_exit: that would hold a pipe open.
 function with_deadline(){
   local secs=$1; shift
-  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$secs" "$@"
+  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@" 200>&-
+  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$secs" "$@" 200>&-
   elif command -v perl >/dev/null 2>&1; then perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
   else "$@"; fi
 }
@@ -2059,7 +2124,12 @@ function detect_tailscale_ip(){
   
   dbg "Attempting to detect Tailscale IP for ${hostname}..."
   local tailscale_ip
-  tailscale_ip=$(tailscale::get_device_ip "${hostname}" || true)
+  tailscale_ip=$(tailscale::get_device_ips "${hostname}" || true)
+  if [[ "$tailscale_ip" == *$'\n'* ]]; then
+    warn "Several tailnet devices are named ${hostname} (${tailscale_ip//$'\n'/, }): none is taken for this server."
+    warn "Remove those of servers that are gone in the Tailscale admin console."
+    tailscale_ip=""
+  fi
   
   if [[ -z "$tailscale_ip" ]]; then
     dbg "Could not retrieve Tailscale IP for ${hostname} from API"
@@ -2096,8 +2166,6 @@ function try_ssh_via_tailscale(){
   
   if ssh -p "$port" "${SSH_OPTS[@]}" "${user}@${tailscale_ip}" 'true' >/dev/null 2>&1; then
     ok "SSH successful via Tailscale IP: ${user}@${tailscale_ip}:${port}"
-    # Update EXTERNAL_IP to use Tailscale IP for subsequent connections
-    EXTERNAL_IP="${tailscale_ip}"
     PROVISION_HOST="${tailscale_ip}"
     return 0
   else
@@ -2203,6 +2271,9 @@ fi
 
 
 # Auto-select phase based on remote state if neither phase was requested.
+# SSH_IP is where SSH goes: the Tailscale address when the server answers there. EXTERNAL_IP stays the public address
+# of env.properties, for the K3s configuration, the Robot API and the fallbacks to the public address.
+SSH_IP="${EXTERNAL_IP}"
 if $DEFAULT_RUN_ALL; then
   info "Auto-detecting remote state..."
   ACTIVE_SSH_PORT=""
@@ -2221,7 +2292,7 @@ if $DEFAULT_RUN_ALL; then
       # Try as admin user first (already provisioned)
       if ssh -p 22 "${SSH_OPTS[@]}" admin@"${TAILSCALE_IP}" 'sudo -n true' 2>/dev/null; then
         ok "Successfully connected as admin@${TAILSCALE_IP} (Tailscale) with sudo access"
-        EXTERNAL_IP="${TAILSCALE_IP}"
+        SSH_IP="${TAILSCALE_IP}"
         PROVISION_HOST="${TAILSCALE_IP}"
         ACTIVE_SSH_PORT=22
         REMOTE_STATE="installed"
@@ -2229,7 +2300,7 @@ if $DEFAULT_RUN_ALL; then
       # Try as root user (rescue mode or fresh install)
       elif ssh -p 22 "${SSH_OPTS[@]}" root@"${TAILSCALE_IP}" 'true' 2>/dev/null; then
         ok "Successfully connected as root@${TAILSCALE_IP} (Tailscale)"
-        EXTERNAL_IP="${TAILSCALE_IP}"
+        SSH_IP="${TAILSCALE_IP}"
         PROVISION_HOST="${TAILSCALE_IP}"
         ACTIVE_SSH_PORT=22
         REMOTE_STATE="rescue"
@@ -2265,19 +2336,19 @@ if $DEFAULT_RUN_ALL; then
             info "Admin access on public IP failed. Retrying via Tailscale IP..."
             if ssh -p 22 "${SSH_OPTS[@]}" admin@"${TAILSCALE_IP}" 'sudo -n true' 2>/dev/null; then
               ok "Successfully connected as admin@${TAILSCALE_IP} (Tailscale) with sudo access"
-              EXTERNAL_IP="${TAILSCALE_IP}"
+              SSH_IP="${TAILSCALE_IP}"
               PROVISION_HOST="${TAILSCALE_IP}"
               ACTIVE_SSH_PORT=22
               REMOTE_STATE="installed"
             else
-              info "SSH is reachable but neither root nor admin login is available. Assuming already provisioned; exiting."
-              info "Hint: Use --wipe flag to force full reprovisioning of an existing server."
-              exit 0
+              err "SSH answers on ${HOSTNAME}, but neither root nor admin can log in: its state is unknown, NOT counted as provisioned."
+              err "Check the SSH key and the Tailscale connection, then run this again, without --wipe: that reinstalls the server and erases it."
+              exit 1
             fi
           else
-            info "SSH is reachable but neither root nor admin login is available. Assuming already provisioned; exiting."
-            info "Hint: Use --wipe flag to force full reprovisioning of an existing server."
-            exit 0
+            err "SSH answers on ${HOSTNAME}, but neither root nor admin can log in: its state is unknown, NOT counted as provisioned."
+            err "Check the SSH key and the Tailscale connection, then run this again, without --wipe: that reinstalls the server and erases it."
+            exit 1
           fi
         fi
       fi
@@ -2457,7 +2528,8 @@ if $DEFAULT_RUN_ALL; then
       RUN_FOLLOWUP=false
     else
       err "Cannot establish SSH connectivity to ${EXTERNAL_IP}."
-      err "Use --wipe flag to force rescue mode activation and provisioning."
+      err "Check the state of the server in the Hetzner console (is it on?), the SSH key, and Tailscale on this computer."
+      err "Then run the provisioner again, without --wipe and --confirm-server-name: --wipe erases the server."
       exit 1
     fi
   fi
@@ -2469,7 +2541,7 @@ fi
 ACTIVE_SSH_PORT="${ACTIVE_SSH_PORT:-22}"
 remote_state="${REMOTE_STATE:-}"
 if [[ -z "$remote_state" ]]; then
-  remote_state=$(ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "export TERM=xterm; if hostname | grep -qi rescue || grep -qi rescue /etc/issue; then echo rescue; else echo installed; fi" 2>/dev/null || true)
+  remote_state=$(ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${SSH_IP}" "export TERM=xterm; if hostname | grep -qi rescue || grep -qi rescue /etc/issue; then echo rescue; else echo installed; fi" 2>/dev/null || true)
 fi
 info "SSH works on port ${ACTIVE_SSH_PORT}; remote_state='${remote_state}'"
 if [[ "${remote_state}" == "rescue" ]]; then
@@ -2663,7 +2735,7 @@ fi
 
 
 if $RUN_INSTALLIMAGE; then
-  info "Running installimage on ${EXTERNAL_IP} (rescue)"
+  info "Running installimage on ${SSH_IP} (rescue)"
   BOOTSTRAP_CONTENT=$(cat <<'REMOTE_BOOTSTRAP'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -2740,18 +2812,18 @@ REMOTE_BOOTSTRAP
   # Upload and execute the bootstrap on the remote
   BOOTSTRAP_CONTENT=${BOOTSTRAP_CONTENT//@BASE_OS_IMAGE@/${BASE_OS_IMAGE:-Ubuntu-2404-noble}}
   info "Base OS image: ${BASE_OS_IMAGE:-Ubuntu-2404-noble} (BASE_OS_IMAGE in env.properties)"
-  ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "cat >/root/installimage-bootstrap.sh && chmod +x /root/installimage-bootstrap.sh" <<< "$BOOTSTRAP_CONTENT"
-  ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "export HOSTNAME_ENV='${HOSTNAME}'; export TERM=dumb; /root/installimage-bootstrap.sh"
-  ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "export TERM=dumb; ./run-installimage.sh"
+  ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${SSH_IP}" "cat >/root/installimage-bootstrap.sh && chmod +x /root/installimage-bootstrap.sh" <<< "$BOOTSTRAP_CONTENT"
+  ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${SSH_IP}" "export HOSTNAME_ENV='${HOSTNAME}'; export TERM=dumb; /root/installimage-bootstrap.sh"
+  ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${SSH_IP}" "export TERM=dumb; ./run-installimage.sh"
   # The reboot drops the session, so ssh exits 255 even when it worked; under set -e that
   # ended the whole run right after "INSTALLATION COMPLETE", before the follow-up phase.
-  ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "reboot" || true
+  ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${SSH_IP}" "reboot" || true
 
   # Wait for rescue to go away and new system to come back (SSH expected on port ${SSH_PORT_FINAL} after post-install)
   info "Waiting for host to reboot into fresh system..."
   # Wait for current SSH (rescue) to go down
   for i in {1..60}; do
-    if ! ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" -o ConnectTimeout=5 root@"${EXTERNAL_IP}" 'true' >/dev/null 2>&1; then
+    if ! ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" -o ConnectTimeout=5 root@"${SSH_IP}" 'true' >/dev/null 2>&1; then
       break
     fi
     sleep 2
@@ -2759,12 +2831,14 @@ REMOTE_BOOTSTRAP
   # Then wait for SSH on port ${SSH_PORT_FINAL} to come up (fresh installed OS)
   # Clean known_hosts again because the host key changed after OS install
   cleanup_known_hosts
-  if ! wait_for_ssh "${EXTERNAL_IP}" ${SSH_PORT_FINAL} 180; then
+  # The fresh system is not in the tailnet yet: a device with its name is not this server.
+  SSH_IP="${EXTERNAL_IP}" TAILSCALE_IP=""
+  if ! wait_for_ssh "${SSH_IP}" ${SSH_PORT_FINAL} 180; then
     err "SSH did not come up on port ${SSH_PORT_FINAL} after installimage"
     exit 1
   fi
   # Re-check remote state to ensure we are out of rescue
-  remote_state_post=$(ssh -p ${SSH_PORT_FINAL} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "if hostname | grep -qi rescue || grep -qi rescue /etc/issue; then echo rescue; else echo installed; fi" 2>/dev/null || true)
+  remote_state_post=$(ssh -p ${SSH_PORT_FINAL} "${SSH_OPTS[@]}" root@"${SSH_IP}" "if hostname | grep -qi rescue || grep -qi rescue /etc/issue; then echo rescue; else echo installed; fi" 2>/dev/null || true)
   if [[ "${remote_state_post}" == "rescue" ]]; then
     err "System is still in Hetzner Rescue System after reboot. Disable Rescue mode in Hetzner Robot (set boot from disk) and try again."
     exit 1
@@ -2776,48 +2850,54 @@ REMOTE_BOOTSTRAP
 fi
 
 if $RUN_FOLLOWUP; then
-  info "Starting follow-up provisioning on ${EXTERNAL_IP} (installed OS)"
+  info "Starting follow-up provisioning on ${SSH_IP} (installed OS)"
   
-  # Check if postinstall is already done (try root first, then admin with sudo)
+  # Check if postinstall is already done (try root first, then admin with sudo), on the server that this run has reached.
+  # TAILSCALE_IP was found by name, and another server can have that name: it is asked only when neither root nor admin
+  # can log in at SSH_IP, as on a finished server, whose firewall has closed the public SSH.
   POSTINSTALL_DONE=false
-  
-  # Determine which host to use for SSH (prefer Tailscale IP if available)
-  CHECK_HOST="${EXTERNAL_IP}"
-  if [[ -n "${TAILSCALE_IP:-}" ]]; then
-    CHECK_HOST="${TAILSCALE_IP}"
-  fi
-  
-  # First try root if we have access
-  if ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${CHECK_HOST}" 'test -f /etc/infra-postinstall.done' 2>/dev/null; then
-    POSTINSTALL_DONE=true
-  fi
-  
-  # If not done via root, try admin access with sudo
-  if [[ "$POSTINSTALL_DONE" == "false" ]]; then
-    if ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" admin@"${CHECK_HOST}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null; then
-      POSTINSTALL_DONE=true
+  for CHECK_HOST in "${SSH_IP}" "${TAILSCALE_IP:-}"; do
+    [[ -n "${CHECK_HOST}" ]] || break
+    CHECK_RC_ROOT=0 CHECK_RC_ADMIN=0 CHECK_USER=root
+    ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${CHECK_HOST}" 'test -f /etc/infra-postinstall.done' 2>/dev/null || CHECK_RC_ROOT=$?
+    if [[ ${CHECK_RC_ROOT} -ne 0 ]]; then
+      CHECK_USER=admin
+      ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" admin@"${CHECK_HOST}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null || CHECK_RC_ADMIN=$?
     fi
-  fi
+    if [[ ${CHECK_RC_ROOT} -eq 0 || ${CHECK_RC_ADMIN} -eq 0 ]]; then
+      POSTINSTALL_DONE=true
+      SSH_IP="${CHECK_HOST}"
+      break
+    fi
+    # 255: no login. Any other answer comes from the server itself: it is not finished.
+    [[ ${CHECK_RC_ROOT} -eq 255 && ${CHECK_RC_ADMIN} -eq 255 ]] || break
+  done
   
   if $POSTINSTALL_DONE; then
+    # From here on the run ends with the firewall notice, also after Ctrl-C. The address may change below.
+    PROVISION_POSTINSTALL_STATE=complete
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_IP}"
     info "Postinstall already applied; skipping postinstall execution."
     # Don't exit - continue to post-provisioning phase to fetch kubeconfig, etc.
     
-    # Set up SSH connection variables for post-provisioning
-    # Detect Tailscale IP and prefer it over public IP
-    info "Detecting Tailscale IP for post-provisioning..."
-    TAILSCALE_IP_AFTER_REBOOT=""
-    if detect_tailscale_ip "${HOSTNAME}"; then
-      TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
-      ok "Detected Tailscale IP: ${TAILSCALE_IP_AFTER_REBOOT}"
+    # Set up SSH connection variables for post-provisioning. The Tailscale address is preferred over the public one:
+    # the server's own, when this computer can log in there.
+    if [[ "${SSH_IP}" == "${EXTERNAL_IP}" ]]; then
+      info "Checking the login over Tailscale for post-provisioning..."
+      provision::tailscale_login ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" "${CHECK_USER}@${SSH_IP}"
+      TAILSCALE_IP="${PROVISION_TAILSCALE_LOGIN}"
+    else
+      TAILSCALE_IP="${SSH_IP}"
     fi
+    TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
     
     # Set SSH_HOST_AFTER_REBOOT for post-provisioning phase
-    SSH_HOST_AFTER_REBOOT="${TAILSCALE_IP_AFTER_REBOOT:-${EXTERNAL_IP}}"
+    SSH_HOST_AFTER_REBOOT="${TAILSCALE_IP_AFTER_REBOOT:-${SSH_IP}}"
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
     if [[ -n "${TAILSCALE_IP_AFTER_REBOOT}" ]]; then
       info "Will use Tailscale IP ${SSH_HOST_AFTER_REBOOT} for post-provisioning"
     else
-      info "Will use public IP ${SSH_HOST_AFTER_REBOOT} for post-provisioning"
+      info "Will use ${SSH_HOST_AFTER_REBOOT} for post-provisioning"
     fi
     
     # Skip to post-provisioning phase (no reboot needed)
@@ -2825,19 +2905,19 @@ if $RUN_FOLLOWUP; then
   else
     # Determine which user to use for provisioning
     PROVISION_USER="root"
-    PROVISION_HOST="${EXTERNAL_IP}"
+    PROVISION_HOST="${SSH_IP}"
     USE_SUDO=""
     
     # Test if root SSH works
-    if ! ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'true' 2>/dev/null; then
+    if ! ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${SSH_IP}" 'true' 2>/dev/null; then
       # Root SSH failed, try admin user
       info "Root SSH not available, attempting to use admin user with sudo..."
       
       # First ensure we can resolve the hostname
       if ! host "${HOSTNAME}" >/dev/null 2>&1; then
         # If hostname doesn't resolve, add to /etc/hosts temporarily
-        echo "${EXTERNAL_IP} ${HOSTNAME}" | sudo tee -a /etc/hosts >/dev/null
-        trap 'sudo sed -i "/^${EXTERNAL_IP} ${HOSTNAME}$/d" /etc/hosts' EXIT
+        echo "${SSH_IP} ${HOSTNAME}" | sudo tee -a /etc/hosts >/dev/null
+        trap 'sudo sed -i "/^${SSH_IP} ${HOSTNAME}$/d" /etc/hosts' EXIT
       fi
       
       # Test admin access with sudo
@@ -2866,22 +2946,21 @@ if $RUN_FOLLOWUP; then
     # Upload unified post-install script and execute it
     POSTINSTALL_CONTENT=$(gen_postinstall)
     
-    # Create Tailscale auth key via API for this host (only if not already provisioned). With
+    # Create Tailscale auth key via API for this host (only if it is not in the tailnet already). With
     # TAILSCALE_TAG set, no key means stop: never an untagged fallback. xtrace stays off from the key
     # on: the substitutions below print the whole postinstall, key included.
     TAILSCALE_AUTHKEY=""
     provision::xtrace_off
-    if [[ "${remote_state}" == "installed" && -n "${TAILSCALE_IP}" ]]; then
-      info "Machine is already provisioned and connected to Tailscale. Skipping auth key creation."
-    else
-      # Clean up stale Tailscale devices with the same hostname before creating a new key
-      tailscale::cleanup_stale_devices "${HOSTNAME}"
-
+    provision::tailscale_cleanup "${HOSTNAME}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" "${PROVISION_USER}@${PROVISION_HOST}" || exit 1
+    if $PROVISION_NEEDS_AUTHKEY; then
       info "Using Tailscale API to create single-use auth key for ${HOSTNAME}..."
       # Create non-ephemeral, preauthorized key (servers are permanent infrastructure)
       TAILSCALE_AUTHKEY=$(tailscale::server_authkey "${HOSTNAME}") || exit 1
       if [[ -n "$TAILSCALE_AUTHKEY" ]]; then ok "Created Tailscale single-use auth key via API"; fi
     fi
+    # The server is not logged in, so an address that was found by its name earlier in this run is not its own.
+    if $PROVISION_NEEDS_AUTHKEY; then TAILSCALE_IP=""; fi
+    provision::tailscale_login ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" "${PROVISION_USER}@${PROVISION_HOST}"
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@VLAN_IP@/${VLAN_IP}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@PUBLIC_HOSTNAME@/${HOSTNAME}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@EXTERNAL_IP@/${EXTERNAL_IP}}
@@ -2891,6 +2970,7 @@ if $RUN_FOLLOWUP; then
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_VERSION@/${K3S_VERSION:-}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_AUTHKEY@/${TAILSCALE_AUTHKEY}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_TAG@/${TAILSCALE_TAG}}
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_LOGIN_IP@/${PROVISION_TAILSCALE_LOGIN}}
     TRAEFIK_CONFIG_YAML=$(provision::k3s_traefik_config) || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TRAEFIK_CONFIG_YAML@/${TRAEFIK_CONFIG_YAML}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@UFW_ALLOW_MINECRAFT@/${UFW_ALLOW_MINECRAFT}}
@@ -2901,20 +2981,28 @@ if $RUN_FOLLOWUP; then
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_AUDIT_FILES@/"${K3S_AUDIT_FILES}"}
     SSHD_HARDENING=$(provision::sshd_hardening_script admin) || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@SSHD_HARDENING@/"${SSHD_HARDENING}"}
+    NODEPORT_GUARD=$(provision::nodeport_guard_script "${PUBLIC_INTERFACES:-}") || exit 1
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@NODEPORT_GUARD@/"${NODEPORT_GUARD}"}
     unset TAILSCALE_AUTHKEY
     provision::xtrace_restore
 
-    # Upload and execute postinstall script
+    # Upload and execute postinstall script. From here on the run ends with the firewall notice, also after Ctrl-C and
+    # when the postinstall stops on the way. The address may change below. Not by name: the line in /etc/hosts goes first.
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${PROVISION_TAILSCALE_LOGIN:-${SSH_IP}}"
+    POSTINSTALL_RC=0
     if [[ "$PROVISION_USER" == "root" ]]; then
-      ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "cat >/root/postinstall.sh && chmod +x /root/postinstall.sh" <<< "$POSTINSTALL_CONTENT"
-      if ! ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "export TERM=xterm; /bin/bash /root/postinstall.sh"; then
-        warn "Postinstall script failed, but continuing..."
-      fi
+      ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${SSH_IP}" "cat >/root/postinstall.sh && chmod +x /root/postinstall.sh" <<< "$POSTINSTALL_CONTENT"
+      ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${SSH_IP}" "export TERM=xterm; /bin/bash /root/postinstall.sh" || POSTINSTALL_RC=$?
     else
       # Using admin user with sudo
       ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" admin@"${HOSTNAME}" "cat >/tmp/postinstall.sh && chmod +x /tmp/postinstall.sh" <<< "$POSTINSTALL_CONTENT"
-      if ! ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" admin@"${HOSTNAME}" "export TERM=xterm; sudo /bin/bash /tmp/postinstall.sh"; then
-        warn "Postinstall script failed, but continuing..."
+      ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" admin@"${HOSTNAME}" "export TERM=xterm; sudo /bin/bash /tmp/postinstall.sh" || POSTINSTALL_RC=$?
+    fi
+    # No final marker: it stopped on the way, and there is no reboot to wait for. Anything else is judged after it.
+    if [[ $POSTINSTALL_RC -ne 0 ]]; then
+      PROVISION_POSTINSTALL_STATE=$(provision::postinstall_state "${PROVISION_HOST}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}")
+      if [[ "$PROVISION_POSTINSTALL_STATE" == incomplete ]]; then
+        provision::require_postinstall "${PROVISION_HOST}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
       fi
     fi
 
@@ -2923,7 +3011,7 @@ if $RUN_FOLLOWUP; then
     for i in {1..30}; do
       ssh_down=false
       if [[ "$PROVISION_USER" == "root" ]]; then
-        if ! ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" -o ConnectTimeout=5 root@"${EXTERNAL_IP}" 'true' >/dev/null 2>&1; then
+        if ! ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" -o ConnectTimeout=5 root@"${SSH_IP}" 'true' >/dev/null 2>&1; then
           ssh_down=true
         fi
       else
@@ -2937,10 +3025,17 @@ if $RUN_FOLLOWUP; then
       sleep 2
     done
     
-    # After reboot, detect Tailscale IP from API (machine should now be in Tailscale)
+    # After reboot, detect Tailscale IP from API (machine should now be in Tailscale). A server that was in the tailnet
+    # before this run: only the address that this run logged in to, other devices can have the same name. One that logged
+    # in during this run: the device with its name, but only when the cleanup left no other device with that name.
     info "Detecting Tailscale IP after reboot..."
     TAILSCALE_IP_AFTER_REBOOT=""
-    if detect_tailscale_ip "${HOSTNAME}"; then
+    if ! $PROVISION_NEEDS_AUTHKEY; then
+      TAILSCALE_IP="${PROVISION_TAILSCALE_LOGIN}"
+      TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
+    elif ! $PROVISION_TAILSCALE_NAME_FREE; then
+      info "Without a Tailscale API token during the setup, a device named ${HOSTNAME} can be another server: none is looked up."
+    elif detect_tailscale_ip "${HOSTNAME}"; then
       TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
       ok "Detected Tailscale IP after reboot: ${TAILSCALE_IP_AFTER_REBOOT}"
     else
@@ -2953,8 +3048,10 @@ if $RUN_FOLLOWUP; then
       info "Attempting to use Tailscale IP ${TAILSCALE_IP_AFTER_REBOOT} after reboot..."
       if wait_for_ssh "${TAILSCALE_IP_AFTER_REBOOT}" ${SSH_PORT_FINAL} 60; then
         SSH_HOST_AFTER_REBOOT="${TAILSCALE_IP_AFTER_REBOOT}"
+        provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
         ok "Using Tailscale IP for post-reboot SSH"
       else
+        provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${EXTERNAL_IP}"
         info "Tailscale IP not yet available, falling back to public IP ${EXTERNAL_IP}"
       fi
     fi
@@ -2965,6 +3062,7 @@ if $RUN_FOLLOWUP; then
       
       # If we tried Tailscale first, try public IP as fallback
       if [[ "${SSH_HOST_AFTER_REBOOT}" == "${TAILSCALE_IP}" ]]; then
+        provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${EXTERNAL_IP}"
         warn "Attempting public IP fallback ${EXTERNAL_IP}..."
         if wait_for_ssh "${EXTERNAL_IP}" ${SSH_PORT_FINAL} 60; then
           SSH_HOST_AFTER_REBOOT="${EXTERNAL_IP}"
@@ -2974,8 +3072,12 @@ if $RUN_FOLLOWUP; then
         fi
       fi
     fi
-    
   fi
+
+  # The address is final. Nothing below may count the server as provisioned before its own marker and the NodePort guard
+  # say so.
+  provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
+  provision::require_postinstall "${SSH_HOST_AFTER_REBOOT}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" || exit 1
 fi
 
 # Post-provisioning: Configure Tailscale device via API if available (runs for both new and existing installs)
@@ -3012,21 +3114,31 @@ if $RUN_FOLLOWUP; then
   fi
 fi
 
+# Ends the run: without the kubeconfig the environment cannot be used from here.
+# Usage: kubeconfig_not_fetched <ssh host> <reason>
+function kubeconfig_not_fetched(){
+  err "The kubeconfig was NOT fetched: $2. ${ENV_DIR}/kubeconfig.yaml is missing, old or incomplete."
+  err "See how k3s is doing: ssh -p ${SSH_PORT_FINAL} admin@$1 sudo systemctl status k3s"
+  err "Then run: tools/provision-hetzner-baremetal.sh ${ENV_NAME}"
+  exit 1
+}
+
 # Fetch kubeconfig from remote and write local per-env file and try to merge into ~/.kube/config
 function fetch_kubeconfig(){
   local host="${1:-${HOSTNAME}}" env_name="${ENV_NAME}"
   local tailscale_ip="${2:-${TAILSCALE_IP}}"
   local out_dir="${ENV_DIR}"
   mkdir -p "${out_dir}" 2>/dev/null || true
-  # Try to read remote kubeconfig via admin with sudo
-  set +e
-  KCFG_CONTENT=$(ssh -p ${SSH_PORT_FINAL} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null)
-  rc=$?
-  set -e
-  if [[ $rc -ne 0 || -z "${KCFG_CONTENT}" ]]; then
-    warn "Could not read remote kubeconfig /etc/rancher/k3s/k3s.yaml yet. Skipping extraction for now."
-    return 0
-  fi
+  # Read the remote kubeconfig via admin with sudo
+  # On a first run k3s may still be starting, so ask 24 times, 5 seconds apart.
+  local tries=0
+  until KCFG_CONTENT=$(ssh -p ${SSH_PORT_FINAL} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null) \
+    && [[ -n "${KCFG_CONTENT}" ]]; do
+    tries=$((tries + 1))
+    [[ $tries -lt 24 ]] || kubeconfig_not_fetched "${host}" "/etc/rancher/k3s/k3s.yaml on ${host} cannot be read or is empty"
+    [[ $tries -gt 1 ]] || info "Waiting for the kubeconfig of k3s on ${host} ..."
+    sleep 5
+  done
   # Adjust server to use Tailscale IP (if available) or HOSTNAME, and rename context/user/cluster names to env
   local api_server_host="${HOSTNAME}"
   if [[ -n "${tailscale_ip}" ]]; then
@@ -3045,8 +3157,8 @@ function fetch_kubeconfig(){
       /^[[:space:]]*current-context:/ { print "current-context: " env; next }
       { print }
     ')
-  ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" )
-  chmod 600 "${out_dir}/kubeconfig.yaml"
+  ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" ) && chmod 600 "${out_dir}/kubeconfig.yaml" \
+    || kubeconfig_not_fetched "${host}" "${out_dir}/kubeconfig.yaml cannot be written"
   ok "Wrote kubeconfig to ${out_dir}/kubeconfig.yaml (context: ${env_name}, server: https://${api_server_host}:6443)"
   # The plaintext is git-ignored; commit the encrypted copy so another checkout can restore it.
   "${REPO_ROOT}/tools/sops/kubeconfig.sh" save "${ENV_NAME}" \
@@ -3073,7 +3185,7 @@ function fetch_kubeconfig(){
 
 if $DEFAULT_RUN_ALL; then
   # Use the SSH host determined after reboot (prefers Tailscale if available)
-  SSH_HOST="${SSH_HOST_AFTER_REBOOT:-${EXTERNAL_IP}}"
+  SSH_HOST="${SSH_HOST_AFTER_REBOOT:-${SSH_IP}}"
   if [[ "${SSH_HOST}" == "${TAILSCALE_IP_AFTER_REBOOT}" ]]; then
     info "Using Tailscale IP for post-provisioning SSH: ${SSH_HOST}"
   fi
@@ -3218,7 +3330,14 @@ AGENT
       fetch_kubeconfig "${SSH_HOST}" "${TAILSCALE_IP}"
     fi
   else
-    warn "admin@${SSH_HOST}:${SSH_PORT_FINAL} is not reachable yet."
+    if $WORKER_MODE; then
+      err "Not done, because admin cannot log in: ${HOSTNAME} has NOT joined the cluster of ${MASTER_HOSTNAME}."
+    else
+      err "Not done, because admin cannot log in: the kubeconfig was NOT fetched, so ${ENV_DIR}/kubeconfig.yaml is missing or old."
+    fi
+    err "Next: make this login work: ssh -p ${SSH_PORT_FINAL} admin@${SSH_HOST}"
+    err "Then run: tools/provision-hetzner-baremetal.sh ${ENV_NAME}"
+    exit 1
   fi
 fi
 

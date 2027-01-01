@@ -2897,6 +2897,686 @@ say "Password login and X11 forwarding are off ($drop_in)."
 SSHD_HARDENING_SCRIPT
 }
 
+# Prints a root shell script (bash) that closes the Kubernetes NodePort range (30000-32767; TCP, UDP and SCTP) on
+# the public interfaces, and keeps k3s down while that is not so.
+# Why not UFW: kube-proxy redirects a NodePort in the nat table, before UFW's INPUT rules see the packet, so
+# every Service of type NodePort or LoadBalancer answers on the public address whatever `ufw status` says.
+# The rule sits in a table of its own, after connection tracking and before that redirect. Only NEW
+# connections that arrive on a public interface are dropped: replies to the server's own connections from a
+# port in the range pass. Ingress on 80/443 is not affected (it is not in the range), nor are SSH, Tailscale, a
+# VLAN or private network interface, and traffic between pods.
+#
+# What it puts on the host:
+#   /usr/local/sbin/infra-nodeport-guard-check   the one check: the loaded rules are right for the public
+#                                                interfaces the host has now (provision::nodeport_guard_check)
+#   /etc/infra-nodeport-guard.nft                the rules
+#   infra-nodeport-guard.service                 loads the rules unless the loaded ones pass the check, and fails
+#                                                when they do not pass it after that
+#   k3s.service.d, k3s-agent.service.d           a drop-in each: k3s starts after that unit, and only when the
+#                                                check passes (ExecStartPre)
+# When the check fails, k3s stays down and nothing else does: SSH, Tailscale and the network do not wait for it.
+# systemd tries k3s again every 5 seconds, so it comes up by itself once the cause is gone.
+# The drop-ins say Wants= and not Requires=: Requires= would stop or restart a running k3s together with the
+# guard, and would not look again when k3s restarts later. Reloading, restarting, stopping or replacing the guard
+# never touches a running k3s, and never opens the range: the unit has no ExecStop.
+#
+# Not covered: a change of the interfaces between two checks (nothing watches them: the next start of k3s, a run
+# of the provisioner or of the check finds it); a public address on an interface without a default route in the
+# main routing table (name it in PUBLIC_INTERFACES); a pod's hostPort, which is published the same way, outside
+# the range.
+# Ubuntu's nftables.service stays off on purpose: it starts with `flush ruleset`, which removes the rules of UFW,
+# Kubernetes and Tailscale.
+# The rules are replaced in one nft transaction. Safe to run again. How to repair and to undo it: NodePorts in
+# .claude/skills/provision/SKILL.md.
+# Usage: provision::nodeport_guard_script ["<interface> ..."]   (separated by spaces or commas)
+provision::nodeport_guard_script() {
+  local given="${1:-}" dev named="" text
+  given="${given//,/ }"
+  if [[ ! "$given" =~ ^[A-Za-z0-9._\ -]*$ ]]; then
+    provision::error "PUBLIC_INTERFACES must be interface names; got '${1}'"; return 1
+  fi
+  for dev in $given; do
+    case "$dev" in
+      lo|tailscale*|wg*|awg*|cni*|flannel*|veth*)
+        provision::error "PUBLIC_INTERFACES names ${dev}, which is not a public interface"; return 1 ;;
+    esac
+    if [[ ${#dev} -gt 15 || "$dev" == [-.]* ]]; then
+      provision::error "PUBLIC_INTERFACES: '${dev}' is not an interface name"; return 1
+    fi
+    named="${named:+$named }${dev}"
+  done
+  # All of it or nothing: a part of the script must not reach a host.
+  text="$(provision::nodeport_guard_text "$named")" || { provision::error "The NodePort guard's script cannot be put together"; return 1; }
+  printf '%s\n' "$text"
+}
+
+# The text of that script. Fails when a part of it is missing.
+# Usage: provision::nodeport_guard_text "<interface> ..."
+provision::nodeport_guard_text() {
+  cat <<'NODEPORT_GUARD_SCRIPT' || return 1
+check=/usr/local/sbin/infra-nodeport-guard-check
+rules=/etc/infra-nodeport-guard.nft
+unit=/etc/systemd/system/infra-nodeport-guard.service
+server_drop_in=/etc/systemd/system/k3s.service.d/infra-nodeport-guard.conf
+agent_drop_in=/etc/systemd/system/k3s-agent.service.d/infra-nodeport-guard.conf
+temporary=""
+state="Nothing changed."
+set -f
+say() { echo "[nodeport-guard] $*"; }
+refuse() {
+  say "ERROR: $*"
+  say "$state"
+  rm -f $temporary
+  exit 1
+}
+# write <target> <mode>: standard input becomes a new file beside the target; its name is left in $new.
+write() {
+  new=$(mktemp "$1.XXXXXX") || refuse "cannot write beside $1"
+  temporary="$temporary $new"
+  cat >"$new" || refuse "cannot write $new"
+  chmod "$2" "$new" || refuse "cannot set the mode of $new"
+}
+
+user=$(id -u) && [ "$user" = 0 ] || refuse "must run as root"
+# Here and not in a package list: an installation that an older version began has its package step behind it.
+if ! command -v nft >/dev/null; then
+  say "Installing nftables"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -o DPkg::Lock::Timeout=600 update </dev/null || refuse "apt-get update failed, and nft is not installed"
+  state="The package nftables may be installed now. Nothing else changed."
+  apt-get -o DPkg::Lock::Timeout=600 install -y nftables </dev/null || refuse "nftables cannot be installed"
+  state="The package nftables was installed. Nothing else changed."
+fi
+nft_bin=$(command -v nft) || refuse "nft is not installed (package nftables)"
+
+# 1. The check, and from it the public interfaces.
+write "$check" 0755 <<'NODEPORT_GUARD_CHECK' || refuse "cannot write the check"
+NODEPORT_GUARD_SCRIPT
+  provision::nodeport_guard_check "$1" || return 1
+  cat <<'NODEPORT_GUARD_SCRIPT'
+NODEPORT_GUARD_CHECK
+new_check=$new
+wanted=$("$new_check" interfaces) || refuse "the public interfaces are not known (see above)"
+[ -n "$wanted" ] || refuse "the check names no public interface"
+names=""
+for dev in $wanted; do names="$names${names:+, }\"$dev\""; done
+
+# 2. The other files, written beside their targets. The first two lines of the rules make loading them again
+#    replace the table in one transaction.
+mkdir -p "${server_drop_in%/*}" "${agent_drop_in%/*}" || refuse "cannot make the drop-in folders of k3s"
+write "$rules" 0644 <<NODEPORT_RULES || refuse "cannot write the rules"
+# Managed by infra-skills (provision::nodeport_guard_script): no NodePorts from the Internet.
+table inet infra_nodeports
+delete table inet infra_nodeports
+table inet infra_nodeports {
+  chain prerouting {
+    type filter hook prerouting priority mangle; policy accept;
+    iifname { $names } ct state new meta l4proto { tcp, udp, sctp } th dport 30000-32767 counter drop
+  }
+}
+NODEPORT_RULES
+new_rules=$new
+write "$unit" 0644 <<NODEPORT_UNIT || refuse "cannot write the unit"
+# Managed by infra-skills (provision::nodeport_guard_script).
+# It loads $rules only when the loaded rules do not pass the check, and fails when they do not
+# pass it after that. Stopping it leaves the rules in place.
+[Unit]
+Description=Close the Kubernetes NodePort range on the public interfaces
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=60
+ExecStart=$check load
+ExecReload=$check load
+
+[Install]
+WantedBy=multi-user.target
+NODEPORT_UNIT
+new_unit=$new
+for target in "$server_drop_in" "$agent_drop_in"; do
+  write "$target" 0644 <<NODEPORT_DROP_IN || refuse "cannot write $target"
+# Managed by infra-skills (provision::nodeport_guard_script): no k3s while NodePorts are open to the Internet.
+# When this keeps k3s down, run $check: it says why.
+[Unit]
+Wants=infra-nodeport-guard.service
+After=infra-nodeport-guard.service
+
+[Service]
+ExecStartPre=$check
+NODEPORT_DROP_IN
+  if [ "$target" = "$server_drop_in" ]; then new_server_drop_in=$new; else new_agent_drop_in=$new; fi
+done
+problem=$("$nft_bin" -c -f "$new_rules" 2>&1) || refuse "nft rejects the rules: $problem"
+
+# 3. Load the rules, then put the files in place. When the load fails, the rules and files of before are still there.
+problem=$("$nft_bin" -f "$new_rules" 2>&1) || refuse "the rules do not load: $problem"
+state="The new rules are loaded now, but may not come back after a reboot."
+mv -f "$new_check" "$check" || refuse "cannot write $check"
+mv -f "$new_rules" "$rules" || refuse "cannot write $rules"
+mv -f "$new_unit" "$unit" || refuse "cannot write $unit"
+mv -f "$new_server_drop_in" "$server_drop_in" || refuse "cannot write $server_drop_in"
+mv -f "$new_agent_drop_in" "$agent_drop_in" || refuse "cannot write $agent_drop_in"
+systemctl daemon-reload || refuse "systemctl daemon-reload failed"
+systemctl enable --quiet infra-nodeport-guard.service || refuse "the unit cannot be enabled"
+# Reloads an active unit and starts any other. A plain start does nothing when the unit is active.
+systemctl reload-or-restart infra-nodeport-guard.service \
+  || refuse "the unit's check does not pass (see: systemctl status infra-nodeport-guard)"
+systemctl is-enabled --quiet infra-nodeport-guard.service || refuse "the unit is not enabled"
+
+# 4. Report what is loaded, not what was asked for.
+state="See: nft list table inet infra_nodeports"
+"$check" || refuse "the check does not pass (see above)"
+NODEPORT_GUARD_SCRIPT
+}
+
+# Prints the check that provision::nodeport_guard_script installs: a program that succeeds only when the loaded
+# rules are right for the public interfaces the host has now. The installer, the guard's unit, every start of k3s,
+# the last step of the postinstall, a rerun of it and the question over SSH all use this one.
+# Public interfaces: those with a default route (IPv4 or IPv6, every nexthop) and a public address, or the ones
+# named in PUBLIC_INTERFACES, which must include the former. Whatever cannot be read is a failure, never an answer.
+# Usage: provision::nodeport_guard_check "<interface> ..."   (names that provision::nodeport_guard_script accepted)
+provision::nodeport_guard_check() {
+  cat <<'NODEPORT_GUARD_CHECK_HEAD' || return 1
+#!/bin/bash
+# Managed by infra-skills (provision::nodeport_guard_check). Usage: infra-nodeport-guard-check [interfaces|load]
+# Succeeds only when new connections to the Kubernetes NodePorts are dropped on every public interface this host
+# has now. k3s does not start while it fails. With "interfaces" it prints those interfaces and checks no rules.
+# With "load" it first loads the rules of /etc/infra-nodeport-guard.nft, but only when none are loaded or the loaded
+# ones are wrong. It exits 0 when they are right, 3 when they are wrong and 1 when it cannot tell; for all who call
+# it, only 0 is good.
+# The way back: NodePorts in .claude/skills/provision/SKILL.md of infra-skills.
+NODEPORT_GUARD_CHECK_HEAD
+  printf "public_interfaces='%s'\n" "$1" || return 1
+  cat <<'NODEPORT_GUARD_CHECK_BODY'
+set -uf -o pipefail
+export LC_ALL=C
+say() { echo "[nodeport-guard] $*" >&2; }
+fail() { say "ERROR: $*"; exit 1; }
+wrong() { say "ERROR: $*"; exit 3; }
+user=$(id -u) && [ "$user" = 0 ] || fail "must run as root"
+
+# 0. "load", for the guard's unit: loaded rules that pass stay as they are, because the file may be older than they
+#    are. Wrong ones are replaced by the file's, and then the check decides. No rules yet is normal at boot.
+if [ "${1:-}" = load ]; then
+  rules=/etc/infra-nodeport-guard.nft
+  judged=0
+  said=$("$0" 2>&1) || judged=$?
+  if [ "$judged" = 0 ]; then
+    printf '%s\n' "$said" >&2
+    exit 0
+  fi
+  tables=$(nft list tables inet 2>&1) || fail "the loaded tables cannot be read: $tables"
+  if [[ $'\n'"$tables"$'\n' != *$'\ntable inet infra_nodeports\n'* ]]; then
+    say "No rules are loaded yet. Loading $rules"
+  elif [ "$judged" = 3 ]; then
+    say "The loaded rules do not pass (${said#*ERROR: }). Loading $rules"
+  else
+    # Something could not be read, so nobody can tell whether the loaded rules are right: they stay.
+    printf '%s\n' "$said" >&2
+    exit 1
+  fi
+  problem=$(nft -f "$rules" 2>&1) || fail "$rules does not load: $problem"
+  exec "$0"
+fi
+
+# 1. The public interfaces: a default route leaves there, and they have a public address.
+routes=""
+for family in 4 6; do
+  if found=$(ip "-$family" -o route show default 2>&1); then
+    routes="$routes$found
+"
+  elif [ "$family" = 6 ] && [ -e /proc/net/dev ] && [ ! -e /proc/net/if_inet6 ]; then
+    : # a kernel without IPv6
+  else
+    fail "the default routes of IPv$family cannot be read: $found"
+  fi
+done
+# A route over several links has one "dev" per nexthop. An unreachable default leads nowhere.
+candidates=$(printf '%s\n' "$routes" | awk '
+  $1 == "default" {
+    n = 0
+    for (i = 2; i < NF; i++) if ($i == "dev") { print $(i + 1); n++ }
+    if (!n) print "(none)"
+  }' | sort -u) || fail "the default routes cannot be sorted out"
+public=""
+left_out=""
+for dev in $candidates; do
+  case "$dev" in
+    lo|tailscale*|wg*|awg*|cni*|flannel*|veth*) left_out="$left_out $dev"; continue ;;
+    *[!A-Za-z0-9._-]*) fail "unexpected interface name in the default routes: $dev" ;;
+  esac
+  addresses=$(ip -o addr show dev "$dev" scope global 2>&1) || fail "the addresses of $dev cannot be read: $addresses"
+  kind=$(printf '%s\n' "$addresses" | awk '
+    $3 == "inet" && $4 !~ /^(0|10|127)\./ && $4 !~ /^192\.168\./ && $4 !~ /^169\.254\./ \
+      && $4 !~ /^172\.(1[6-9]|2[0-9]|3[01])\./ && $4 !~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./ { n++ }
+    $3 == "inet6" && $4 !~ /^(f[cd]|fe[89ab]|::)/ { n++ }
+    END { print (n ? "public" : "private") }') || fail "the addresses of $dev cannot be sorted out"
+  case "$kind" in
+    public) public="$public $dev" ;;
+    private) left_out="$left_out $dev" ;;
+    *) fail "the addresses of $dev cannot be sorted out" ;;
+  esac
+done
+if [ -n "$public_interfaces" ]; then
+  for dev in $public; do
+    case " $public_interfaces " in
+      *" $dev "*) ;;
+      *) fail "PUBLIC_INTERFACES leaves out $dev, which has a default route and a public address" ;;
+    esac
+  done
+  for dev in $public_interfaces; do
+    link=$(ip -o link show dev "$dev" 2>&1) || fail "PUBLIC_INTERFACES names $dev, and this host has no such interface: $link"
+    # nft matches the interface's own name, not an alternative one.
+    name=${link#*: }; name=${name%%[:@]*}
+    [ "$name" = "$dev" ] || fail "PUBLIC_INTERFACES names $dev, and this host has no such interface (its name is $name)"
+  done
+  wanted=$public_interfaces
+else
+  [ -n "$candidates" ] || fail "no default route, so the public interface is unknown (name it: PUBLIC_INTERFACES)"
+  [ -n "$public" ] || fail "no interface with a default route has a public address:$left_out (name the public one: PUBLIC_INTERFACES)"
+  wanted=$public
+fi
+if [ "${1:-}" = interfaces ]; then
+  [ -n "$public_interfaces" ] || [ -z "$left_out" ] || say "Left out, a default route but no public address:$left_out"
+  printf '%s\n' $wanted || fail "cannot write the answer"
+  exit 0
+fi
+
+# 2. The loaded table, line by line: the guard's chain and its one rule, and nothing else.
+loaded=$(nft list table inet infra_nodeports 2>&1) || fail "the rules are not loaded, or cannot be read: $loaded"
+part=0
+rule=""
+while IFS= read -r line; do
+  line=${line#"${line%%[![:space:]]*}"}
+  case "$part:$line" in
+    *:) continue ;;
+    "0:table inet infra_nodeports {") ;;
+    "1:chain prerouting {") ;;
+    "2:type filter hook prerouting priority mangle; policy accept;") ;;
+    "2:type filter hook prerouting priority -150; policy accept;") ;;
+    "3:iifname "*) rule=$line ;;
+    "4:}" | "5:}") ;;
+    *) wrong "the loaded table is not the guard's; unexpected: $line" ;;
+  esac
+  part=$((part + 1))
+done <<<"$loaded"
+[ "$part" = 6 ] || wrong "the loaded table is not complete: $loaded"
+# nft lists a set of one without braces, and protocols as numbers where it knows no names. A name is what the
+# installer accepts, in quotes of its own: "eth0,eth1" is one name, and no interface has it.
+name='"[A-Za-z0-9._-]+"'
+protocol='(tcp|udp|sctp|6|17|132)'
+form="^iifname ($name|\{ $name(, $name)* \}) ct state new meta l4proto \{ ($protocol(, $protocol)*) \}"
+form="$form th dport 30000-32767 counter packets [0-9]+ bytes [0-9]+ drop\$"
+[[ "$rule" =~ $form ]] || wrong "the loaded rule is not the guard's: $rule"
+names=${BASH_REMATCH[1]}
+protocols=${BASH_REMATCH[3]}
+closed=""
+for name in ${names//[\{\}\",]/}; do closed="$closed $name"; done
+covered=""
+for protocol in ${protocols//,/}; do
+  case "$protocol" in 6) protocol=tcp ;; 17) protocol=udp ;; 132) protocol=sctp ;; esac
+  covered="$covered $protocol"
+done
+for dev in $wanted; do
+  case "$closed " in
+    *" $dev "*) ;;
+    *) wrong "the loaded rule closes the range on:$closed; wanted: $(echo $wanted)" ;;
+  esac
+done
+for protocol in tcp udp sctp; do
+  case "$covered " in
+    *" $protocol "*) ;;
+    *) wrong "the loaded rule covers these protocols only:$covered" ;;
+  esac
+done
+for dev in $closed; do
+  case " $wanted " in
+    *" $dev "*) ;;
+    *) say "WARNING: the range is closed on $dev too, which is not a public interface now" ;;
+  esac
+done
+say "Ports 30000-32767 (TCP, UDP, SCTP) are closed on$closed."
+NODEPORT_GUARD_CHECK_BODY
+}
+
+# How far a server's postinstall is, asked on the server: its last line is a reboot, which cuts the connection, so
+# the exit code of the ssh that ran it says little. Prints one of
+#   complete     the final marker is there, the guard's check passes and its unit is enabled
+#   incomplete   no final marker
+#   unguarded    the marker is there and the guard was installed, but it does not hold now
+#   older        the marker is there and nothing of a guard: a server from before there was one
+#   unknown      no answer
+# A guard that was added by hand counts: taking away its rules alone gives unguarded, not older.
+# Usage: provision::postinstall_state <host> <ssh command and options...>
+provision::postinstall_state() {
+  local host="$1" user rc; shift
+  # Root login is off once the postinstall is complete; before step 4 there may be no admin.
+  for user in admin root; do
+    rc=0
+    "$@" "${user}@${host}" 'sudo sh -c "test -f /etc/infra-postinstall.done || exit 3
+      test -e /etc/infra-postinstall.d/02c-nodeport-guard || test -e /etc/systemd/system/infra-nodeport-guard.service || exit 5
+      /usr/local/sbin/infra-nodeport-guard-check && systemctl is-enabled --quiet infra-nodeport-guard.service && exit 0
+      exit 4"' \
+      >/dev/null 2>&1 </dev/null || rc=$?
+    case "$rc" in
+      0) echo complete; return 0 ;;
+      3) echo incomplete; return 0 ;;
+      4) echo unguarded; return 0 ;;
+      5) echo older; return 0 ;;
+    esac
+  done
+  echo unknown
+}
+
+# Returns 1, with the reason and the next step, unless the server's postinstall is complete and its NodePort guard
+# holds. Every path of the provisioners passes here before it counts a server as provisioned, also when the
+# postinstall ran in an earlier run; so a finished server that does not answer over SSH now fails the run too.
+# A server from before the guard gets a warning only: nothing on it changed.
+# Sets PROVISION_POSTINSTALL_STATE to every answer at once, for provision::firewall_notice: the run can end while this
+# waits. No answer changes nothing that is known.
+# Usage: provision::require_postinstall <host> <ssh command and options...>
+PROVISION_POSTINSTALL_STATE="" # only what this run sees counts, not the operator's environment
+provision::require_postinstall() {
+  local host="$1" state tries=0 pause; shift
+  # Not "this command": with --wipe it would reinstall the server, and --confirm-server-name answers the question.
+  local again="run the provisioner again, without --wipe and --confirm-server-name."
+  while :; do
+    state="$(provision::postinstall_state "$host" "$@")"
+    [[ "$state" == unknown && -n "$PROVISION_POSTINSTALL_STATE" ]] || PROVISION_POSTINSTALL_STATE="$state"
+    tries=$((tries + 1)) pause=5
+    case "$state" in
+      unknown) [[ $tries -lt 3 ]] || break ;;
+      # After the reboot SSH answers before the guard's unit has run: that one waits for the network, up to 2 minutes.
+      unguarded)
+        [[ $tries -gt 1 ]] || provision::info "The NodePort guard does not hold on $host yet; asking again for up to 3 minutes."
+        [[ $tries -lt 12 ]] || break
+        pause=15 ;;
+      *) break ;;
+    esac
+    sleep "$pause"
+  done
+  case "$state" in
+    complete) return 0 ;;
+    older)
+      provision::warn "$host was provisioned before the NodePort guard: ports 30000-32767 answer on its public address."
+      provision::warn "To close them, see NodePorts in .claude/skills/provision/SKILL.md."
+      return 0 ;;
+    incomplete)
+      provision::error "The postinstall did not complete on $host (see its output above): the server is NOT provisioned."
+      provision::error "Fix the cause, then $again It continues at the step that failed."
+      provision::error "When SSH is open over Tailscale only by then, run on the host: sudo bash /root/postinstall.sh (or /tmp/postinstall.sh)" ;;
+    unguarded)
+      provision::error "The NodePort guard does not hold on $host: ports 30000-32767 may answer on its public address, now or"
+      provision::error "after a reboot, and k3s may not start there. The reason, on the host:"
+      provision::error "  sudo /usr/local/sbin/infra-nodeport-guard-check; systemctl is-enabled infra-nodeport-guard"
+      provision::error "Rules gone or unit disabled:"
+      provision::error "  sudo systemctl enable infra-nodeport-guard; sudo systemctl reload-or-restart infra-nodeport-guard"
+      provision::error "Interfaces changed or a file gone: install the guard again (NodePorts in"
+      provision::error ".claude/skills/provision/SKILL.md). Then $again" ;;
+    *)
+      provision::error "$host does not answer over SSH, so nobody can tell whether its postinstall completed: NOT counted as provisioned."
+      provision::error "When the host can be reached, $again" ;;
+  esac
+  return 1
+}
+
+# Whether a server is in the tailnet, asked on the server itself: a device's name in the tailnet does not tell, an
+# earlier server can have had the same one. Prints one of
+#   <100.x address>   logged in, with this address
+#   absent            Tailscale is not installed, or logged out
+#   unknown           no answer, or Tailscale is in another state (stopped, still starting, its daemon down)
+# Usage: provision::tailscale_state <ssh command, options and user@host...>
+provision::tailscale_state() {
+  local out
+  out="$("$@" 'command -v tailscale >/dev/null 2>&1 || { echo absent; exit 0; }
+    if tailscale status --peers=false >/dev/null 2>&1; then tailscale ip -4; exit; fi
+    tailscale status --json --peers=false 2>/dev/null | grep "\"BackendState\": *\"NeedsLogin\"" >/dev/null && echo absent' \
+    2>/dev/null </dev/null)" || out=""
+  out="${out%%$'\n'*}"
+  if [[ "$out" == absent || "$out" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$out"; else echo unknown; fi
+}
+
+# Makes the name of a server that is not logged in free in the tailnet: later lookups go by name. Deletes the devices
+# with this name that are not connected, which earlier servers left. One that is connected, or of which the tailnet does
+# not say that it is not, can be a server that is running, and with its firewall on that server is reached over Tailscale
+# only: then nothing is deleted at all. A server that was wiped or logged out just now can still be shown as connected,
+# so this asks again for 2 minutes. One answer serves both for the decision and for the devices to delete.
+# Sets PROVISION_TAILSCALE_NAME_FREE: true when no device has the name any more, so that a device which has it later is
+# this server; false also without a readable API token, when nothing can be listed or deleted (returns 0 then).
+# Returns 1, with the reason and the next step, when a device is connected, the list cannot be read, or a device cannot
+# be deleted.
+# Usage: provision::tailscale_free_name <hostname>
+# shellcheck disable=SC2034  # PROVISION_TAILSCALE_NAME_FREE is read by the caller
+provision::tailscale_free_name() {
+  local hostname="$1" tailnet devices list running="" gone="" connected line kept="" asked=0 unread=0
+  local again="run the provisioner again, without --wipe and --confirm-server-name."
+  PROVISION_TAILSCALE_NAME_FREE=false
+  tailscale::read_api_token 2>/dev/null || return 0
+  tailnet="$(tailscale::get_tailnet)"
+  [[ -n "$tailnet" && "$tailnet" != tailnet ]] || tailnet="-"
+  while :; do
+    asked=$((asked + 1))
+    devices="$(tailscale::api GET "/tailnet/${tailnet}/devices" 2>/dev/null)" || devices=""
+    # "list", then a line "<true|false: can be connected> <id> (<addresses>)" per device with this name. Nothing when this
+    # is no list of devices, or a record has neither another name nor an id to delete it by. A record with an id and
+    # without a hostname, or with an empty one, counts as another device: the API does not promise a hostname for devices
+    # that are shared in. The ids to delete are read from these lines, so nothing else may get into them: an id is letters,
+    # digits, "_" and "-", and whatever does not look like an address is left out.
+    list="$(jq -r --arg h "$hostname" 'if (.devices | type) == "array" and all(.devices[]; type == "object"
+          and ((.hostname | type == "string" and . != "" and . != $h) or (.id | type == "string" and test("\\A[A-Za-z0-9_-]+\\z"))))
+        then "list", (.devices[] | select(.hostname == $h)
+          | "\(.connectedToControl != false) \(.id) (\([.addresses[]? | strings | select(test("\\A[0-9A-Fa-f.:]+\\z"))] | join(", ")))")
+        else error("no list") end' 2>/dev/null <<<"$devices")" || list=""
+    if [[ -z "$list" ]]; then
+      unread=$((unread + 1))
+      [[ $unread -lt 3 ]] || break
+    else
+      unread=0
+      running="" gone=""
+      while read -r connected line; do
+        case "$connected" in
+          true) running+="${running:+$'\n'}$line" ;;
+          false) gone+="${gone:+$'\n'}$line" ;;
+        esac
+      done <<<"$list"
+      [[ -n "$running" ]] || break
+      [[ $asked -lt 13 ]] || break
+      [[ $asked -gt 1 ]] || provision::info "A tailnet device named $hostname is connected; asking again for up to 2 minutes, in case its server has just gone."
+    fi
+    sleep 10
+  done
+  if [[ -z "$list" ]]; then
+    provision::error "The list of tailnet devices cannot be read, so nobody can tell whether another server that is running has the name $hostname."
+    provision::error "The postinstall did not start, and no device was deleted."
+    provision::error "Check the API token (envs/shared/secrets.plain/tailscale-api-key.txt) and https://status.tailscale.com. Then $again"
+    return 1
+  fi
+  if [[ -n "$running" ]]; then
+    provision::error "The tailnet has a connected device with the name $hostname already, and it can be a server that is running:"
+    while IFS= read -r line; do provision::error "  $line"; done <<<"$running"
+    provision::error "The postinstall did not start, and no device was deleted."
+    provision::error "When it is a running server, give one of the two another name. The running one, on that server:"
+    provision::error "  sudo tailscale set --hostname=<another name>"
+    provision::error "Or the new one: another HOSTNAME in its env.properties."
+    provision::error "When its server is gone, or it is an earlier login of the server that is being set up, remove the device in the"
+    provision::error "Tailscale admin console. Then $again"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    tailscale::delete_device "${line%% *}" </dev/null || kept+="${kept:+$'\n'}$line"
+  done <<<"$gone"
+  if [[ -n "$kept" ]]; then
+    # Going on would leave two devices with this name, and later lookups by name would find the old one, or neither.
+    provision::error "The tailnet still has a device named $hostname, which an earlier server left and which could not be deleted:"
+    while IFS= read -r line; do provision::error "  $line"; done <<<"$kept"
+    provision::error "The postinstall did not start. Remove the device in the Tailscale admin console, or check that the API token may"
+    provision::error "delete devices. Then $again"
+    return 1
+  fi
+  PROVISION_TAILSCALE_NAME_FREE=true
+}
+
+# Before the postinstall runs, also again on an unfinished server. A server that is not logged in: makes its name free in
+# the tailnet, see provision::tailscale_free_name. A server that is in the tailnet already: deletes nothing, and names
+# the other devices with its name, because one of them can be a server that is alive. Sets PROVISION_NEEDS_AUTHKEY: true
+# when the server has to log in, false when it is in the tailnet already. Returns 1, with the reason and the next step,
+# when nobody can tell which device is the server's own (nothing is deleted then), or when its name is not free.
+# Uses the tailscale:: functions of the provisioner that calls it; they hold the API key, so call it with xtrace off.
+# Usage: provision::tailscale_cleanup <hostname> <ssh command, options and user@host...>
+# shellcheck disable=SC2034  # PROVISION_NEEDS_AUTHKEY is read by the caller
+provision::tailscale_cleanup() {
+  local hostname="$1" own tries=0 tailnet devices others other; shift
+  local again="run the provisioner again, without --wipe and --confirm-server-name."
+  PROVISION_NEEDS_AUTHKEY=true PROVISION_TAILSCALE_NAME_FREE=false
+  while :; do
+    own="$(provision::tailscale_state "$@")"
+    tries=$((tries + 1))
+    [[ "$own" == unknown && $tries -lt 3 ]] || break
+    sleep 5
+  done
+  case "$own" in
+    absent) provision::tailscale_free_name "$hostname"; return ;;
+    unknown)
+      provision::error "Nobody can tell whether $hostname is in the tailnet already, so none of its devices was deleted and the setup did not start."
+      provision::error "Look on the server: sudo systemctl status tailscaled; tailscale status"
+      provision::error "When it is logged in, or says that it is logged out, $again"
+      return 1 ;;
+  esac
+  PROVISION_NEEDS_AUTHKEY=false
+  tailnet="$(tailscale::get_tailnet)"
+  [[ -n "$tailnet" && "$tailnet" != tailnet ]] || tailnet="-"
+  devices="$(tailscale::api GET "/tailnet/${tailnet}/devices" 2>/dev/null)" || devices=""
+  if ! jq -e '.devices | type == "array"' >/dev/null 2>&1 <<<"$devices"; then
+    provision::warn "$hostname is in the tailnet as $own, but the list of devices cannot be read: devices of earlier servers with this name stay."
+    return 0
+  fi
+  others="$(jq -r --arg own "$own" --arg h "$hostname" '.devices[] | select(.hostname == $h)
+    | select((.addresses // []) | index($own) | not) | "\(.id) (\((.addresses // []) | join(", ")))"' <<<"$devices")"
+  if ! jq -e --arg own "$own" 'any(.devices[]; (.addresses // []) | index($own))' >/dev/null <<<"$devices"; then
+    provision::error "$hostname says it is in the tailnet as $own, but the tailnet has no such device: it was deleted, or the server is in"
+    provision::error "another tailnet than the one of the API key. The setup did not start, and no device was deleted."
+    provision::error "On the server, over its public address: sudo tailscale logout"
+    provision::error "Then $again It logs the server in anew."
+    if [[ -n "$others" ]]; then
+      provision::error "That run first deletes the other tailnet devices named $hostname that are not connected, and stops while one is. Now:"
+      while IFS= read -r other; do provision::error "  $other"; done <<<"$others"
+      provision::error "When one of them belongs to a server that is alive, also one that is switched off now, give that server another"
+      provision::error "name first, on that server: sudo tailscale set --hostname=<another name>"
+    fi
+    return 1
+  fi
+  while IFS= read -r other; do
+    [[ -n "$other" ]] || continue
+    provision::warn "Another tailnet device is named $hostname too: $other. It was not deleted."
+    provision::warn "If it belongs to a server that is gone, remove it in the Tailscale admin console."
+  done <<<"$others"
+  provision::info "$hostname is in the tailnet already, as $own: that device stays, and no auth key is needed."
+}
+
+# Whether this computer can log in over Tailscale to a server that is in the tailnet already. Sets
+# PROVISION_TAILSCALE_LOGIN to the server's own Tailscale address when admin (root, while there is no admin yet) can log
+# in there and reaches this very server: the same boot id as over the connection that is given. Otherwise it is empty,
+# and the postinstall does not switch UFW on. Never fails.
+# Usage: provision::tailscale_login <ssh command, options and user@host...>
+# shellcheck disable=SC2034  # PROVISION_TAILSCALE_LOGIN is read by the caller
+provision::tailscale_login() {
+  local own here there user try
+  local ask='id -u admin >/dev/null 2>&1 && u=admin || u=root; echo "$u $(cat /proc/sys/kernel/random/boot_id)"'
+  PROVISION_TAILSCALE_LOGIN=""
+  own="$(provision::tailscale_state "$@")"
+  [[ "$own" == 100.* ]] || return 0
+  here="$("$@" "$ask" 2>/dev/null </dev/null)" || here=""
+  user="${here%% *}"
+  if [[ "$here" == *" "?* ]]; then
+    for try in 1 2 3; do
+      there="$("${@:1:$#-1}" "$user@$own" "$ask" 2>/dev/null </dev/null)" || there=""
+      if [[ "$there" == "$here" ]]; then PROVISION_TAILSCALE_LOGIN="$own"; return 0; fi
+      [[ $try == 3 ]] || sleep 5
+    done
+  fi
+  provision::warn "This computer cannot log in to the server over Tailscale (${user:-admin}@$own), so this run does not switch its firewall on."
+}
+
+# The last lines of a provisioning run: silent when the server's firewall is on. UFW lets SSH in over Tailscale only, so
+# the postinstall leaves it off when the server is not in the tailnet, when this computer cannot log in there, or when a
+# rerun logged the server in anew. An answer that takes longer than 30 seconds does not count, nor does "active" from a
+# login that ended with an error.
+# It tells how to switch UFW on by hand only when PROVISION_POSTINSTALL_STATE says that the postinstall is complete
+# (complete, unguarded, older). When it is incomplete, unknown or not asked yet, the rules that let SSH in may be missing.
+# Usage: provision::firewall_notice <hostname> <tailscale tag or ""> <worker mode: true|false> <ssh command, options and admin@host...>
+provision::firewall_notice() {
+  local hostname="$1" tag="$2" worker="$3" out asked late rc=0 complete=false; shift 3
+  case "${PROVISION_POSTINSTALL_STATE:-}" in complete|unguarded|older) complete=true ;; esac
+  # A login that waits for a browser must not hold up the end of the run; macOS has no timeout(1).
+  out="$({ "$@" 'sudo env LC_ALL=C ufw status' </dev/null & asked=$!
+    { trap 'kill $!; exit' TERM; command sleep 30 & wait; kill "$asked"; } >/dev/null & late=$!
+    wait "$asked"; rc=$?; kill "$late"; exit "$rc"; } 2>/dev/null)" || rc=$?
+  case "$rc $out" in
+    "0 "*"Status: active"*) return 0 ;;
+    *"Status: inactive"*)
+      provision::warn "NOT FINISHED: the firewall (UFW) of $hostname is OFF. SSH, the Kubernetes API and whatever else listens there"
+      if ! $complete; then
+        provision::warn "can be reached from the Internet."
+        provision::_finish_first
+        return 0
+      fi
+      provision::warn "can be reached from the Internet. It stays off until you can log in over Tailscale, because it would lock you out. Next:"
+      provision::warn "  1. On the server, unless 'tailscale status' shows that it is logged in:"
+      provision::warn "     sudo tailscale up --ssh --hostname $hostname --accept-routes${tag:+ --advertise-tags=$tag}"
+      provision::warn "  2. On this computer, check that this login works: ssh admin@<the address that 'tailscale ip -4' prints there>"
+      provision::warn "  3. Only then, on the server: sudo ufw --force enable && sudo systemctl enable ufw"
+      if [[ "$worker" != true ]]; then
+        provision::warn "  4. The Kubernetes API then answers over Tailscale only. On the server, add that address under tls-san: in"
+        provision::warn "     /etc/rancher/k3s/config.yaml, then: sudo systemctl restart k3s. Then run the provisioner again for a new kubeconfig."
+      fi
+      provision::warn "The next run goes without --wipe, --confirm-server-name and --skip-tailscale. It needs a readable Tailscale API token"
+      provision::warn "(envs/shared/secrets.plain/tailscale-api-key.txt): see \"Firewall off\" in .claude/skills/provision/SKILL.md." ;;
+    *)
+      provision::warn "NOT CHECKED: nobody can tell whether the firewall (UFW) of $hostname is on."
+      if ! $complete; then provision::_finish_first; return 0; fi
+      provision::warn "Look on the server: sudo ufw status. When it is inactive, see \"Firewall off\" in .claude/skills/provision/SKILL.md." ;;
+  esac
+}
+provision::_finish_first() { # the end of the notice while nobody knows that the postinstall is complete
+  provision::warn "Do not switch it on by hand now: this run did not see that the postinstall is complete, so the rules that let you in"
+  provision::warn "may be missing. Fix what the messages above name, if any, then run the provisioner again, without --wipe and"
+  provision::warn "--confirm-server-name. It continues a postinstall that is not complete. When it stops because it cannot log in as root"
+  provision::warn "any more, log in as admin and run on the server: sudo bash /root/postinstall.sh (bare metal set up as admin:"
+  provision::warn "/tmp/postinstall.sh), then run the provisioner again. Its last lines say so when the firewall is still off:"
+  provision::warn "see \"Firewall off\" in .claude/skills/provision/SKILL.md."
+}
+
+# From here on the firewall notice is the end of this script, once, however it ends: also when a later step fails, or for
+# Ctrl-C. The exit status stays what it was. An EXIT trap that is there already runs first. A second call, when a better
+# address is known, only changes what the notice asks. Ctrl-C does not stop the notice itself: it has its own time limit.
+# When Ctrl-C stops a function that was called with 2>/dev/null, bash 3.2 runs the trap with that redirection still in
+# place. So the first call, which must not be inside one, keeps stderr as descriptor 200, and the trap takes it back. 200:
+# the scripts use 3 to 9, bash puts its own copies at the lowest free number from 10 on, and macOS allows 256 by default.
+# Usage: provision::notice_at_exit <arguments of provision::firewall_notice>
+provision::notice_at_exit() {
+  PROVISION_NOTICE=("$@")
+  [[ "$(trap -p EXIT)" != *provision::_notice_on_exit* ]] || return 0
+  PROVISION_NOTICE_EXIT=$(trap -p EXIT)
+  if exec 200>&2; then PROVISION_NOTICE_STDERR=true; else PROVISION_NOTICE_STDERR=false; fi
+  trap provision::_notice_on_exit EXIT
+}
+provision::_notice_on_exit() {
+  local _rc=$?
+  trap '' INT
+  set +e
+  if $PROVISION_NOTICE_STDERR; then exec 2>&200 200>&-; fi
+  if [[ -n "$PROVISION_NOTICE_EXIT" ]]; then
+    eval "set -- $PROVISION_NOTICE_EXIT"   # trap -- '<command>' EXIT
+    if provision::_return "$_rc"; then eval "$3"; else eval "$3"; fi
+  fi
+  provision::firewall_notice "${PROVISION_NOTICE[@]}"
+  exit "$_rc"
+}
+
 # The Kubernetes API audit log (env.properties K3S_AUDIT_LOG=true, off by default).
 # Two levels only, None and Metadata: who did what to which object, when and with what result. The
 # policy never records a request or response body, so no Secret, ConfigMap or token content is ever

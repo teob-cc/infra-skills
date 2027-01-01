@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Stand-in for nft in tests/host-hardening/run.sh. It keeps the loaded table in $G/kernel/table, in the form in
+# which nft 1.0.9 and 1.1 list it (live.sh compares with the real ones): a set of one without braces, protocols in
+# the order of their numbers, as numbers when $G/no-protocol-names exists, the counter's values.
+# $G/fail/nft-check, nft-load: that call fails, and a failed load leaves the table as it was (nft files are
+# transactions). $G/fail/nft-list: a list fails after its answer; a number in it means only that call.
+# $G/fail/nft-ignore: the load says it worked and changes nothing. An empty file is right for nft, too.
+# Its own commands go through `command -p`, past the fail-on-demand stand-ins: an injected failure is the script's.
+echo "nft $*" >> "$G/calls"
+state="$G/kernel/table"
+list_fails() {
+  [[ -e "$G/fail/nft-list" ]] || return 0
+  n=$(($(command -p cat "$G/count.nft-list" 2>/dev/null || echo 0) + 1)); echo "$n" > "$G/count.nft-list"
+  only="$(command -p cat "$G/fail/nft-list")"
+  [[ -n "$only" && "$only" != "$n" ]] || { echo "Error: Interrupted system call"; exit 1; }
+}
+missing() { echo "Error: No such file or directory"; exit 1; }
+case "$1" in
+  -c)
+    [[ ! -e "$G/fail/nft-check" ]] || { echo "Error: syntax error"; exit 1; }
+    [[ -e "$3" && ! -s "$3" ]] || command -p grep -q '^table inet infra_nodeports {$' "$3" ;;
+  -f)
+    [[ ! -e "$G/fail/nft-load" ]] || { echo "Error: Could not process rule: Device or resource busy"; exit 1; }
+    [[ ! -e "$G/fail/nft-ignore" ]] || exit 0
+    [[ -r "$2" ]] || { echo "Error: Could not open file \"$2\""; exit 1; }
+    [[ -s "$2" ]] || exit 0
+    declared="$(command -p grep -nx 'table inet infra_nodeports' "$2" | command -p head -1 | command -p cut -d: -f1)"
+    deleted="$(command -p grep -nx 'delete table inet infra_nodeports' "$2" | command -p head -1 | command -p cut -d: -f1)"
+    # Deleting a table that is not there is an error, and the file is one transaction.
+    if [[ -n "$deleted" && ! -e "$state" ]] && [[ -z "$declared" || "$declared" -gt "$deleted" ]]; then missing; fi
+    kept=""
+    if [[ -e "$state" && -z "$deleted" ]]; then kept="$(command -p grep iifname "$state")"; fi
+    rule="$(command -p sed -n 's/^ *iifname { \(.*\) } ct state new meta l4proto { \(.*\) } th dport \(.*\) counter drop$/\1|\2|\3/p' "$2")"
+    [[ -n "$rule" ]] || { echo "Error: no rule"; exit 1; }
+    IFS='|' read -r names protocols range <<<"$rule"
+    [[ "$names" != *,* ]] || names="{ $names }"
+    [[ ! -e "$G/no-protocol-names" ]] || { protocols="${protocols/tcp/6}"; protocols="${protocols/udp/17}"; protocols="${protocols/sctp/132}"; }
+    { printf 'table inet infra_nodeports {\n\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n'
+      [[ -z "$kept" ]] || printf '%s\n' "$kept"
+      printf '\t\tiifname %s ct state new meta l4proto { %s } th dport %s counter packets 0 bytes 0 drop\n\t}\n}\n' "$names" "$protocols" "$range"
+    } > "$state.new" && command -p mv "$state.new" "$state" ;;
+  list)
+    if [[ "$2" == tables ]]; then
+      echo "table inet filter"; [[ ! -e "$state" ]] || echo "table inet infra_nodeports"
+      list_fails
+      exit 0
+    fi
+    [[ -e "$state" ]] || missing
+    command -p cat "$state"
+    list_fails ;;
+  delete)
+    [[ -e "$state" ]] || missing
+    command -p rm "$state"; echo "UNPROTECTED" >> "$G/calls" ;;
+  *) echo "nft stand-in: unexpected: $*" >&2; exit 64 ;;
+esac

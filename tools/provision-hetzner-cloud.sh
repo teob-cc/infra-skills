@@ -52,6 +52,8 @@
 #   TAILSCALE_TAG=tag:env-<env>      # the device's tailnet tag (auth key + --advertise-tags);
 #                                    #   unset: the device joins untagged (user-owned), with a warning
 #   K3S_AUDIT_LOG=true               # optional: the Kubernetes API audit log, about 1 GB at most (off by default)
+#   PUBLIC_INTERFACES=eth0           # optional, in any mode: the interfaces on which the NodePort range is closed;
+#                                    #   default: those with a default route and a public address
 #   # Optional: private worker mode
 #   # MASTER_PRIVATE_IP=10.0.0.1
 #   # MASTER_HOSTNAME=master.example.domain.tld
@@ -455,6 +457,7 @@ if $SCOPE_MODE; then
     SCOPE_PRIVATE_IP=$(scope::node_ip "$SCOPE_NETWORK_RANGE" "$SCOPE_INDEX")
     if ! $DESTROY; then
       SCOPE_NODE_ENV_SOURCE=$(scope::write_node_env "$ENV_FILE") || exit 1
+      unset PUBLIC_INTERFACES  # from the file only, like the keys of the other modes below
       # shellcheck disable=SC1090
       source "$SCOPE_NODE_ENV_SOURCE"
       $DRY_RUN && rm -f "$SCOPE_NODE_ENV_SOURCE"
@@ -478,10 +481,12 @@ else
   # bash sets HOSTNAME to the local machine's name; a tenant worker's env.properties need not set it.
   $TENANT_MODE && unset HOSTNAME
   # The tailnet tag, the tenant and the audit switch come from this file only, never from the operator's shell.
-  unset TAILSCALE_TAG TENANT K3S_AUDIT_LOG
+  unset TAILSCALE_TAG TENANT K3S_AUDIT_LOG PUBLIC_INTERFACES
   # shellcheck disable=SC1090
   source "${ENV_FILE}"
 fi
+# Names of interfaces, checked now rather than on a server that has been created.
+$DESTROY || provision::nodeport_guard_script "${PUBLIC_INTERFACES:-}" >/dev/null || exit 1
 
 if $SCOPE_MODE; then
   :  # set up above
@@ -533,7 +538,8 @@ else
   # postinstall passes --advertise-tags, so a re-provision keeps the tag. Unset: untagged, with a
   # warning. Devices are matched by hostname alone, so a re-provision also removes the old device of
   # the same name, tagged or not.
-  if $SKIP_TAILSCALE; then TAILSCALE_TAG=""; else TAILSCALE_TAG=$(provision::tailscale_tag "${ENV_FILE}") || exit 1; fi
+  # --skip-tailscale keeps it too, for the `tailscale up` command that the run prints.
+  TAILSCALE_TAG=$(provision::tailscale_tag "${ENV_FILE}") || exit 1
   TS_DEVICE_TAG=""
   K3S_AUDIT_LOG=$(provision::host_switch K3S_AUDIT_LOG "${ENV_FILE}") || exit 1
 
@@ -1244,6 +1250,20 @@ function tailscale::get_device_ip(){
   tailscale::devices "$1" | jq -r '.addresses[]? | select(test("^100\\."))' | head -1
 }
 
+# Prints the Tailscale address on which admin can log in to this server, the one with HCLOUD_SERVER_ID. The name alone
+# does not tell: a device of an earlier server with the same name can still be listed, and can even answer. On Hetzner
+# Cloud the instance id that cloud-init keeps on the host is the id of the server.
+function tailscale::this_server(){
+  local ip id
+  for ip in $(tailscale::devices "${HOSTNAME}" | jq -r '.addresses[]? | select(test("^100\\."))'); do
+    id=$(ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${ip}" 'sudo cat /var/lib/cloud/data/instance-id' 2>/dev/null </dev/null) || continue
+    [[ -n "$id" && "$id" == "${HCLOUD_SERVER_ID:-}" ]] || continue
+    echo "$ip"
+    return 0
+  done
+  return 1
+}
+
 function tailscale::delete_device(){
   local device_id="$1"
   info "Deleting Tailscale device ${device_id}..."
@@ -1675,6 +1695,13 @@ skip_if_done() {
 }
 
 if [[ -f "$MARKER_COMPLETE" ]]; then
+  # Finished once is not guarded now: ask again. A server from before the guard (step 2c) stays as it is.
+  if ! is_step_done "02c-nodeport-guard" && [[ ! -e /etc/systemd/system/infra-nodeport-guard.service ]]; then
+    echo "[postinstall] WARNING: this server is from before the NodePort guard: ports 30000-32767 answer on its public address."
+  elif ! /usr/local/sbin/infra-nodeport-guard-check || ! systemctl is-enabled --quiet infra-nodeport-guard.service; then
+    echo "[postinstall] ERROR: postinstall already applied, but the NodePort guard does not hold now (see NodePorts in .claude/skills/provision/SKILL.md)."
+    exit 1
+  fi
   echo "[INFO] Postinstall already applied; exiting."
   exit 0
 fi
@@ -1759,6 +1786,22 @@ APT_TIMEOUT_EOF
   done
   systemctl daemon-reload
   mark_step "02b-apt-daily-timeout"
+fi
+
+# Step 2c: Close the NodePort range on the public interfaces. UFW cannot: Kubernetes redirects those ports before
+# UFW sees them. The text comes from provision::nodeport_guard_script.
+# It runs before Tailscale and k3s and stops the postinstall when it fails: until then there are no NodePorts, SSH
+# is open as it was, and no completion marker is written, so the next run starts here again. It is not skipped
+# when it has run before: it replaces its rules in one step. It also installs nftables when that is missing, which
+# is why step 2 does not: an installation that an older version began has step 2 behind it.
+echo "[postinstall] Closing the NodePort range on the public interfaces"
+if (
+@NODEPORT_GUARD@
+); then
+  mark_step "02c-nodeport-guard"
+else
+  echo "[postinstall] ERROR: the NodePort range is not closed (see [nodeport-guard] above). Stopped; nothing after this step has run."
+  exit 1
 fi
 
 # Step 3: Configure locales
@@ -1992,7 +2035,17 @@ else
 fi
 
 # Step 11: Bring up Tailscale with auth key
-if skip_if_done "11-tailscale-up" "Tailscale authentication"; then
+# A server that lost its login since that step (its device was deleted, or the login failed) logs in anew, when there
+# is a key for it. Nobody has checked the new login, so step 15 does not switch UFW on; the server remembers that in a
+# file (its dot: step 17 lists the finished steps), also for this script run by hand later. The marker stays: a run that
+# breaks off before the new login finds the same state.
+TS_LOGIN_LOST=false
+if is_step_done "11-tailscale-up" && [[ -n "@TAILSCALE_AUTHKEY@" ]] && ! tailscale status --peers=false >/dev/null 2>&1; then
+  echo "[postinstall] Tailscale is not logged in, although an earlier run did that step: doing it again."
+  TS_LOGIN_LOST=true
+  touch "$MARKER_DIR/.tailscale-login-unchecked"
+fi
+if [[ "$TS_LOGIN_LOST" != true ]] && skip_if_done "11-tailscale-up" "Tailscale authentication"; then
   :
 else
   echo "[postinstall] Bringing up Tailscale with provided auth key..."
@@ -2026,6 +2079,18 @@ else
 fi
 
 # Step 12: Validate Tailscale and get IP
+# Step 13 writes the server's Tailscale address into the k3s config. When the current address is not a tls-san entry
+# there (a login by hand since then, a new device), step 13 runs again. It gets the address from step 12, which so runs
+# again whenever step 13 still has to.
+if [[ "@WORKER_MODE@" != "true" ]] && is_step_done "13-k3s-config" && tailscale status --peers=false >/dev/null 2>&1; then
+  TS_NOW=$(tailscale ip -4 2>/dev/null | head -1 || true)
+  if [[ -n "$TS_NOW" ]] && ! awk -v ip="$TS_NOW" '/^[^ #-]/ { on = /^tls-san:/; next }
+    on { sub(/^ *- */, ""); gsub(/["\047 ]/, ""); if ($0 == ip) found = 1 } END { exit !found }' /etc/rancher/k3s/config.yaml; then
+    echo "[postinstall] The k3s config does not have this server's Tailscale address ${TS_NOW}: writing it again."
+    rm -f "$MARKER_DIR/13-k3s-config"
+  fi
+fi
+is_step_done "13-k3s-config" || rm -f "$MARKER_DIR/12-tailscale-validate"
 if skip_if_done "12-tailscale-validate" "Tailscale validation and IP detection"; then
   :
 else
@@ -2142,11 +2207,16 @@ TRAEFIK_EOF
 
     # Kubernetes API audit log, opt-in (env.properties K3S_AUDIT_LOG). The text comes from
     # provision::k3s_audit_files_script; step 14b checks that k3s starts with it.
+    # What step 14b took out, because k3s did not start with it, stays out.
     if [[ "@K3S_AUDIT_LOG@" == "true" ]]; then
+      if [[ -e /etc/rancher/k3s/20-infra-audit.yaml.failed ]]; then
+        echo "[postinstall] The API audit log stays off: k3s did not start with it (/etc/rancher/k3s/20-infra-audit.yaml.failed)"
+      else
       (
 @K3S_AUDIT_FILES@
       )
       echo "[postinstall] Wrote the API audit policy and its k3s drop-in (config.yaml.d/20-infra-audit.yaml)"
+      fi
     fi
   else
     echo "[postinstall] Worker mode detected; skipping k3s server config"
@@ -2175,6 +2245,11 @@ if skip_if_done "14b-traefik-config" "Traefik externalTrafficPolicy configuratio
   :
 else
   if [[ "@WORKER_MODE@" != "true" ]]; then
+    # systemd would hold k3s back too (its drop-in from step 2c), but the wait below would blame the audit log.
+    if ! /usr/local/sbin/infra-nodeport-guard-check; then
+      echo "[postinstall] ERROR: the NodePort guard does not hold (see [nodeport-guard] above), so k3s is not started. Stopped."
+      exit 1
+    fi
     echo "[postinstall] Starting k3s temporarily to configure Traefik..."
     systemctl start k3s 2>/dev/null || true
 
@@ -2232,16 +2307,38 @@ else
 fi
 
 # Step 15: Enable UFW after Tailscale is confirmed
+# An earlier run that left it off, for want of Tailscale, does not count.
+if is_step_done "15-ufw-enable" && ! LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+  rm -f "$MARKER_DIR/15-ufw-enable"
+fi
 if skip_if_done "15-ufw-enable" "UFW enablement after Tailscale"; then
   :
 else
   echo "[postinstall] Checking Tailscale before enabling UFW..."
   TS_CONFIGURED=false
+  # A server that was in the tailnet before this run (no auth key): UFW closes the public SSH, so it goes on only when
+  # the provisioner could log in at this address. The same after a new login of step 11, in this run or an
+  # earlier one: UFW stays off until a run of the provisioner that comes here has checked it. None does once this
+  # script has completed: then the operator switches UFW on by hand (provision::firewall_notice). UFW that is on
+  # already stays on.
+  TS_LOGIN=true
+  if LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+    :
+  elif [[ -e "$MARKER_DIR/.tailscale-login-unchecked" || -z "@TAILSCALE_AUTHKEY@" ]]; then
+    [[ -n "@TAILSCALE_LOGIN_IP@" && "@TAILSCALE_LOGIN_IP@" == "$(tailscale ip -4 2>/dev/null | head -1)" ]] || TS_LOGIN=false
+  fi
   if tailscale status --peers=false >/dev/null 2>&1; then
     TS_CONFIGURED=true
   fi
 
-  if [[ "$TS_CONFIGURED" == "true" ]]; then
+  if [[ "$TS_CONFIGURED" == "true" && "$TS_LOGIN" != "true" ]]; then
+    if [[ -n "@TAILSCALE_AUTHKEY@" ]]; then
+      echo "[postinstall] WARNING: this server had lost its Tailscale login and was logged in anew: nobody has checked yet that you can log in over Tailscale."
+    else
+      echo "[postinstall] WARNING: the computer that runs the provisioner could not log in to this server over Tailscale."
+    fi
+    echo "[postinstall] NOT enabling UFW: it closes the public SSH, and that would lock you out."
+  elif [[ "$TS_CONFIGURED" == "true" ]]; then
     TS_INTERFACE_UP=false
     for i in {1..60}; do
       if ip link show tailscale0 >/dev/null 2>&1; then
@@ -2265,6 +2362,9 @@ else
     echo "[postinstall] WARNING: Tailscale not configured. NOT enabling UFW to avoid lockout."
   fi
   mark_step "15-ufw-enable"
+fi
+if LC_ALL=C ufw status 2>/dev/null | grep "^Status: active" >/dev/null; then
+  rm -f "$MARKER_DIR/.tailscale-login-unchecked"
 fi
 
 # Step 16: SSH hardening - disable root login, password login and X11 forwarding
@@ -2302,6 +2402,13 @@ SSHD_EOF
 fi
 
 # Step 17: Mark completion and reboot
+# Never complete while NodePorts may be open (step 2c): no marker, no reboot, and the next run repeats step 2c.
+if ! is_step_done "02c-nodeport-guard" || ! /usr/local/sbin/infra-nodeport-guard-check \
+  || ! systemctl is-enabled --quiet infra-nodeport-guard.service; then
+  echo "[postinstall] ERROR: the NodePort guard does not hold (sudo /usr/local/sbin/infra-nodeport-guard-check). Not marked as complete."
+  echo "[postinstall] Fix the cause, then run this script again on the host, as root: bash $0"
+  exit 1
+fi
 echo "[postinstall] Postinstall completion summary:"
 echo "[postinstall] ============================================"
 ls -1 "$MARKER_DIR" | sed 's/^/[postinstall]   ✓ /'
@@ -2319,20 +2426,29 @@ POSTINSTALL_EOF
 # Kubeconfig extraction
 # ============================================================================
 
+# Ends the run: without the kubeconfig the environment cannot be used from here.
+# Usage: kubeconfig_not_fetched <ssh host> <reason>
+function kubeconfig_not_fetched(){
+  err "The kubeconfig was NOT fetched: $2. ${ENV_DIR}/kubeconfig.yaml is missing, old or incomplete."
+  err "See how k3s is doing: ssh -p ${SSH_PORT} admin@$1 sudo systemctl status k3s"
+  err "Then run: tools/provision-hetzner-cloud.sh ${ENV_NAME} --provision-only"
+  exit 1
+}
+
 function fetch_kubeconfig(){
   local host="${1:-${HOSTNAME}}" tailscale_ip="${2:-}"
   local out_dir="${ENV_DIR}"
   mkdir -p "${out_dir}" 2>/dev/null || true
 
-  set +e
-  KCFG_CONTENT=$(ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null)
-  rc=$?
-  set -e
-
-  if [[ $rc -ne 0 || -z "${KCFG_CONTENT}" ]]; then
-    warn "Could not read remote kubeconfig yet. Skipping."
-    return 0
-  fi
+  # On a first run k3s may still be starting, so ask 24 times, 5 seconds apart.
+  local tries=0
+  until KCFG_CONTENT=$(ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null) \
+    && [[ -n "${KCFG_CONTENT}" ]]; do
+    tries=$((tries + 1))
+    [[ $tries -lt 24 ]] || kubeconfig_not_fetched "${host}" "/etc/rancher/k3s/k3s.yaml on ${host} cannot be read or is empty"
+    [[ $tries -gt 1 ]] || info "Waiting for the kubeconfig of k3s on ${host} ..."
+    sleep 5
+  done
 
   local api_server_host="${HOSTNAME}"
   if [[ -n "${tailscale_ip}" ]]; then
@@ -2352,8 +2468,8 @@ function fetch_kubeconfig(){
       /^[[:space:]]*current-context:/ { print "current-context: " env; next }
       { print }
     ')
-  ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" )
-  chmod 600 "${out_dir}/kubeconfig.yaml"
+  ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" ) && chmod 600 "${out_dir}/kubeconfig.yaml" \
+    || kubeconfig_not_fetched "${host}" "${out_dir}/kubeconfig.yaml cannot be written"
   ok "Wrote kubeconfig to ${out_dir}/kubeconfig.yaml (context: ${ENV_NAME}, server: https://${api_server_host}:6443)"
   # The plaintext is git-ignored; commit the encrypted copy so another checkout can restore it.
   "${REPO_ROOT}/tools/sops/kubeconfig.sh" save "${ENV_NAME}" \
@@ -2694,7 +2810,7 @@ function tenant::provision(){
     info "Postinstall already applied; skipping."
   else
     local content
-    content=$(gen_postinstall)
+    content=$(gen_postinstall) || return 1
     content=${content//@NODE_ROLE@/${NODE_ROLE}}
     content=${content//@PRIVATE_IP_ADDR@/${SCOPE_PRIVATE_IP:-}}
     content=${content//@SCOPE_UFW_RANGE@/${SCOPE_UFW_RANGE}}
@@ -2705,19 +2821,24 @@ function tenant::provision(){
     content=${content//@K3S_VERSION@/}
     content=${content//@TAILSCALE_AUTHKEY@/}
     content=${content//@TAILSCALE_TAG@/${TAILSCALE_TAG}}
+    # The postinstall itself is uploaded over this address.
+    content=${content//@TAILSCALE_LOGIN_IP@/${TAILSCALE_IP}}
     content=${content//@TRAEFIK_CONFIG_YAML@/}
     # An agent has no API server, so no audit log; `:` keeps the unused branch valid shell.
     content=${content//@K3S_AUDIT_LOG@/false}
     content=${content//@K3S_AUDIT_FILES@/:}
     # Quoted: bash 5.2 turns an unquoted & of the inserted text into the matched placeholder.
-    local sshd_hardening
+    local sshd_hardening nodeport_guard
     sshd_hardening=$(provision::sshd_hardening_script admin) || return 1
     content=${content//@SSHD_HARDENING@/"${sshd_hardening}"}
+    nodeport_guard=$(provision::nodeport_guard_script "${PUBLIC_INTERFACES:-}") || return 1
+    content=${content//@NODEPORT_GUARD@/"${nodeport_guard}"}
     info "Running postinstall on ${NODE_NAME} (reboots at the end)..."
     if $DRY_RUN; then
       plan "upload postinstall ($(printf '%s\n' "$content" | wc -l | tr -d ' ') lines, role ${NODE_ROLE}) to admin@${TAILSCALE_IP}:/root/postinstall.sh and run it with sudo; it reboots"
     else
-      printf '%s\n' "$content" | tenant::ssh "${TAILSCALE_IP}" 'sudo sh -c "umask 077; cat > /root/postinstall.sh"'
+      printf '%s\n' "$content" | tenant::ssh "${TAILSCALE_IP}" 'sudo sh -c "umask 077; cat > /root/postinstall.sh"' \
+        || { err "The postinstall could not be uploaded to ${NODE_NAME}, so it was not run. Rerun with --provision-only"; return 1; }
       tenant::ssh "${TAILSCALE_IP}" 'sudo env TERM=xterm bash /root/postinstall.sh' || true
       info "Waiting for the reboot..."
       local i
@@ -2728,8 +2849,11 @@ function tenant::provision(){
       wait_for_ssh_user "${TAILSCALE_IP}" "${SSH_PORT}" admin 60 || { err "${NODE_NAME} did not come back after the reboot"; return 1; }
       tenant::ssh "${TAILSCALE_IP}" 'sudo test -f /etc/infra-postinstall.done' \
         || { err "Postinstall did not complete on ${NODE_NAME}: sudo cat /root/postinstall.sh, rerun with --provision-only"; return 1; }
-      ok "Postinstall complete"
     fi
+  fi
+  if ! $DRY_RUN; then
+    provision::require_postinstall "${TAILSCALE_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || return 1
+    ok "Postinstall complete"
   fi
   tenant::verify "${TAILSCALE_IP}"
 }
@@ -3489,38 +3613,55 @@ if $PROVISION_SERVER; then
     fi
   fi
 
-  # Wait for cloud-init to finish and SSH to be ready
+  # Wait for SSH. A finished server may answer over Tailscale only, so look there too. An unfinished one is set up over
+  # its public address: that is where root can log in, also when the server is in the tailnet already.
   cleanup_known_hosts
-  info "Waiting for SSH to become available on ${EXTERNAL_IP}..."
-  if ! wait_for_ssh "${EXTERNAL_IP}" ${SSH_PORT} 120; then
-    err "SSH did not become available on ${EXTERNAL_IP}:${SSH_PORT}"
-    exit 1
-  fi
-
-  # Wait for cloud-init to complete
-  info "Waiting for cloud-init to finish..."
-  for i in {1..60}; do
-    if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'cloud-init status --wait' >/dev/null 2>&1; then
-      ok "cloud-init completed"
+  POSTINSTALL_DONE=false
+  TAILSCALE_IP=""
+  SSH_HOST="${EXTERNAL_IP}"
+  info "Waiting for SSH to become available on ${EXTERNAL_IP}, or over Tailscale when the server is finished..."
+  for round in {1..20}; do
+    if ! $SKIP_TAILSCALE && tailscale::read_api_token 2>/dev/null && TS_FOUND=$(tailscale::this_server) \
+      && ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${TS_FOUND}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null; then
+      POSTINSTALL_DONE=true
+      TAILSCALE_IP="${TS_FOUND}"
+      SSH_HOST="${TS_FOUND}"
+      # Finished in an earlier run: from here on the run ends with the firewall notice, also after Ctrl-C.
+      PROVISION_POSTINSTALL_STATE=complete
+      provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
+      ok "Postinstall already applied; skipping. Using Tailscale IP for SSH: ${TAILSCALE_IP}"
       break
     fi
-    # Alternative check
-    if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'test -f /var/lib/cloud/instance/boot-finished' 2>/dev/null; then
-      ok "cloud-init completed (boot-finished marker found)"
-      break
+    ! wait_for_ssh "${EXTERNAL_IP}" ${SSH_PORT} 6 || break
+    if [[ $round -eq 20 ]]; then
+      err "SSH did not become available on ${EXTERNAL_IP}:${SSH_PORT}"
+      exit 1
     fi
-    sleep 5
   done
 
-  # Check if postinstall already done
-  POSTINSTALL_DONE=false
-  if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'test -f /etc/infra-postinstall.done' 2>/dev/null; then
-    POSTINSTALL_DONE=true
-    info "Postinstall already applied; skipping."
-  fi
   if [[ "$POSTINSTALL_DONE" == "false" ]]; then
-    if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${EXTERNAL_IP}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null; then
+    # Wait for cloud-init to complete
+    info "Waiting for cloud-init to finish..."
+    for i in {1..60}; do
+      if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'cloud-init status --wait' >/dev/null 2>&1; then
+        ok "cloud-init completed"
+        break
+      fi
+      # Alternative check
+      if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'test -f /var/lib/cloud/instance/boot-finished' 2>/dev/null; then
+        ok "cloud-init completed (boot-finished marker found)"
+        break
+      fi
+      sleep 5
+    done
+
+    # Check if postinstall already done
+    if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'test -f /etc/infra-postinstall.done' 2>/dev/null \
+      || ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${EXTERNAL_IP}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null; then
       POSTINSTALL_DONE=true
+      # As above. The address may change below.
+      PROVISION_POSTINSTALL_STATE=complete
+      provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
       info "Postinstall already applied; skipping."
     fi
   fi
@@ -3534,15 +3675,17 @@ if $PROVISION_SERVER; then
     # xtrace off from here: the cleanup and the mint use the API key, and the substitutions below print
     # the whole postinstall, key included.
     provision::xtrace_off
+    PROVISION_NEEDS_AUTHKEY=false
     if ! $SKIP_TAILSCALE && tailscale::read_api_token 2>/dev/null; then
-      tailscale::cleanup_stale_devices "${HOSTNAME}"
+      provision::tailscale_cleanup "${HOSTNAME}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" || exit 1
     elif ! $SKIP_TAILSCALE && [[ -n "$TAILSCALE_TAG" ]]; then
       err "TAILSCALE_TAG is ${TAILSCALE_TAG} but no Tailscale API key is readable (envs/shared/secrets.plain/tailscale-api-key.txt): stopping, no tagged key can be minted"
       exit 1
     fi
-    if ! $SKIP_TAILSCALE && provision::is_set TS_API_TOKEN; then
+    if $PROVISION_NEEDS_AUTHKEY; then
       TAILSCALE_AUTHKEY=$(tailscale::server_authkey "${HOSTNAME}") || exit 1
     fi
+    provision::tailscale_login ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}"
 
     # Template substitutions
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@PRIVATE_IP_ADDR@/${PRIVATE_IP_ADDR}}
@@ -3554,6 +3697,7 @@ if $PROVISION_SERVER; then
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_VERSION@/${K3S_VERSION:-}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_AUTHKEY@/${TAILSCALE_AUTHKEY}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_TAG@/${TAILSCALE_TAG}}
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TAILSCALE_LOGIN_IP@/${PROVISION_TAILSCALE_LOGIN}}
     TRAEFIK_CONFIG_YAML=$(provision::k3s_traefik_config) || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@TRAEFIK_CONFIG_YAML@/${TRAEFIK_CONFIG_YAML}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_AUDIT_LOG@/${K3S_AUDIT_LOG}}
@@ -3562,14 +3706,23 @@ if $PROVISION_SERVER; then
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@K3S_AUDIT_FILES@/"${K3S_AUDIT_FILES}"}
     SSHD_HARDENING=$(provision::sshd_hardening_script admin) || exit 1
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@SSHD_HARDENING@/"${SSHD_HARDENING}"}
+    NODEPORT_GUARD=$(provision::nodeport_guard_script "${PUBLIC_INTERFACES:-}") || exit 1
+    POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@NODEPORT_GUARD@/"${NODEPORT_GUARD}"}
     unset TAILSCALE_AUTHKEY
     provision::xtrace_restore
 
     # Upload and execute
+    # From here on the run ends with the firewall notice, also after Ctrl-C and when the postinstall stops on the way. The
+    # address may change below.
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${PROVISION_TAILSCALE_LOGIN:-${EXTERNAL_IP}}"
     info "Uploading and running postinstall script..."
     ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "cat >/root/postinstall.sh && chmod +x /root/postinstall.sh" <<< "$POSTINSTALL_CONTENT"
+    # No final marker: it stopped on the way, and there is no reboot to wait for. Anything else is judged after it.
     if ! ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "export TERM=xterm; /bin/bash /root/postinstall.sh"; then
-      warn "Postinstall script failed, but continuing..."
+      PROVISION_POSTINSTALL_STATE=$(provision::postinstall_state "${EXTERNAL_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}")
+      if [[ "$PROVISION_POSTINSTALL_STATE" == incomplete ]]; then
+        provision::require_postinstall "${EXTERNAL_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
+      fi
     fi
 
     # Wait for reboot
@@ -3580,33 +3733,41 @@ if $PROVISION_SERVER; then
       fi
       sleep 2
     done
+
+    # The address that this run logged in to, also with --skip-tailscale: UFW may have closed the public one.
+    if [[ -n "$PROVISION_TAILSCALE_LOGIN" ]]; then
+      TAILSCALE_IP="$PROVISION_TAILSCALE_LOGIN"
+      SSH_HOST="$PROVISION_TAILSCALE_LOGIN"
+    fi
   fi
 
   # After reboot, detect Tailscale IP
-  TAILSCALE_IP=""
-  SSH_HOST="${EXTERNAL_IP}"
-  if ! $SKIP_TAILSCALE && tailscale::read_api_token 2>/dev/null; then
+  if ! $SKIP_TAILSCALE && [[ -z "$TAILSCALE_IP" ]] && tailscale::read_api_token 2>/dev/null; then
     info "Detecting Tailscale IP after reboot..."
-    for i in {1..12}; do
-      TAILSCALE_IP=$(tailscale::get_device_ip "${HOSTNAME}" 2>/dev/null || true)
-      if [[ -n "$TAILSCALE_IP" ]]; then
-        ok "Detected Tailscale IP: ${TAILSCALE_IP}"
+    for i in {1..72}; do
+      if TAILSCALE_IP=$(tailscale::this_server); then
+        SSH_HOST="${TAILSCALE_IP}"
+        provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
+        ok "Using Tailscale IP for SSH: ${TAILSCALE_IP}"
         break
       fi
+      # One minute for a device of this name to appear; then the server has the rest of the time to answer there.
+      if [[ $i -ge 12 && -z "$(tailscale::get_device_ip "${HOSTNAME}" 2>/dev/null || true)" ]]; then break; fi
       sleep 5
     done
-    if [[ -n "$TAILSCALE_IP" ]]; then
-      if wait_for_ssh "${TAILSCALE_IP}" ${SSH_PORT} 60 2>/dev/null; then
-        SSH_HOST="${TAILSCALE_IP}"
-        ok "Using Tailscale IP for SSH"
-      fi
-    fi
+    [[ -n "$TAILSCALE_IP" ]] || warn "No Tailscale device named ${HOSTNAME} answers as this server; going on with ${SSH_HOST}"
   fi
+
+  # The address is final.
+  provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
 
   # Wait for admin SSH
   info "Waiting for admin SSH on ${SSH_HOST}..."
   if wait_for_ssh_user "${SSH_HOST}" ${SSH_PORT} admin 240; then
     ok "admin SSH is available"
+
+    # Nothing below may count the server as provisioned before its own marker and the NodePort guard say so.
+    provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
 
     if $WORKER_MODE; then
       # Worker node provisioning
@@ -3633,7 +3794,7 @@ if $PROVISION_SERVER; then
       else
         info "Fetching master node-token from ${MASTER_HOSTNAME}..."
         MASTER_SSH_HOST="${MASTER_HOSTNAME}"
-        if [[ -n "${TAILSCALE_IP:-}" ]] && tailscale::read_api_token 2>/dev/null; then
+        if ! $SKIP_TAILSCALE && [[ -n "${TAILSCALE_IP:-}" ]] && tailscale::read_api_token 2>/dev/null; then
           MASTER_TS_IP=$(tailscale::get_device_ip "${MASTER_HOSTNAME}" 2>/dev/null || true)
           if [[ -n "${MASTER_TS_IP}" ]]; then
             MASTER_SSH_HOST="${MASTER_TS_IP}"
@@ -3701,20 +3862,23 @@ AGENT
     fi
   else
     warn "admin SSH not available on ${SSH_HOST}:${SSH_PORT}"
+    # No admin login: the postinstall may have stopped before step 4, or finished and be out of reach. Ask, to say
+    # which; whatever the answer is, the steps that need admin have not run, so this is an error.
+    provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || true
+    if $WORKER_MODE; then
+      err "Not done, because admin cannot log in: ${HOSTNAME} has NOT joined the cluster of ${MASTER_HOSTNAME}."
+    else
+      err "Not done, because admin cannot log in: the kubeconfig was NOT fetched, so ${ENV_DIR}/kubeconfig.yaml is missing or old."
+    fi
+    err "Next: make this login work: ssh -p ${SSH_PORT} admin@${SSH_HOST}"
+    err "Then run: tools/provision-hetzner-cloud.sh ${ENV_NAME} --provision-only"
+    exit 1
   fi
 
-  # Configure Tailscale device via API
-  if ! $SKIP_TAILSCALE && tailscale::read_api_token 2>/dev/null; then
-    info "Waiting for device to appear in Tailscale..."
-    DEVICE_ID=""
-    for i in {1..12}; do
-      DEVICE_ID=$(tailscale::get_device_id "${HOSTNAME}" || true)
-      if [[ -n "$DEVICE_ID" ]]; then
-        ok "Device registered in Tailscale: ${DEVICE_ID}"
-        break
-      fi
-      sleep 5
-    done
+  # The device with the address on which this very server answered; another one can have the same name.
+  if ! $SKIP_TAILSCALE && [[ -n "$TAILSCALE_IP" ]]; then
+    DEVICE_ID=$(tailscale::devices "${HOSTNAME}" | jq -r --arg ip "$TAILSCALE_IP" 'select((.addresses // []) | index($ip)) | .id' || true)
+    if [[ -n "$DEVICE_ID" ]]; then ok "Device registered in Tailscale: ${DEVICE_ID}"; fi
   fi
 fi
 

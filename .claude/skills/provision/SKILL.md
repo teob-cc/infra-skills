@@ -173,6 +173,14 @@ Every postinstall sets these on a new host:
   `UFW_ALLOW_MINECRAFT` (25565/tcp) and `UFW_ALLOW_WG1` (81/udp, a second WireGuard interface).
   UFW filters what a process on the host listens to. A NodePort or hostPort is forwarded to a pod
   and passes it by, so do not read a missing UFW rule as "this port is closed".
+- **NodePorts** 30000-32767 (TCP, UDP, SCTP) are closed on the public interfaces, by an nftables table and a
+  systemd unit of their own, `infra-nodeport-guard`. This happens before Tailscale and k3s are installed, and
+  the postinstall stops there when it fails: no completion marker, no reboot, SSH open as before, and the
+  provisioner exits 1. Fix the cause it names and run the provisioner again, without `--wipe` and
+  `--confirm-server-name`: `--wipe` reinstalls the server and erases it. k3s starts only while the
+  guard's check passes, at every boot and every restart ("When the NodePort guard fails" below). Public interfaces are
+  those with a default route and a public address. When that is ambiguous (a default route on an interface with only private
+  addresses behind NAT, for one) it refuses; name them then in env.properties: `PUBLIC_INTERFACES="eth0 eth1"`.
 - **sshd** takes keys only: `PasswordAuthentication`, `KbdInteractiveAuthentication` (the other way
   to type a password) and `X11Forwarding` are off, in `/etc/ssh/sshd_config.d/00-infra-hardening.conf`.
   sshd keeps the first value it reads, so the file must sort before what the image ships. It is
@@ -241,13 +249,130 @@ for the two firewall rules without their switch, and for a pending reboot. Each 
    that key would not work. Undo: remove `/etc/ssh/sshd_config.d/00-infra-hardening.conf` and
    `sudo systemctl reload ssh`. Over Tailscale SSH the last command proves nothing, because that
    does not go through sshd: use `sudo sshd -T | grep -iE 'passwordauth|kbdinteractive|x11forwarding'`.
-3. **Reboot**, if doctor says one is pending: in a window, one host at a time.
+3. **NodePorts.** Every Service of type NodePort or LoadBalancer answers on the public address whatever
+   `ufw status` says: Kubernetes redirects the port before UFW sees the packet. This closes 30000-32767
+   (TCP, UDP, SCTP) on every interface with a default route and a public address; Tailscale, VLAN and private
+   networks keep them, and ingress on 443 is not affected. A pod's `hostPort` outside that range is still public.
+   ```bash
+   guard=$(bash -c 'source tools/provision-common.sh; provision::nodeport_guard_script') && ssh admin@<host> sudo bash -s <<<"$guard"
+   ssh admin@<host> sudo /usr/local/sbin/infra-nodeport-guard-check   # what is really loaded, against the interfaces of now
+   ssh admin@<host> sudo nft list table inet infra_nodeports          # the counter shows what was dropped
+   ```
+   The first line sends the script only when all of it is there. The script says what it changed when it stops. It
+   writes no file and no rule when it cannot tell which interfaces are public; name them then:
+   `provision::nodeport_guard_script "eth0 eth1"`. Running it again replaces the rules in one step. A running k3s is
+   not touched, but from now on it starts only while the check passes. Do not enable Ubuntu's `nftables.service`:
+   its default configuration flushes the rules of k3s and UFW.
 
-Tests: `tests/host-hardening/run.sh` (no server needed).
+   Undo, all of it:
+   ```bash
+   sudo rm /etc/systemd/system/k3s.service.d/infra-nodeport-guard.conf /etc/systemd/system/k3s-agent.service.d/infra-nodeport-guard.conf
+   sudo systemctl disable --now infra-nodeport-guard
+   sudo rm /etc/systemd/system/infra-nodeport-guard.service /etc/infra-nodeport-guard.nft /usr/local/sbin/infra-nodeport-guard-check
+   sudo systemctl daemon-reload
+   sudo nft delete table inet infra_nodeports
+   ```
+   Stopping or disabling the unit alone does not open the ports. While the unit's file is there, the
+   provisioners take the server for one whose guard fails, not for one from before the guard: they stop with
+   an error instead of a warning. On a server that was set up with the guard that stays so after the undo.
+4. **Reboot**, if doctor says one is pending: in a window, one host at a time.
+
+#### When the NodePort guard fails
+
+One check decides: `sudo /usr/local/sbin/infra-nodeport-guard-check` passes only when the loaded rules close the range
+on every public interface the host has now, and it says what is wrong otherwise. When it fails at boot, k3s (server or
+agent) stays down; SSH, Tailscale and the network do not wait for it. systemd tries k3s again every 5 seconds, so k3s
+comes up by itself after the repair:
+
+- the rules are gone or changed: `sudo systemctl reload-or-restart infra-nodeport-guard`. It loads
+  `/etc/infra-nodeport-guard.nft` only when none are loaded or the loaded ones are wrong, and then checks again; rules
+  that pass stay as they are, and so do rules that cannot be judged because something could not be read. A plain
+  `systemctl start` does nothing while the unit counts as active;
+- the check passes, but a provisioner says that the guard does not hold: the unit is disabled, so the rules would not
+  come back after a reboot. `systemctl is-enabled infra-nodeport-guard` says so, and
+  `sudo systemctl enable infra-nodeport-guard` repairs it;
+- the interfaces changed (another uplink, IPv6 on a second one): install the guard again as in step 3 above, with the
+  names in `PUBLIC_INTERFACES` when env.properties has them;
+- then run the check again.
+
+A k3s that runs already is never stopped by the guard. Not covered: interfaces that change between two checks. Nothing
+watches them; the next start of k3s, run of the provisioner or run of the check finds it, so run the check after a change
+to the network. A public address on an interface without a default route has to be named in `PUBLIC_INTERFACES`. When k3s
+is restarted and held back, the pods and port redirects of the earlier k3s stay until a reboot or `k3s-killall.sh`.
+
+The provisioners ask the server the same question over SSH at the end of every run, on a finished server too. So a
+finished server that does not answer over SSH, or whose admin login fails, now ends the run with exit 1, also when root
+still answers: without admin no worker is joined and no kubeconfig is fetched, and the last lines say which. A kubeconfig
+that cannot be read there or written here ends it with exit 1 too. After a reboot they ask for up to 3 minutes, because
+SSH answers before the guard's unit has run. On Hetzner Cloud a rerun finds a finished server over Tailscale, also with
+public SSH closed; it takes a device of that name only when the instance id on the host is the server's id.
+
+A rerun on an unfinished server asks that server for its own Tailscale address. When it has one, no device is deleted:
+the run names the other devices with the same name, and you remove those of servers that are gone in the Tailscale admin
+console. When the server cannot tell, or the tailnet does not know its device, the run stops, says what to do, and deletes
+nothing. On bare metal a server is looked up by its name only while one device has that name.
+
+A server that is not logged in, a new one too, needs its name for itself. The run deletes the devices with that name that
+are not connected: earlier servers left them. A connected one can be a server that is running, and behind its firewall
+that server can be reached over Tailscale only. So the run asks for up to 2 minutes, because a server that was wiped or
+logged out just now can still be shown as connected, and then stops with exit 1: it deletes no device at all and does
+not start the postinstall. It names each such device (id and addresses). Then:
+
+- It is a running server: give one of the two another name. On the running one: `sudo tailscale set --hostname=<another
+  name>`; or for the new one another `HOSTNAME` in its `env.properties`.
+- Its server is gone, or it is an earlier login of the server that you are setting up: remove the device in the Tailscale
+  admin console.
+- Then run the provisioner again, without `--wipe` and `--confirm-server-name`.
+
+The run stops in the same way when the list of devices cannot be read, or when a device of an earlier server cannot be
+deleted. Without a readable Tailscale API token a bare-metal run stops before it starts, and so does the setup of a cloud
+server with a `TAILSCALE_TAG`. Only a cloud setup without a tag, or one with `--skip-tailscale`, goes on without the
+token: it neither lists nor deletes devices, and takes no device with that name for this server.
+
+Tests: `tests/host-hardening/run.sh` (no server needed) and `tests/host-hardening/live.sh` (the guard with a real nft and
+systemd, in a Docker container without network).
 
 Both options write `envs/<env>/kubeconfig.yaml` with the Tailscale IP as the API server address,
 and save an encrypted copy to `envs/<env>/secrets.sops/kubeconfig` (commit it). The plaintext
 file is gitignored; in a fresh clone run `tools/sops/kubeconfig.sh restore <env>`.
+
+#### Firewall off
+UFW lets SSH in only over Tailscale and the private network, so the postinstall leaves it off on a server that is not in
+the tailnet, on one that was in it before the run when your computer cannot log in there, and on one that had lost its
+login and was logged in anew. The server remembers such a new login: the postinstall switches the firewall on only in a
+later run of the provisioner that could log in over Tailscale, not when you start `/root/postinstall.sh` by hand. No run
+switches it on once the postinstall has completed: do that by hand, with the steps below.
+
+While it is off, a run ends with "NOT FINISHED: the firewall (UFW) ... is OFF" from the moment that it starts the
+postinstall, or finds that an earlier run completed it: also with `--skip-tailscale`, when a later step or the check of
+the NodePort guard fails, and after Ctrl-C. It ends with "NOT CHECKED: ..." when `admin` cannot log in (on a new
+bare-metal server the postinstall creates that user; a cloud server has it from cloud-init), the server does not answer,
+or its answer says neither "inactive" nor, without an error, "active". A run that did not see that the postinstall is
+complete says "Do not switch it on by hand now": the rules that
+let you in may be missing. Run the provisioner again first, without `--wipe` and `--confirm-server-name`; after Ctrl-C the
+postinstall can still be running on the server, so give it some minutes.
+
+Near its end the postinstall switches root login off. A cloud server whose postinstall stopped after that cannot be
+continued by the provisioner, which logs in as root there. Log in as `admin` and run on the server:
+`sudo bash /root/postinstall.sh` (bare metal set up as `admin`: `/tmp/postinstall.sh`). It continues at the step that
+failed and reboots the server when it completes. It can switch the firewall on, or leave it off. Then run the provisioner
+again for the steps after the postinstall.
+
+Until the firewall is on, SSH, the Kubernetes API and whatever else listens on the host can be reached from the
+Internet. Once the postinstall is complete:
+
+1. On the server, unless `tailscale status` shows that it is logged in, with the values from `env.properties`:
+   `sudo tailscale up --ssh --hostname <HOSTNAME> --accept-routes --advertise-tags=<TAILSCALE_TAG>`
+   (without `--advertise-tags` when `TAILSCALE_TAG` is not set).
+2. From your computer, check the login over Tailscale: `ssh admin@<Tailscale address>`. Do not go on without it.
+3. On the server: `sudo ufw --force enable && sudo systemctl enable ufw`.
+4. Only on a server with the control plane, not on a worker: `kubectl` now needs the Tailscale address. On the server, add
+   it under `tls-san:` in `/etc/rancher/k3s/config.yaml` and run `sudo systemctl restart k3s`. Then run the provisioner
+   again: it writes a kubeconfig with that address.
+
+Public SSH is closed now, so the next run finds the server over Tailscale only: run it without `--wipe`,
+`--confirm-server-name` and `--skip-tailscale`, and with a readable Tailscale API token
+(`envs/shared/secrets.plain/tailscale-api-key.txt`).
 
 #### Worker nodes (optional)
 An environment may have worker directories `envs/<env>/<worker>/env.properties` with
@@ -532,8 +657,10 @@ curl -sS -o /dev/null -w "%{http_code}" https://grafana.<HOSTNAME>/api/health
 - **Apps not deploying**: ArgoCD auto-syncs manifests from `envs/<env>/apps/`. If images aren't
   in Harbor yet, trigger the app's CI workflow first. If a pod waits on a Secret, Step 3 was
   skipped or the secret was never encrypted (`apply.sh --dry-run` reports it).
-- **Tailscale/SSH issues after a wipe**: the script cleans stale Tailscale devices; if SSH hangs,
-  check for duplicate devices in the Tailscale admin console. If "Waiting for SSH on <tailscale-ip>"
+- **Tailscale/SSH issues after a wipe**: the script deletes the devices that earlier servers with this
+  name left, and stops while one of them is still connected ("The tailnet has a connected device with the
+  name ..."): when that is the server you wiped, remove the device in the Tailscale admin console, then run
+  the provisioner again, without `--wipe` and `--confirm-server-name`. If "Waiting for SSH on <tailscale-ip>"
   never returns, the tailnet SSH policy is in `check` mode (browser re-auth per session): change the
   rule's action to `accept` in Access controls; the script detects this and fails fast, and
   `validate-keys.sh` reports it before a wipe.
