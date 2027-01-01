@@ -3709,12 +3709,16 @@ if $PROVISION_SERVER; then
     info "Uploading and running postinstall script..."
     ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "cat >/root/postinstall.sh && chmod +x /root/postinstall.sh" <<< "$POSTINSTALL_CONTENT"
     # No final marker: it stopped on the way, and there is no reboot to wait for. Anything else is judged after it.
+    # No firewall notice in that case: the next run goes on with the postinstall, which decides about the firewall.
     if ! ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "export TERM=xterm; /bin/bash /root/postinstall.sh"; then
       POSTINSTALL_STATE=$(provision::postinstall_state "${EXTERNAL_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}")
       if [[ "$POSTINSTALL_STATE" == incomplete ]]; then
         provision::require_postinstall "${EXTERNAL_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
       fi
     fi
+
+    # The address may change below; this one is for a run that ends before that.
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${PROVISION_TAILSCALE_LOGIN:-${EXTERNAL_IP}}"
 
     # Wait for reboot
     info "Waiting for system to reboot after postinstall..."
@@ -3748,6 +3752,10 @@ if $PROVISION_SERVER; then
     [[ -n "$TAILSCALE_IP" ]] || warn "No Tailscale device named ${HOSTNAME} answers as this server; going on with ${SSH_HOST}"
   fi
 
+  # The address is final. From here on every end of the run has the firewall notice, also when admin cannot log in or
+  # the check of the postinstall and the NodePort guard fails.
+  provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
+
   # Wait for admin SSH
   info "Waiting for admin SSH on ${SSH_HOST}..."
   if wait_for_ssh_user "${SSH_HOST}" ${SSH_PORT} admin 240; then
@@ -3755,7 +3763,6 @@ if $PROVISION_SERVER; then
 
     # Nothing below may count the server as provisioned before its own marker and the NodePort guard say so.
     provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
-    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
 
     if $WORKER_MODE; then
       # Worker node provisioning
@@ -3853,7 +3860,6 @@ AGENT
     # No admin login: the postinstall may have stopped before step 4, or finished and be out of reach. Ask, to say
     # which; whatever the answer is, the steps that need admin have not run, so this is an error.
     provision::require_postinstall "${SSH_HOST}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || true
-    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
     if $WORKER_MODE; then
       err "Not done, because admin cannot log in: ${HOSTNAME} has NOT joined the cluster of ${MASTER_HOSTNAME}."
     else

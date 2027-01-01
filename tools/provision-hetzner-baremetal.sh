@@ -699,35 +699,6 @@ function tailscale::delete_device(){
   fi
 }
 
-# Remove all existing Tailscale devices matching a hostname (cleanup before re-provisioning)
-function tailscale::cleanup_stale_devices(){
-  local hostname="$1"
-  if ! tailscale::read_api_token 2>/dev/null; then
-    dbg "Tailscale API token not available; skipping stale device cleanup"
-    return 0
-  fi
-  local tailnet
-  tailnet=$(tailscale::get_tailnet)
-  if [[ -z "$tailnet" || "$tailnet" == "tailnet" ]]; then
-    tailnet="-"
-  fi
-  local out
-  out=$(tailscale::api GET "/tailnet/${tailnet}/devices" 2>/dev/null || true)
-  if [[ -z "$out" ]]; then
-    return 0
-  fi
-  local device_ids
-  device_ids=$(printf '%s' "$out" | jq -r ".devices[] | select(.hostname == \"${hostname}\") | .id" 2>/dev/null || true)
-  if [[ -z "$device_ids" ]]; then
-    dbg "No stale Tailscale devices found for hostname ${hostname}"
-    return 0
-  fi
-  info "Cleaning up stale Tailscale devices for ${hostname}..."
-  while IFS= read -r did; do
-    [[ -n "$did" ]] && tailscale::delete_device "$did" || true
-  done <<< "$device_ids"
-}
-
 # Configure device settings via API
 function tailscale::configure_device(){
   local device_id="$1"
@@ -2982,9 +2953,8 @@ if $RUN_FOLLOWUP; then
       TAILSCALE_AUTHKEY=$(tailscale::server_authkey "${HOSTNAME}") || exit 1
       if [[ -n "$TAILSCALE_AUTHKEY" ]]; then ok "Created Tailscale single-use auth key via API"; fi
     fi
-    # Devices with this name that are still there while the server is not logged in: other servers, not this one.
-    OTHER_TAILSCALE_IPS=""
-    if $PROVISION_NEEDS_AUTHKEY; then OTHER_TAILSCALE_IPS=$(tailscale::get_device_ips "${HOSTNAME}" 2>/dev/null || true); fi
+    # The server is not logged in, so an address that was found by its name earlier in this run is not its own.
+    if $PROVISION_NEEDS_AUTHKEY; then TAILSCALE_IP=""; fi
     provision::tailscale_login ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" "${PROVISION_USER}@${PROVISION_HOST}"
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@VLAN_IP@/${VLAN_IP}}
     POSTINSTALL_CONTENT=${POSTINSTALL_CONTENT//@PUBLIC_HOSTNAME@/${HOSTNAME}}
@@ -3022,12 +2992,16 @@ if $RUN_FOLLOWUP; then
       ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" admin@"${HOSTNAME}" "export TERM=xterm; sudo /bin/bash /tmp/postinstall.sh" || POSTINSTALL_RC=$?
     fi
     # No final marker: it stopped on the way, and there is no reboot to wait for. Anything else is judged after it.
+    # No firewall notice in that case: the next run goes on with the postinstall, which decides about the firewall.
     if [[ $POSTINSTALL_RC -ne 0 ]]; then
       POSTINSTALL_STATE=$(provision::postinstall_state "${PROVISION_HOST}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}")
       if [[ "$POSTINSTALL_STATE" == incomplete ]]; then
         provision::require_postinstall "${PROVISION_HOST}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
       fi
     fi
+
+    # The address may change below; this one is for a run that ends before that.
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${PROVISION_TAILSCALE_LOGIN:-${EXTERNAL_IP}}"
 
     info "Waiting for system to reboot after follow-up..."
     # Wait for current SSH to go down
@@ -3050,16 +3024,15 @@ if $RUN_FOLLOWUP; then
     
     # After reboot, detect Tailscale IP from API (machine should now be in Tailscale). A server that was in the tailnet
     # before this run: only the address that this run logged in to, other devices can have the same name. One that logged
-    # in during this run: not an address that was there before.
+    # in during this run: the device with its name, but only when the cleanup left no other device with that name.
     info "Detecting Tailscale IP after reboot..."
     TAILSCALE_IP_AFTER_REBOOT=""
     if ! $PROVISION_NEEDS_AUTHKEY; then
       TAILSCALE_IP="${PROVISION_TAILSCALE_LOGIN}"
       TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
-    elif detect_tailscale_ip "${HOSTNAME}" && [[ $'\n'"${OTHER_TAILSCALE_IPS}"$'\n' == *$'\n'"${TAILSCALE_IP}"$'\n'* ]]; then
-      warn "The tailnet device ${TAILSCALE_IP} has the name ${HOSTNAME}, but it was there before this server logged in: not used."
-      TAILSCALE_IP=""
-    elif [[ -n "${TAILSCALE_IP}" ]]; then
+    elif ! $PROVISION_TAILSCALE_NAME_FREE; then
+      info "Without a Tailscale API token during the setup, a device named ${HOSTNAME} can be another server: none is looked up."
+    elif detect_tailscale_ip "${HOSTNAME}"; then
       TAILSCALE_IP_AFTER_REBOOT="${TAILSCALE_IP}"
       ok "Detected Tailscale IP after reboot: ${TAILSCALE_IP_AFTER_REBOOT}"
     else
@@ -3095,9 +3068,10 @@ if $RUN_FOLLOWUP; then
     fi
   fi
 
-  # Nothing below may count the server as provisioned before its own marker and the NodePort guard say so.
-  provision::require_postinstall "${SSH_HOST_AFTER_REBOOT}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" || exit 1
+  # Nothing below may count the server as provisioned before its own marker and the NodePort guard say so. The notice
+  # first: a run that ends at this check can leave the firewall off too.
   provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
+  provision::require_postinstall "${SSH_HOST_AFTER_REBOOT}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" || exit 1
 fi
 
 # Post-provisioning: Configure Tailscale device via API if available (runs for both new and existing installs)

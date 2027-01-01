@@ -295,9 +295,24 @@ public SSH closed; it takes a device of that name only when the instance id on t
 
 A rerun on an unfinished server asks that server for its own Tailscale address. When it has one, no device is deleted:
 the run names the other devices with the same name, and you remove those of servers that are gone in the Tailscale admin
-console. A server that is logged out logs in anew, and the devices that earlier servers with its name left are deleted.
-When the server cannot tell, or the tailnet does not know its device, the run stops, says what to do, and deletes nothing.
-On bare metal a server is looked up by its name only while one device has that name.
+console. When the server cannot tell, or the tailnet does not know its device, the run stops, says what to do, and deletes
+nothing. On bare metal a server is looked up by its name only while one device has that name.
+
+A server that is not logged in, a new one too, needs its name for itself. The run deletes the devices with that name that
+are not connected: earlier servers left them. A connected one can be a server that is running, and behind its firewall
+that server can be reached over Tailscale only. So the run asks for up to 2 minutes, because a server that was wiped or
+logged out just now can still be shown as connected, and then stops with exit 1: it deletes no device at all and does
+not start the postinstall. It names each such device (id and addresses). Then:
+
+- It is a running server: give one of the two another name. On the running one: `sudo tailscale set --hostname=<another
+  name>`; or for the new one another `HOSTNAME` in its `env.properties`.
+- Its server is gone, or it is an earlier login of the server that you are setting up: remove the device in the Tailscale
+  admin console.
+- Then run the provisioner again, without `--wipe` and `--confirm-server-name`.
+
+The run stops in the same way when the list of devices cannot be read, or when a device of an earlier server cannot be
+deleted. Without a readable Tailscale API token it can neither list nor delete devices: it goes on, and takes no device
+with that name for this server.
 
 Tests: `tests/host-hardening/run.sh` (no server needed) and `tests/host-hardening/live.sh` (the guard with a real nft and
 systemd, in a Docker container without network).
@@ -312,9 +327,11 @@ the tailnet, on one that was in it before the run when your computer cannot log 
 login and was logged in anew. The server remembers such a new login: the postinstall switches the firewall on only in a
 later run of the provisioner that could log in over Tailscale, not when you start `/root/postinstall.sh` by hand. No run
 switches it on once the postinstall has completed: do that by hand, with the steps below. From then on every run ends with
-"NOT FINISHED: the firewall (UFW) ... is OFF", also with `--skip-tailscale` and when a step after the postinstall fails
-(or with "NOT CHECKED: ..." when the server does not answer). Until it is on, SSH, the Kubernetes API and whatever else
-listens on the host can be reached from the Internet:
+"NOT FINISHED: the firewall (UFW) ... is OFF", also with `--skip-tailscale`, when a step after the postinstall fails, when
+the check of the NodePort guard does, and after Ctrl-C (or with "NOT CHECKED: ..." when the server does not answer, or its
+answer ends with an error). A run whose postinstall stopped on the way says that instead, and does not advise to switch
+the firewall on: the rules that let you in may be missing, and the run that finishes the postinstall decides. Until it
+is on, SSH, the Kubernetes API and whatever else listens on the host can be reached from the Internet:
 
 1. Log the server in with the `tailscale up` command from the message.
 2. From your computer, check the login over Tailscale: `ssh admin@<Tailscale address>`. Do not go on without it.
@@ -610,8 +627,10 @@ curl -sS -o /dev/null -w "%{http_code}" https://grafana.<HOSTNAME>/api/health
 - **Apps not deploying**: ArgoCD auto-syncs manifests from `envs/<env>/apps/`. If images aren't
   in Harbor yet, trigger the app's CI workflow first. If a pod waits on a Secret, Step 3 was
   skipped or the secret was never encrypted (`apply.sh --dry-run` reports it).
-- **Tailscale/SSH issues after a wipe**: the script cleans stale Tailscale devices; if SSH hangs,
-  check for duplicate devices in the Tailscale admin console. If "Waiting for SSH on <tailscale-ip>"
+- **Tailscale/SSH issues after a wipe**: the script deletes the devices that earlier servers with this
+  name left, and stops while one of them is still connected ("The tailnet has a connected device with the
+  name ..."): when that is the server you wiped, remove the device in the Tailscale admin console, then run
+  the provisioner again, without `--wipe` and `--confirm-server-name`. If "Waiting for SSH on <tailscale-ip>"
   never returns, the tailnet SSH policy is in `check` mode (browser re-auth per session): change the
   rule's action to `accept` in Access controls; the script detects this and fails fast, and
   `validate-keys.sh` reports it before a wipe.
