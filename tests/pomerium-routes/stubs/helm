@@ -9,11 +9,13 @@
 #                                live pomerium-config; --set image.tag=T the Deployment's image. The
 #                                Secret gets the annotation infra-skills/restart-pending when the
 #                                chart it is called with has it (${STUB_LOG}.pending, see stubs/kubectl)
+#   helm upgrade ... --values /dev/fd/N  is kept in ${STUB_LOG}.credentials and nowhere else
 #   ... --dry-run=client -o json prints {"manifest": ...} and changes nothing
 # STUB_HELM_FAIL_QUOTING=1: the upgrade fails with an error that quotes the values, as they are and
 # JSON-escaped, as a template error can. STUB_HELM_EXIT: its exit status (1).
 # STUB_FAIL_GET_VALUES=1: `get values` fails; =quoting: it also quotes a value on stderr.
-# STUB_FAIL_HELM: the call that fails: list-json, dry-run, manifest; =<call>-garbage: it prints no JSON
+# STUB_FAIL_HELM: the call that fails: list-release (provision::read_helm_release asks for the states by
+# name), list-json (the comparison's), dry-run, manifest; =<call>-garbage: it prints no JSON
 # or YAML and exits with 0.
 # STUB_WAIT_AT=helm: the upgrade says it waits (${STUB_LOG}.waiting) until ${STUB_LOG}.go exists.
 set -uo pipefail
@@ -28,7 +30,8 @@ injected() {
 }
 case "${1:-}" in
   list)
-    [[ "$args" == *" -o json "* ]] && injected list-json
+    if [[ "$args" == *" --deployed "* ]]; then injected list-release
+    elif [[ "$args" == *" -o json "* ]]; then injected list-json; fi
     [[ "$args" == *" -o json "* && "${STUB_HELM_STATUS:-}" == none ]] && { echo '[]'; exit 0; }
     if [[ "$args" == *" -o json "* ]]; then printf '[{"name":"pomerium","status":"%s"}]\n' "${STUB_HELM_STATUS:-deployed}"
     else printf 'NAME\tNAMESPACE\npomerium\tsso\n'; fi
@@ -50,7 +53,8 @@ case "${1:-}" in
     values=""; prev=""; tag=chart-default; have=0; chart_dir=""
     [[ "$args" == *" --dry-run"* ]] && injected dry-run
     for a in "$@"; do
-      if [[ "$prev" == --values ]]; then have=1; values=$(cat "${a/#-//dev/stdin}"); fi
+      if [[ "$prev" == --values && "$a" == /dev/fd/* ]]; then cat "$a" > "${STUB_LOG}.credentials"
+      elif [[ "$prev" == --values ]]; then have=1; values=$(cat "${a/#-//dev/stdin}"); fi
       [[ "$prev" == --set && "$a" == image.tag=* ]] && tag="${a#image.tag=}"
       [[ -d "$a/templates" ]] && chart_dir="$a"
       prev="$a"

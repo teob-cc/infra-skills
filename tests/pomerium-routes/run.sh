@@ -719,7 +719,9 @@ no_leak_on_disk() {
 }
 
 IDENTITY_FN="$WORK/provision_pomerium.sh"
-sed -n '/^provision_pomerium() {$/,/^}$/p' "$REPO/tools/k3s/identity.sh" > "$IDENTITY_FN"
+for f in pomerium_secret read_pomerium_secrets upgrade_pomerium upgrade_pomerium_with_secrets provision_pomerium; do
+  sed -n "/^$f() {/,/^}\$/p" "$REPO/tools/k3s/identity.sh"
+done > "$IDENTITY_FN"
 IDENTITY_TRAPS=$(grep '^trap ' "$REPO/tools/k3s/identity.sh" || true)
 [[ -s "$IDENTITY_FN" ]] || { echo "provision_pomerium not found in identity.sh" >&2; exit 1; }
 # case_script <case> <commands>: a script with the environment of the case, run as a process of its
@@ -1023,13 +1025,54 @@ rc=0; STUB_FAIL_GET_VALUES=1 run_script t8-lost || rc=$?
 check "T8 identity, the live routes cannot be read: stops before anything is written" \
   bash -c "[ $rc -ne 0 ] && grep -q 'Cannot read the live routes' '$WORK/t8-lost/output.txt' && ! grep -qE '^helm upgrade|annotate|rollout' '$WORK/t8-lost/kubectl.log'"
 setup_t t8-new none; identity_script t8-new
-rc=0; STUB_NO_SECRET=1 run_script t8-new || rc=$?
+rc=0; STUB_HELM_STATUS=none STUB_NO_SECRET=1 run_script t8-new || rc=$?
 check "T8 identity, first install: the bootstrap routes" \
   bash -c "[ $rc -eq 0 ] && grep -q -- '--set-json config.routes=' '$WORK/t8-new/kubectl.log'"
 setup_t t8-key secret-refs.yaml; variant t8-key 's/:route-b}/:route-missing}/'; identity_script t8-key
 rc=0; run_script t8-key || rc=$?
 check "T8 identity, missing key: stops before the Helm upgrade and any Secret write or restart" \
   bash -c "[ $rc -ne 0 ] && grep -q \"no key 'route-missing'\" '$WORK/t8-key/output.txt' && ! grep -qE '^helm upgrade|annotate|rollout' '$WORK/t8-key/kubectl.log'"
+
+# T9. what provision_pomerium reads before it deploys: a failed read is no answer
+# stopped <case> <rc> <what> <text>: failed, said so, and changed nothing
+stopped() {
+  check "$3: stops, nothing applied" bash -c "[ $2 -ne 0 ] && ! grep -q AFTER '$WORK/$1/output.txt' && ! grep -qE '^helm upgrade|annotate|rollout|applied' '$WORK/$1/kubectl.log'"
+  check "$3: names the object" grep -qF "$4" "$WORK/$1/output.txt"
+}
+credentials() { jq -r '.config | "\(.idpClientSecret) \(.cookieSecret) \(.sharedSecret)"' "$WORK/$1/kubectl.log.credentials" 2>/dev/null; }
+for how in timeout forbidden; do
+  setup_t "t9-$how" secret-refs.yaml; identity_script "t9-$how"
+  rc=0; STUB_POMERIUM_SECRETS=$how run_script "t9-$how" || rc=$?
+  stopped "t9-$how" "$rc" "T9 pomerium-secrets, $how" "Secret sso/pomerium-secrets"
+  setup_t "t9-crd-$how" secret-refs.yaml; identity_script "t9-crd-$how"
+  rc=0; STUB_CRD=$how run_script "t9-crd-$how" || rc=$?
+  stopped "t9-crd-$how" "$rc" "T9 the Middleware CRD, $how" "CRD middlewares.traefik.io"
+done
+for how in list-release list-release-garbage; do
+  setup_t "t9-$how" none; identity_script "t9-$how"; cp "$LIVE_VALUES" "$WORK/t9-$how/kubectl.log.helm-values"
+  rc=0; STUB_FAIL_HELM=$how STUB_NO_SECRET=1 run_script "t9-$how" || rc=$?
+  stopped "t9-$how" "$rc" "T9 no Secret, no routes file, helm list fails ($how)" "Could not read the Helm releases in sso"
+done
+setup_t t9-rel none; identity_script t9-rel; cp "$LIVE_VALUES" "$WORK/t9-rel/kubectl.log.helm-values"
+rc=0; STUB_NO_SECRET=1 run_script t9-rel || rc=$?
+check "T9 no Secret, no routes file, but a release: keeps the routes of the release, no bootstrap routes" \
+  bash -c "[ $rc -eq 0 ] && ! grep -q 'config.routes=' '$WORK/t9-rel/kubectl.log' && [ \"\$(yq -r '.routes[0].set_request_headers.X-A' '$WORK/t9-rel/kubectl.log.secret')\" = '$A_VAL' ]"
+setup_t t9-nocrd secret-refs.yaml; identity_script t9-nocrd
+rc=0; STUB_CRD=absent run_script t9-nocrd || rc=$?
+check "T9 the Middleware CRD is not there: deploys without the Middleware" \
+  bash -c "[ $rc -eq 0 ] && grep -q 'middleware.create=false' '$WORK/t9-nocrd/kubectl.log'"
+check "T9 pomerium-secrets is not there: two new values, and the client secret of Dex" \
+  bash -c '[[ "$1" =~ ^dummy-dex\ ([^ ]{44})\ ([^ ]{44})$ && "${BASH_REMATCH[1]}" != "${BASH_REMATCH[2]}" ]]' _ "$(credentials t9-nocrd)"
+setup_t t9-x secret-refs.yaml; identity_script t9-x
+sed 's/^ *provision_pomerium$/DEX_CLIENT_SECRET_POMERIUM=DUMMY-UCE-ROUTE-DEX; set -x; provision_pomerium/' "$WORK/t9-x/script.sh" > "$WORK/t9-x/x.sh"
+mv "$WORK/t9-x/x.sh" "$WORK/t9-x/script.sh"
+rc=0; STUB_POMERIUM_SECRETS=present run_script t9-x || rc=$?
+check "T9 pomerium-secrets is there, set -x: deploys with its values, with the Middleware" \
+  bash -c '[[ "$1" == "0 DUMMY-UCE-ROUTE-DEX DUMMY-UCE-ROUTE-COOKIE DUMMY-UCE-ROUTE-SHARED" ]] && grep -q "^+" "$2" && ! grep -q middleware.create=false "$3"' \
+  _ "$rc $(credentials t9-x)" "$WORK/t9-x/output.txt" "$WORK/t9-x/kubectl.log"
+check "T9 set -x: none of them in the trace" no_leak "$WORK/t9-x/output.txt"
+check "T9 set -x: none of them in an argument" no_leak "$WORK/t9-x/kubectl.log" "$WORK/t9-x/argv.log"
+check "T9 set -x: none of them left on disk" no_leak_on_disk t9-x
 
 # ===== U. the review of dd77dc7 (INFRA-263 comment 21762) ===========================================
 WRITES='applied secret|annotate|rollout|^helm upgrade pomerium|^helm upgrade --install'
@@ -1337,6 +1380,29 @@ v2_new() { # <case> <what> <VAR=value>
 v2_new v2-norel "no release" STUB_HELM_STATUS=none
 v2_new v2-nosecret "no live Secret" STUB_NO_SECRET=1
 v2_new v2-nodeploy "no Deployment" STUB_NO_DEPLOY=1
+
+# --- V2b. apply-pomerium-routes.sh: a failed lookup of Pomerium itself is not "not installed" (INFRA-315) ---
+setup_t v2b secret-refs.yaml
+# v2b <what> <VAR=value> <message>: stops before any upgrade, also with --force, with that message only
+v2b() {
+  local force rc
+  for force in "" --force; do
+    fresh_log v2b; rc=0
+    ( export "${2?}"; apply_routes v2b $force ) || rc=$?
+    check "V2b $1${force:+, $force}: stops, upgrades nothing" bash -c "[ $rc -ne 0 ] && ! grep -qE '^helm upgrade|rollout|applied' '$WORK/v2b/kubectl.log'"
+    check "V2b $1${force:+, $force}: says '$3'" says v2b "$3"
+  done
+  if [[ "$3" == "Could not read"* ]]; then
+    check "V2b $1: not reported as missing" bash -c "! grep -qE 'is not installed in|not found in namespace' '$WORK/v2b/output.txt'"
+  fi
+}
+v2b "the Deployment cannot be read" STUB_FAIL_GET_DEPLOY=1 "Could not read Deployment sso/pomerium-proxy"
+v2b "helm list fails" STUB_FAIL_HELM=list-release "Could not read the Helm releases in sso"
+v2b "helm list gives no JSON" STUB_FAIL_HELM=list-release-garbage "Could not read the Helm releases in sso"
+v2b "no Deployment" STUB_NO_DEPLOY=1 "Pomerium is not installed in namespace: sso"
+v2b "no release" STUB_HELM_STATUS=none "release 'pomerium' not found in namespace: sso"
+fresh_log v2b; rc=0; apply_routes v2b || rc=$?
+check "V2b both are there: upgrades" bash -c "[ $rc -eq 0 ] && grep -q '^helm upgrade pomerium' '$WORK/v2b/kubectl.log'"
 
 # --- V3. a helper that changes nothing, while a restart is owed -------------------------------------------
 v3_same() { run_new "$1" provision::pomerium_routes_add "$NEW" http://new.svc:80; }

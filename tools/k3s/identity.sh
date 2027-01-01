@@ -188,8 +188,10 @@ provision_cert_manager() {
   log "=== Phase 1: cert-manager ==="
   
   # Check if already installed
-  if kubectl get ns "$NAMESPACE_CERT_MANAGER" >/dev/null 2>&1 && \
-     kubectl -n "$NAMESPACE_CERT_MANAGER" get deploy cert-manager >/dev/null 2>&1; then
+  local live_cm live_issuer
+  live_cm=$(provision::read_live "Deployment ${NAMESPACE_CERT_MANAGER}/cert-manager" \
+    -n "$NAMESPACE_CERT_MANAGER" get deploy cert-manager -o name) || exit 1
+  if [[ -n "$live_cm" ]]; then
     info "cert-manager already installed - checking status"
     local running_cm
     running_cm=$(kubectl -n "$NAMESPACE_CERT_MANAGER" get deploy cert-manager \
@@ -200,7 +202,8 @@ provision_cert_manager() {
     fi
 
     # Verify ClusterIssuer exists
-    if kubectl get clusterissuer letsencrypt-prod >/dev/null 2>&1; then
+    live_issuer=$(provision::read_live "ClusterIssuer letsencrypt-prod" get clusterissuer letsencrypt-prod -o name) || exit 1
+    if [[ -n "$live_issuer" ]]; then
       info "✓ cert-manager and ClusterIssuer already configured"
       return 0
     else
@@ -294,11 +297,9 @@ validate_github_oauth_app() {
   log "=== Phase 2: GitHub OAuth Validation ==="
   
   # Check if Dex is already deployed
-  local dex_deployed=false
-  if kubectl get ns "$NAMESPACE_SSO" >/dev/null 2>&1 && \
-     kubectl -n "$NAMESPACE_SSO" get deploy dex >/dev/null 2>&1; then
-    dex_deployed=true
-  fi
+  local dex_deployed=false live_dex
+  live_dex=$(provision::read_live "Deployment ${NAMESPACE_SSO}/dex" -n "$NAMESPACE_SSO" get deploy dex -o name) || exit 1
+  [[ -z "$live_dex" ]] || dex_deployed=true
   
   # Skip validation if Dex already deployed and not forcing update
   if [[ "$dex_deployed" == "true" && "$UPDATE_OAUTH_SECRET" != "true" ]]; then
@@ -335,7 +336,9 @@ validate_github_oauth_app() {
   local github_client_id github_client_secret github_org dex_callback_url
   
   github_client_id=$(provision::yaml_get "$oauth_file" .stringData.githubClientID)
+  provision::xtrace_off
   github_client_secret=$(provision::yaml_get "$oauth_file" .stringData.githubClientSecret)
+  provision::xtrace_restore
   github_org=$(provision::yaml_get "$oauth_file" .stringData.githubOrg)
   
   if [[ -n "$DEX_HOST" ]]; then
@@ -345,7 +348,7 @@ validate_github_oauth_app() {
   fi
   
   # Validate credentials are present
-  if [[ -z "$github_client_id" || -z "$github_client_secret" || -z "$github_org" ]]; then
+  if [[ -z "$github_client_id" || -z "$github_org" ]] || ! provision::is_set github_client_secret; then
     err "GitHub OAuth App credentials incomplete"
     err ""
     err "1. Create OAuth App at:"
@@ -412,10 +415,12 @@ provision_dex() {
   local github_client_id github_client_secret github_org
   
   github_client_id=$(provision::yaml_get "$oauth_file" .stringData.githubClientID)
+  provision::xtrace_off
   github_client_secret=$(provision::yaml_get "$oauth_file" .stringData.githubClientSecret)
+  provision::xtrace_restore
   github_org=$(provision::yaml_get "$oauth_file" .stringData.githubOrg)
   
-  if [[ -z "$github_client_id" || -z "$github_client_secret" || -z "$github_org" ]]; then
+  if [[ -z "$github_client_id" || -z "$github_org" ]] || ! provision::is_set github_client_secret; then
     err "GitHub OAuth credentials incomplete. Cannot provision Dex."
     return 1
   fi
@@ -423,8 +428,12 @@ provision_dex() {
   # Dex issuer URL
   local dex_issuer="https://${DEX_HOST}"
   
-  # Check if Dex is already installed to avoid overwriting client configurations
-  if helm list -n "$NAMESPACE_SSO" 2>/dev/null | grep -q "^dex"; then
+  # Check if Dex is already installed to avoid overwriting client configurations: an upgrade with the
+  # chart's values would drop every registered client, so a failed answer must not pass for "no".
+  local live_release
+  live_release=$(provision::read_helm_release "$NAMESPACE_SSO" dex) || exit 1
+  if [[ -n "$live_release" ]]; then
+    [[ "$live_release" == deployed ]] || warn "The Helm release dex has the status '${live_release}'"
     info "Dex already installed - skipping reinstallation to preserve client configurations"
     info "  Note: Client registrations via provision::dex_register_client are preserved"
     info "  Note: To force Dex reinstallation, run: helm uninstall -n $NAMESPACE_SSO dex"
@@ -451,13 +460,14 @@ provision_dex() {
   # shellcheck disable=SC2086
   extra_orgs_json=$(printf '%s\n' ${DEX_GITHUB_EXTRA_ORGS:-} | jq -R . | jq -sc 'map(select(length > 0))')
 
-  # Deploy Dex using Helm
-  helm upgrade --install dex "$(provision::chart_path dex)" \
+  # Deploy Dex using Helm. The client secret of the GitHub OAuth App goes in on stdin.
+  provision::xtrace_off
+  printf '%s' "$github_client_secret" | jq -Rs '{config: {github: {clientSecret: .}}}' | helm upgrade --install dex "$(provision::chart_path dex)" \
     --namespace "$NAMESPACE_SSO" \
     --create-namespace \
     --set config.issuer="${dex_issuer}" \
     --set config.github.clientID="${github_client_id}" \
-    --set config.github.clientSecret="${github_client_secret}" \
+    --values - \
     --set config.github.org="${github_org}" \
     --set-json config.github.extraOrgs="${extra_orgs_json}" \
     --set ingress.enabled=true \
@@ -465,6 +475,7 @@ provision_dex() {
     --set ingress.className="${INGRESS_CLASS}" \
     --set ingress.clusterIssuer="${CLUSTER_ISSUER}" \
     --wait --timeout=3m
+  provision::xtrace_restore
   
   # Verify Dex is running
   if kubectl -n "$NAMESPACE_SSO" get pods -l app.kubernetes.io/name=dex -o jsonpath='{.items[0].status.phase}' 2>/dev/null | grep -q "Running"; then
@@ -479,6 +490,7 @@ provision_dex() {
   info "  Static clients will be registered by service provisioning scripts"
 }
 
+# Sets DEX_CLIENT_SECRET_POMERIUM; the caller keeps xtrace off.
 register_pomerium_dex_client() {
   log "=== Phase 4: Dex Client for Pomerium ==="
   
@@ -509,14 +521,10 @@ register_pomerium_dex_client() {
 }
 
 ensure_traefik_crds() {
-	# Ensure Traefik Middleware CRDs are installed.
+	# Install the Traefik Middleware CRDs.
 	# We now standardize on the traefik.io API group and no longer
 	# support the legacy traefik.containo.us CRDs.
-	if kubectl get crd middlewares.traefik.io >/dev/null 2>&1; then
-		info "Traefik Middleware CRD already present (traefik.io)"
-		return 0
-	fi
-
+	# The caller has found that they are missing: applied over existing ones, they could be older.
 	warn "Traefik Middleware CRD (traefik.io) not found. Attempting to install..."
 	# Best-effort apply of official Traefik CRDs (v2). Version pinned to a stable series.
 	# If your Traefik version differs, adjust TRAEFIK_VERSION env var (e.g., 2.10, 2.11).
@@ -532,6 +540,44 @@ ensure_traefik_crds() {
 	warn "Failed to install Traefik CRDs (traefik.io) automatically. You can install them manually from:"
 	warn "  $CRD_URL"
 	return 1
+}
+
+# One value of Secret pomerium-secrets, a new one when the API server says that there is none. A failed
+# read stops here: new values end every session, and Pomerium's services no longer trust each other.
+pomerium_secret() { # KEY
+  local b64 value
+  b64=$(provision::read_live "Secret ${NAMESPACE_SSO}/pomerium-secrets" -n "$NAMESPACE_SSO" \
+    get secret pomerium-secrets -o jsonpath="{.data.$1}") || return 1
+  if [[ -n "$b64" ]]; then
+    value=$(printf '%s' "$b64" | base64 -d 2>/dev/null) && [[ -n "$value" ]] || {
+      err "Secret ${NAMESPACE_SSO}/pomerium-secrets: $1 is not valid base64, or empty - Pomerium not deployed"
+      return 1
+    }
+  else
+    value=$(openssl rand -base64 32 | tr -d '\n') && [[ ${#value} -ge 40 ]] || {
+      err "Could not generate $1 for Pomerium"
+      return 1
+    }
+  fi
+  printf '%s' "$value"
+}
+# Sets POMERIUM_SHARED_SECRET and POMERIUM_COOKIE_SECRET; the caller keeps xtrace off.
+read_pomerium_secrets() {
+  POMERIUM_SHARED_SECRET=$(pomerium_secret sharedSecret) && POMERIUM_COOKIE_SECRET=$(pomerium_secret cookieSecret)
+}
+# provision::pomerium_upgrade with Pomerium's credentials as Helm values in a file without a name
+# (written to 5, read from 6), so that they are in no argument and no trace.
+# Usage: upgrade_pomerium MODE SOURCE NAMESPACE_SSO HELM_UPGRADE_ARG...
+upgrade_pomerium() {
+  provision::without_xtrace provision::_guarded provision::_with_private_file b upgrade_pomerium_with_secrets "$@"
+}
+upgrade_pomerium_with_secrets() {
+  printf '%s\0' "$DEX_CLIENT_SECRET_POMERIUM" "$POMERIUM_COOKIE_SECRET" "$POMERIUM_SHARED_SECRET" |
+    jq -Rs 'split("\u0000") | {config: {idpClientSecret: .[0], cookieSecret: .[1], sharedSecret: .[2]}}' >&5 || {
+    err "Could not write Pomerium's credentials for Helm - nothing applied"
+    return 1
+  }
+  provision::pomerium_upgrade "$@" --values /dev/fd/6
 }
 
 provision_pomerium() {
@@ -554,44 +600,38 @@ provision_pomerium() {
     return 1
   fi
 
-  if [[ -z "${DEX_CLIENT_SECRET_POMERIUM:-}" ]]; then
+  if ! provision::is_set DEX_CLIENT_SECRET_POMERIUM; then
     err "Dex client secret for Pomerium not available."
     return 1
   fi
 
-  local shared_secret cookie_secret
-
-  if kubectl -n "$NAMESPACE_SSO" get secret pomerium-secrets >/dev/null 2>&1; then
-    shared_secret=$(kubectl -n "$NAMESPACE_SSO" get secret pomerium-secrets -o jsonpath='{.data.sharedSecret}' 2>/dev/null | base64 -d 2>/dev/null || true)
-    cookie_secret=$(kubectl -n "$NAMESPACE_SSO" get secret pomerium-secrets -o jsonpath='{.data.cookieSecret}' 2>/dev/null | base64 -d 2>/dev/null || true)
-  fi
-
-  if [[ -z "$shared_secret" ]]; then
-    shared_secret=$(openssl rand -base64 32 | tr -d '\n')
-  fi
-
-  if [[ -z "$cookie_secret" ]]; then
-    cookie_secret=$(openssl rand -base64 32 | tr -d '\n')
-  fi
+  # Everything that decides what Helm gets is read first; a failed read stops before a change.
+  local live_crd live_release
+  provision::without_xtrace read_pomerium_secrets || return 1
+  live_crd=$(provision::read_live "CRD middlewares.traefik.io" get crd middlewares.traefik.io -o name) || return 1
+  live_release=$(provision::read_helm_release "$NAMESPACE_SSO" pomerium) || return 1
 
   info "Installing Pomerium via Helm chart..."
 
-  # Ensure Traefik Middleware CRDs exist (try to install if missing)
-  ensure_traefik_crds || true
-
- 	# Check if Traefik Middleware CRD exists (we only support traefik.io now)
- 	local create_middleware=true
- 	if ! kubectl get crd middlewares.traefik.io >/dev/null 2>&1; then
- 		warn "Traefik Middleware CRD (traefik.io) not found. Will skip middleware creation."
- 		create_middleware=false
- 	fi
+  # Install the Traefik Middleware CRDs when they are missing (we only support traefik.io now).
+  # middleware.create=false removes the Middleware of an earlier run, so a failed read does not lead to it.
+  local create_middleware=true
+  if [[ -z "$live_crd" ]]; then
+    ensure_traefik_crds || true
+    live_crd=$(provision::read_live "CRD middlewares.traefik.io" get crd middlewares.traefik.io -o name) || return 1
+    if [[ -z "$live_crd" ]]; then
+      warn "Traefik Middleware CRD (traefik.io) not found. Will skip middleware creation."
+      create_middleware=false
+    fi
+  fi
 
  	# Deploy Pomerium using Helm
  	local middleware_override_arg=()
 
   # Route management now lives in sso/pomerium-config secret.
   # If an environment-specific routes file exists, always load it via Helm values.
-  # If no routes file and the secret does not exist, bootstrap minimal identity routes.
+  # Without a routes file, the live routes stay. The minimal identity routes are for an environment
+  # that has neither the secret nor a Helm release.
   #
   # Note: To update routes after initial provisioning, use:
   #   tools/k3s/apply-pomerium-routes.sh <env-name>
@@ -607,6 +647,9 @@ provision_pomerium() {
     # Not "absent": the bootstrap routes would replace the live ones.
     err "Cannot read secret ${NAMESPACE_SSO}/pomerium-config - Pomerium not deployed"
     return 1
+  elif [[ -z "$config_secret" && -n "$live_release" ]]; then
+    warn "Secret ${NAMESPACE_SSO}/pomerium-config is missing, and there is no ${env_routes_file} - keeping the routes of the Helm release (status: ${live_release})"
+    routes_source=release
   elif [[ -z "$config_secret" ]]; then
     info "pomerium-config not found and no env routes file - bootstrapping default identity routes"
     routes_values_arg+=(--set-json 'config.routes=[{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","prefix":"/protected","preserve_host_header":true,"pass_identity_headers":true,"allow_any_authenticated_user":true},{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","prefix":"/public","preserve_host_header":true,"allow_public_unauthenticated_access":true,"pass_identity_headers":true},{"from":"https://'"${IDENTITY_HOST}"'","to":"http://identity-app.sso.svc.cluster.local","preserve_host_header":true,"allow_public_unauthenticated_access":true,"pass_identity_headers":true}]')
@@ -629,9 +672,6 @@ provision_pomerium() {
     --create-namespace
     --set config.authenticateServiceUrl="https://${AUTH_HOST}" \
     --set config.idpProviderUrl="https://${DEX_HOST}"
-    --set config.idpClientSecret="${DEX_CLIENT_SECRET_POMERIUM}"
-    --set config.cookieSecret="${cookie_secret}"
-    --set config.sharedSecret="${shared_secret}"
   )
   if (( ${#routes_values_arg[@]} > 0 )); then
     helm_args+=("${routes_values_arg[@]}")
@@ -647,7 +687,7 @@ provision_pomerium() {
   if (( ${#middleware_override_arg[@]} > 0 )); then
     helm_args+=("${middleware_override_arg[@]}")
   fi
-  if ! provision::pomerium_upgrade always "$routes_source" "$NAMESPACE_SSO" "${helm_args[@]}"; then
+  if ! upgrade_pomerium always "$routes_source" "$NAMESPACE_SSO" "${helm_args[@]}"; then
     err "The Pomerium upgrade failed or was not started (see above) - Pomerium not restarted"
     return 1
   fi
@@ -1226,7 +1266,7 @@ if [[ "$SKIP_DEX" != "true" ]]; then
   provision_dex
 
   if [[ "$SKIP_POMERIUM" != "true" ]]; then
-    register_pomerium_dex_client
+    provision::without_xtrace register_pomerium_dex_client
     provision_pomerium
     provision_identity_app
   else
