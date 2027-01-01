@@ -965,7 +965,7 @@ kubeconfigs() { # the real fetch_kubeconfig of both provisioners
 # done anything, and comes back later).
 # $g/comes-in: devices that are in the tailnet from the start of the postinstall on. $g/dies-at: "<n> <pattern>"; the run
 # gets a signal at the n-th command over SSH that matches, once server 4711 is finished. $g/dies-waiting: it gets one when
-# it starts to wait for the reboot.
+# it starts to wait for the reboot. $g/ctrl-c: "<n> <pattern>"; Ctrl-C at the n-th command over SSH or message that matches.
 # A login adds the line $g/joins to the devices, seen only after $g/late
 # questions; without that file it fails.
 functions "$CLOUD" "tailscale::[a-z_]+|wait_for_ssh|wait_for_ssh_user|cleanup_known_hosts" > "$WORK/cloud-functions.sh"
@@ -981,7 +981,15 @@ for f in cloud bm; do
   check "$f: the steps of Tailscale, the k3s config and UFW are cut out (sanity)" bash -c 'bash -n "$1" && [[ "$(sed -nE "s/^ *mark_step \"([0-9]+b?)-.*/\1/p" "$1" | tr "\n" " ")" == "11 12 12b 13 15 " ]]' _ "$WORK/steps-$f.sh"
 done
 cat > "$WORK/tailnet-ssh.sh" <<'FAR'
+# Ctrl-C reaches every process of the run's group, as in a terminal. own_group gave the run a group of its own.
+ctrl_c() { # <command or message>
+  local at
+  [[ -e "$G/ctrl-c" ]] && at="$(cat "$G/ctrl-c")" && grep -qE -- "${at#* }" <<<"$1" || return 0
+  [[ "$at" == "1 "* ]] || { echo "$((${at%% *} - 1)) ${at#* }" > "$G/ctrl-c"; return 0; }
+  rm "$G/ctrl-c"; echo SIGNAL >> "$G/calls"; kill -INT 0
+}
 info() {
+  ctrl_c "$1"
   [[ "$1" == "Waiting for system to reboot"* && -e "$G/dies-waiting" ]] || return 0
   rm "$G/dies-waiting"; echo SIGNAL >> "$G/calls"; kill -TERM $$
 }
@@ -1019,6 +1027,7 @@ ssh() {
   for word in "$@"; do case "$word" in root@*|admin@*) user="${word%%@*}" ip="${word#*@}"; break ;; esac; done
   [[ "$command" != *" -s" && "$command" != -s ]] || command=agent
   echo "$user@$ip $(head -1 <<<"$command")" >> "$G/calls"
+  ctrl_c "$command"
   if [[ -e "$G/dies-at" && -e "$G/server/4711/marker" ]] && grep -qE -- "$(cut -d' ' -f2- "$G/dies-at")" <<<"$command"; then
     word="$(cat "$G/dies-at")"; echo "$((${word%% *} - 1)) ${word#* }" > "$G/dies-at"
     [[ "$word" != "1 "* ]] || { rm "$G/dies-at"; echo SIGNAL >> "$G/calls"; kill -TERM $$; return 255; }
@@ -1124,10 +1133,12 @@ tailscale::api() {
   esac
 }
 API
+# A process group of its own, in which SIGINT does what it does for a script in a terminal: a background child ignores it.
+own_group() { perl -e 'setpgrp(0, 0); $SIG{INT} = "DEFAULT"; exec @ARGV' "$@"; } # <command...>
 rerun() { # <worker mode> [true: with --skip-tailscale]
   rc=0
   # shellcheck disable=SC2034  # read by the text that is sourced
-  out="$(G="$g" WORKER="$1" SKIP="${2:-false}" bash -euo pipefail -c '
+  out="$(G="$g" WORKER="$1" SKIP="${2:-false}" own_group bash -euo pipefail -c '
     source "$1"; source "$2"; source "$3"; source "$4"; source "$6"
     sleep() { echo "$1" >> "$G/slept"; }; ssh-keygen() { :; }; kubectl() { :; }; dbg() { :; }; STEPS="$7"; gen_postinstall() { cat "$STEPS"; }
     ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
@@ -1279,7 +1290,7 @@ reruns() { # <worker mode>
 # Another device has the name of a server that is not logged in. The callers define unfinished() and the addresses.
 there() { grep -q "^$1 " "$g/devices" && ! called "deleted $1"; } # <device>: still in the tailnet, and no attempt to delete it
 slept() { awk '{ n += $1 } END { print n + 0 }' "$g/slept" 2>/dev/null || echo 0; }
-refused() { [[ "$rc" == 1 ]] && stops "$1" && contains "$out" "The postinstall did not start" && left_alone && [[ ! -e "$g/server/4711/postinstall.sh" && "$out" == *"run the provisioner again, without --wipe and --confirm-server-name"* ]]; }
+refused() { [[ "$rc" == 1 ]] && stops "$1" && contains "$out" "The postinstall did not start, and no device was deleted." && left_alone && [[ ! -e "$g/server/4711/postinstall.sh" && "$out" == *"run the provisioner again, without --wipe and --confirm-server-name"* ]]; }
 namesakes() { # <what> <command that runs the provisioner>
   local what="$1, its name is taken" run="$2" taken="connected device with the name fake.example.com already"
   unfinished "d3 100.64.0.8" "d0 $OLD"; server 1000 marker; answers 1000 $OLD; $run
@@ -1299,7 +1310,7 @@ namesakes() { # <what> <command that runs the provisioner>
   check "$what, but the devices cannot be listed: stops, says so" [ "$(refused "The list of tailnet devices cannot be read" && there d0 && echo yes)" = yes ]
   unfinished "d0 $OLD"; : > "$g/keeps-devices"; $run
   check "$what by a server that is gone, whose device cannot be deleted: stops, names it" \
-    [ "$([[ "$rc" == 1 && "$out" == *"d0 (fd7a::1, $OLD)"*"Remove the device in the Tailscale"*"admin console"* ]] && stops "could not be deleted" && ! called minted && [[ ! -e "$g/server/4711/postinstall.sh" ]] && echo yes)" = yes ]
+    [ "$([[ "$rc" == 1 && "$out" == *"d0 (fd7a::1, $OLD)"*"Remove the device in the Tailscale"*"admin console"* ]] && stops "could not be deleted" && lacks "$out" "nothing was changed" && ! called minted && [[ ! -e "$g/server/4711/postinstall.sh" ]] && echo yes)" = yes ]
 }
 # The firewall is off, and the run ends at, or before, the check of the postinstall and the NodePort guard.
 unguarded() { # <what> <command that runs the provisioner>
@@ -1312,7 +1323,41 @@ unguarded() { # <what> <command that runs the provisioner>
   check "$what, the run is broken off while it waits for the reboot: the last lines say so" [ "$(called SIGNAL && [[ "$rc" != 0 ]] && notice_ends && contains "$out" "[warn] NOT FINISHED" && echo yes)" = yes ]
   unfinished; : > "$g/server/4711/cuts-off"; $run
   check "$what, the postinstall turns out to be incomplete after the wait: says so, and does not advise to switch it on by hand" \
-    [ "$(fails_open "The postinstall did not complete" && contains "$out" "Do not switch it on by hand now" && lacks "$out" "ufw --force enable" && echo yes)" = yes ]
+    [ "$(fails_open "The postinstall did not complete" && not_by_hand && echo yes)" = yes ]
+}
+# The run ended with the notice, which says how to switch the firewall on by hand; or that this is not the moment.
+by_hand() { notice_ends && contains "$out" "sudo ufw --force enable" && lacks "$out" "Do not switch it on by hand now"; }
+not_by_hand() { notice_ends && contains "$out" "Do not switch it on by hand now" && lacks "$out" "ufw --force enable"; }
+# Ctrl-C from the start of the postinstall on, or on a server that an earlier run finished, while the firewall is off.
+# The callers define unfinished() and the addresses.
+interrupted() { # <what> <command that runs the provisioner> <what is asked while it looks for the address of a finished server>
+  local what="$1, Ctrl-C" run="$2" off="[warn] NOT FINISHED: the firewall (UFW) of fake.example.com is OFF."
+  broken() { called SIGNAL && [[ "$rc" == 130 && "$out" != *REPORTED* ]] && contains "$out" "$1"; } # <the notice>
+  unfinished; echo "1 /bin/bash /[a-z]+/postinstall[.]sh" > "$g/ctrl-c"; $run
+  check "$what during the postinstall: exit status 130, the firewall is off, not to be switched on by hand" [ "$(broken "$off" && not_by_hand && echo yes)" = yes ]
+  tailnet; server 4711; answers 4711 $PUBLIC; answers 4711 fake.example.com; echo "1 /bin/bash /root/postinstall[.]sh" > "$g/ctrl-c"; $run
+  check "$what during the first postinstall, there is no admin yet: exit status 130, NOT CHECKED, not to be switched on by hand" [ "$(broken "[warn] NOT CHECKED: " && not_by_hand && echo yes)" = yes ]
+  unfinished; echo "1 nodeport-guard-check" > "$g/ctrl-c"; $run
+  check "$what while it asks how the postinstall ended: exit status 130, the firewall is off, not to be switched on by hand" \
+    [ "$(broken "$off" && not_by_hand && [[ -e "$g/server/4711/marker" ]] && echo yes)" = yes ]
+  unfinished; echo "1 ^Waiting for system to reboot" > "$g/ctrl-c"; $run
+  check "$what during the reboot of a server that said that it is complete: exit status 130, the firewall is off, with the steps" [ "$(broken "$off" && by_hand && echo yes)" = yes ]
+  tailnet "d1 $TS"; server 4711 marker; rm "$g/server/4711/ufw"; answers 4711 $PUBLIC; answers 4711 fake.example.com; echo $TS > "$g/server/4711/ts"
+  echo "$3" > "$g/ctrl-c"; $run
+  check "$what on a finished server while it looks for its Tailscale address: exit status 130, the firewall is off, with the steps" \
+    [ "$(broken "$off" && by_hand && ! grep -q "postinstall.sh" "$g/calls" && echo yes)" = yes ]
+}
+cloud_interrupted() { # <worker mode>
+  local TS=100.64.0.1 NEW=100.64.0.2 PUBLIC=192.0.2.10
+  # The device is there, but does not answer: it is asked once before the server is recognised, and again after it.
+  interrupted "cloud, worker $1" "rerun $1" "2 instance-id"
+}
+bm_interrupted() { # <worker mode>
+  local w="$1" TS=100.64.0.1 NEW=100.64.0.2 PUBLIC=192.0.2.10 PHASE
+  for PHASE in "" --run-followup --run-installimage; do interrupted "bare metal, worker $w, ${PHASE:-automatic}" "bm_rerun $w" "1 ^command -v tailscale"; done
+  PHASE=""; unfinished; : > "$g/server/4711/no-root"; echo "1 /bin/bash /tmp/postinstall[.]sh" > "$g/ctrl-c"; NO_DNS=1 bm_rerun "$w"
+  check "bare metal, worker $w, admin only and no DNS, Ctrl-C during the postinstall: the line in /etc/hosts goes once, then the notice, by address" \
+    [ "$(broken "NOT FINISHED" && not_by_hand && [[ "$(grep -c "^here: sudo sed" "$g/calls")" == 1 && "$(tail -1 "$g/calls")" == "admin@$PUBLIC "*"ufw status" ]] && echo yes)" = yes ]
 }
 # The server lost its login after step 11, and logs in anew: nobody has tried that login, so UFW stays off. When that run
 # breaks off, a later run that can log in over Tailscale switches it on; after a run that completed, the operator does.
@@ -1333,7 +1378,8 @@ lost_login() { # <what> <command that runs the provisioner>
   check "$what, the next run of the provisioner checks the login: the firewall is on, and the server forgets the matter" \
     [ "$(kept_devices && walled && [[ -z "$(find "$g/server/4711/steps" -name '.*' -type f)" ]] && echo yes)" = yes ]
   unfinished "d0 $OLD"; : > "$g/breaks-off"; $run
-  check "$what, broken off before the new login: stops (sanity)" stops "The postinstall did not complete"
+  check "$what, broken off before the new login: stops, and the last lines say not to switch the firewall on by hand" \
+    [ "$(fails_open "The postinstall did not complete" && not_by_hand && echo yes)" = yes ]
   $run; check "$what, broken off before the new login: the next run leaves the firewall off too" [ "$(called minted && open && echo yes)" = yes ]
   unfinished "d0 $OLD"; touch "$g/server/4711/ufw" "$g/server/4711/ufw-open"; $run
   check "$what, the firewall is on already: it stays on" [ "$(called minted && walled && lacks "$out" "NOT enabling UFW" && echo yes)" = yes ]
@@ -1394,7 +1440,7 @@ check "bare metal: nothing overwrites EXTERNAL_IP, the public address of env.pro
 bm_rerun() { # <worker mode>; PHASE=--run-followup or --run-installimage: with that option alone; NO_DNS: the name is unknown here
   rc=0
   # shellcheck disable=SC2034  # read by the text that is sourced
-  out="$(G="$g" WORKER="$1" PHASE="${PHASE:-}" NO_DNS="${NO_DNS:-}" bash -euo pipefail -c '
+  out="$(G="$g" WORKER="$1" PHASE="${PHASE:-}" NO_DNS="${NO_DNS:-}" own_group bash -euo pipefail -c '
     source "$1"; source "$2"; source "$3"; source "$4"; STEPS="$5"; gen_postinstall() { cat "$STEPS"; }
     sleep() { echo "$1" >> "$G/slept"; }; dbg() { :; }; ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
     with_deadline() { shift; "$@"; }; kubectl() { :; }; ssh-keygen() { :; }; show_system_info() { :; }; tailscale::configure_device() { :; }
@@ -1511,7 +1557,7 @@ bm_lookup() { # a server is looked up by its name only while one device has it
 free_name() { # provision::tailscale_free_name alone: what the tailnet can answer
   local OLD=100.64.0.9 state list
   free() { rc=0; : > "$g/calls"; rm -f "$g/slept"; out="$(G="$g" bash -euo pipefail -c 'source "$1"; source "$2"; source "$3"; ok() { :; }; info() { :; }; warn() { echo "WARN $*"; }
-    sleep() { echo "$1" >> "$G/slept"; }
+    sleep() { echo "$1" >> "$G/slept"; }; jq() { command jq "$@" && [[ "$1" != -r || ! -e "$G/jq-fails" ]]; }
     provision::tailscale_free_name fake.example.com || exit 1; echo "free:$PROVISION_TAILSCALE_NAME_FREE"' _ "$REPO/tools/provision-common.sh" "$WORK/bm-functions.sh" "$WORK/tailnet-api.sh" 2>&1)" || rc=$?; }
   held() { [[ "$rc" == 1 ]] && contains "$out" "$1" && ! grep -q "^deleted" "$g/calls"; }
   tailnet "d0 $OLD" "d3 100.64.0.8" "d4 100.64.0.7 other.example.com"; free
@@ -1524,21 +1570,42 @@ free_name() { # provision::tailscale_free_name alone: what the tailnet can answe
     check "a name to make free, connectedToControl is $state: nothing is deleted, after 2 minutes" [ "$(held "d0 (fd7a::1, $OLD)" && [[ "$(slept)" == 120 ]] && echo yes)" = yes ]
   done
   for list in "" "no JSON" "{}" "[]" '{"devices":null}' '{"devices":{}}' '{"devices":["d0"]}' '{"message":"no access"}' \
-    '{"devices":[{"hostname":"fake.example.com","connectedToControl":false}]}'; do
+    '{"devices":[{"hostname":"fake.example.com","connectedToControl":false}]}' '{"devices":[{}]}' '{"devices":[{"hostname":null,"id":7}]}' \
+    '{"devices":[{"id":"d5","hostname":"other.example.com"},{"addresses":["100.64.0.9"]}]}' \
+    '{"devices":[{"id":"d 0","hostname":"fake.example.com","connectedToControl":false}]}'; do
     tailnet "d0 $OLD"; printf '%s' "$list" > "$g/list"; free
     check "a name to make free, the answer is '$list': not taken for an empty list" [ "$(held "The list of tailnet devices cannot be read" && echo yes)" = yes ]
   done
+  check "a name to make free, the list cannot be read: the message claims no more than is true" \
+    [ "$(contains "$out" "The postinstall did not start, and no device was deleted." && lacks "$out" "nothing was changed" && echo yes)" = yes ]
+  tailnet "d0 $OLD"; : > "$g/jq-fails"; free
+  check "a name to make free, jq fails after its output: not taken for the list, nothing is deleted" [ "$(held "The list of tailnet devices cannot be read" && echo yes)" = yes ]
+  for list in '[{}]' '[null, 5]' '{}' '"100.64.0.9"' 5 null; do
+    tailnet "d0 $OLD"; printf '{"devices":[{"id":"d0","hostname":"fake.example.com","connectedToControl":false,"addresses":%s}]}' "$list" > "$g/list"; free
+    check "a name to make free, a device that is not connected has the addresses $list: deleted" [ "$([[ "$out" == *"free:true" ]] && called "deleted d0" && echo yes)" = yes ]
+    sed -i.old 's/false/true/' "$g/list"; free
+    check "a name to make free, a connected device has the addresses $list: named, nothing is deleted" [ "$(held "connected device with the name fake.example.com already" && contains "$out" "  d0 (" && echo yes)" = yes ]
+  done
+  tailnet; echo '{"devices":[{"id":"d5"},{"hostname":"other.example.com"}]}' > "$g/list"; free
+  check "a name to make free, a device without a hostname and one with another name and no id: neither stops the run or is deleted" [ "$rc:$out:$(grep -c "^deleted" "$g/calls")" = "0:free:true:0" ]
   tailnet "d0 $OLD"; echo 2 > "$g/no-list"; free
   check "a name to make free, the list cannot be read twice, then it can: goes on" [ "$([[ "$out" == *"free:true" ]] && called "deleted d0" && echo yes)" = yes ]
   tailnet "d0 $OLD"; : > "$g/no-token"; free
   check "a name to make free, no API token: goes on without a question, and the name does not count as free" [ "$rc:$out:$(cat "$g/calls")" = "0:free:false:" ]
+}
+nothing_left() { # <process group>: pgrep could look, and found no process in it
+  local status=0
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] || { echo "no process group to look for: '$1'" >&2; return 1; }
+  pgrep -g "$1" >/dev/null || status=$?
+  [[ $status == 0 || $status == 1 ]] || echo "pgrep could not look for processes: exit status $status" >&2
+  [[ $status == 1 ]]
 }
 # provision::notice_at_exit alone: how a script can end.
 endings() {
   local how want what
   mkdir -p "$WORK/quick"; printf '#!/bin/sh\n[ "$1" != 30 ] || exec /bin/sleep 1\nexec /bin/sleep "$1"\n' > "$WORK/quick/sleep"; chmod +x "$WORK/quick/sleep"
   ending() { # <text of the script after the notice was asked for> [text before it] [what the server answers]
-    rc=0; out="$(PATH="$WORK/quick:$PATH" perl -e 'setpgrp(0, 0); $SIG{INT} = "DEFAULT"; exec @ARGV' bash -euo pipefail -c "source \"\$1\"; far() { ${3:-echo Status: inactive}; }
+    rc=0; out="$(PATH="$WORK/quick:$PATH" own_group bash -euo pipefail -c "source \"\$1\"; far() { ${3:-echo Status: inactive}; }
       ${2:-}
       provision::notice_at_exit fake.example.com '' false far admin@192.0.2.10
       $1" _ "$REPO/tools/provision-common.sh" 2>&1)" || rc=$?
@@ -1567,14 +1634,35 @@ ENDINGS
   for how in "exit 7" "kill -INT \$\$; echo WENT-ON"; do
     # Ctrl-C goes to every process of the group; here the script has one of its own.
     ending "echo GROUP \$\$; $how" "" "kill -INT 0; /bin/sleep 0.3; echo Status: inactive"
-    what="$(pgrep -g "$(sed -n 's/^GROUP //p' <<<"$out")" || true)"
     check "the notice at the end, Ctrl-C while it asks ($how): it comes all the same, and no process is left" \
-      [ "$(notice_ends && contains "$out" "NOT FINISHED" && [[ -z "$what" ]] && echo "$rc")" = "$([[ "$how" == exit* ]] && echo 7 || echo 130)" ]
+      [ "$(notice_ends && contains "$out" "NOT FINISHED" && nothing_left "$(sed -n 's/^GROUP //p' <<<"$out")" && echo "$rc")" = "$([[ "$how" == exit* ]] && echo 7 || echo 130)" ]
+  done
+  perl -e 'setpgrp(0, 0); exec "/bin/sleep", "20"' & what=$!
+  for how in 1 2 3 4 5 6 7 8 9 10; do [[ "$(ps -o command= -p "$what")" != /bin/sleep* ]] || break; /bin/sleep 0.1; done
+  check "the check for processes that are left: finds one, and fails when pgrep does or there is no group (sanity)" \
+    [ "$(! nothing_left "$what" && ! (pgrep() { return 3; }; nothing_left "$what") 2>/dev/null && ! nothing_left "" 2>/dev/null && echo yes)" = yes ]
+  kill "$what"; wait "$what" 2>/dev/null || true
+  for what in "" unknown incomplete complete unguarded older; do
+    for how in "echo Status: inactive" "return 255"; do
+      ending "exit 7" "PROVISION_POSTINSTALL_STATE=$what" "$how"
+      case "$what:$how" in
+        complete:echo*|unguarded:echo*|older:echo*) want=by_hand ;;
+        complete:*|unguarded:*|older:*) want=look ;;
+        *) want=not_by_hand ;;
+      esac
+      look() { notice_ends && contains "$out" "Look on the server: sudo ufw status." && lacks "$out" "Do not switch it on"; }
+      check "the notice at the end, the postinstall is '$what', the server says '$how': $want" [ "$($want && echo "$rc")" = 7 ]
+    done
+  done
+  for how in "complete 255 complete" "older 255 older" "complete 3 incomplete" "complete 4 unguarded" "incomplete 0 complete" ":255 unknown"; do
+    read -r what want how <<<"${how/#:/- }"
+    what="${what#-}"; check "the state '$what', then the server answers $want: $how" [ "$(CODE="$want" PROVISION_POSTINSTALL_STATE="$what" bash -c 'source "$1"; ssh() { return "$CODE"; }; sleep() { :; }
+      provision::require_postinstall h ssh >/dev/null 2>&1; echo "$PROVISION_POSTINSTALL_STATE"' _ "$REPO/tools/provision-common.sh")" = "$how" ]
   done
   SECONDS=0; ending "exit 7" "" "exec /bin/sleep 20"
   check "the notice at the end, the server never answers: NOT CHECKED, and it does not wait for it" [ "$(notice_ends && contains "$out" "NOT CHECKED" && [[ $SECONDS -lt 15 ]] && echo "$rc")" = 7 ]
 }
-parts states "reports bm" "reports cloud" "reports tenant" rest kubeconfigs "reruns false" "reruns true" "bm_reruns false" "bm_reruns true" "bm_namesakes false" "bm_namesakes true" bm_lookup free_name endings
+parts states "reports bm" "reports cloud" "reports tenant" rest kubeconfigs "reruns false" "reruns true" "bm_reruns false" "bm_reruns true" "bm_namesakes false" "bm_namesakes true" "cloud_interrupted false" "cloud_interrupted true" "bm_interrupted false" "bm_interrupted true" bm_lookup free_name endings
 
 # Bare metal: SSH answers, but nobody can log in. That says nothing about the server.
 awk '/^    if \[\[ -z "\$\{ACTIVE_SSH_PORT\}" \]\]; then$/ { held = $0; next }
