@@ -18,9 +18,10 @@
 #   STUB_FAIL_INGRESS_APPLY  `apply -f -` of anything but the Secret (the Ingress)
 # STUB_NO_DEPLOY=1: no Pomerium deployment exists (`get deploy --ignore-not-found` prints nothing).
 # STUB_NO_SECRET=1: there is no pomerium-config until something writes it.
-# STUB_POMERIUM_SECRETS: the Secret pomerium-secrets is there (present), cannot be read (timeout,
-# forbidden) or is not there (the default). STUB_CRD: the same for the CRD middlewares.traefik.io (absent,
-# timeout, forbidden; the default: it is there).
+# STUB_POMERIUM_SECRETS: the Secret pomerium-secrets is there (present), is there without its cookieSecret
+# (incomplete) or with an empty one (empty), cannot be read (timeout, forbidden) or is not there (the
+# default). STUB_CRD: the same for the CRD middlewares.traefik.io (absent, timeout, forbidden; the
+# default: it is there).
 # STUB_WAIT_AT=apply: the apply of the Secret says it waits (${STUB_LOG}.waiting) until ${STUB_LOG}.go
 # exists.
 set -uo pipefail
@@ -40,13 +41,21 @@ unreadable() { # unreadable <how> <object>: the error of a read that failed
 case "$args" in
   *" get secret pomerium-secrets "*)
     unreadable "${STUB_POMERIUM_SECRETS:-}" 'secrets "pomerium-secrets"'
-    if [[ "${STUB_POMERIUM_SECRETS:-}" != present ]]; then
+    if [[ -z "${STUB_POMERIUM_SECRETS:-}" ]]; then
       [[ "$args" == *" --ignore-not-found "* ]] && exit 0
       echo 'Error from server (NotFound): secrets "pomerium-secrets" not found' >&2; exit 1
     fi
+    # Its values are in base64 from the start: no tool gets them as an argument from this stub.
+    shared=$(printf DUMMY-UCE-ROUTE-SHARED | base64) cookie=$(printf DUMMY-UCE-ROUTE-COOKIE | base64)
+    case "$STUB_POMERIUM_SECRETS" in
+      incomplete) data='{"sharedSecret":"'$shared'"}' cookie="" ;;
+      empty) data='{"sharedSecret":"'$shared'","cookieSecret":""}' cookie="" ;;
+      *) data='{"sharedSecret":"'$shared'","cookieSecret":"'$cookie'"}' ;;
+    esac
     case "$args" in
-      *sharedSecret*) printf DUMMY-UCE-ROUTE-SHARED | base64 ;;
-      *cookieSecret*) printf DUMMY-UCE-ROUTE-COOKIE | base64 ;;
+      *" -o json "*) printf '%s\n' '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"pomerium-secrets","namespace":"sso"},"data":'"$data}" ;;
+      *sharedSecret*) printf %s "$shared" ;;
+      *cookieSecret*) printf %s "$cookie" ;;
     esac
     exit 0 ;;
   *" get crd middlewares.traefik.io "*)

@@ -398,7 +398,13 @@ validate_github_oauth_app() {
   # Apply OAuth credentials to cluster
   info "Applying OAuth credentials to cluster..."
   kubectl get ns "$NAMESPACE_SSO" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_SSO"
-  kubectl apply -n "$NAMESPACE_SSO" -f "$oauth_file"
+  # kubectl's message is not shown: it can quote the Secret.
+  local answer rc=0
+  answer=$(kubectl apply -n "$NAMESPACE_SSO" -f "$oauth_file" 2>&1) || rc=$?
+  if [[ $rc != 0 ]]; then
+    provision::without_xtrace provision::_secret_write_error "the Secret of ${oauth_file##*/}" "$NAMESPACE_SSO" "$rc" "$answer"
+    exit 1
+  fi
   info "✓ OAuth credentials applied to namespace: $NAMESPACE_SSO"
   
   return 0
@@ -461,8 +467,9 @@ provision_dex() {
   extra_orgs_json=$(printf '%s\n' ${DEX_GITHUB_EXTRA_ORGS:-} | jq -R . | jq -sc 'map(select(length > 0))')
 
   # Deploy Dex using Helm. The client secret of the GitHub OAuth App goes in on stdin.
+  local rc=0
   provision::xtrace_off
-  printf '%s' "$github_client_secret" | jq -Rs '{config: {github: {clientSecret: .}}}' | helm upgrade --install dex "$(provision::chart_path dex)" \
+  printf '%s' "$github_client_secret" | jq -Rs '{config: {github: {clientSecret: .}}}' | provision::_helm_quiet upgrade --install dex "$(provision::chart_path dex)" \
     --namespace "$NAMESPACE_SSO" \
     --create-namespace \
     --set config.issuer="${dex_issuer}" \
@@ -474,8 +481,12 @@ provision_dex() {
     --set ingress.host="${DEX_HOST}" \
     --set ingress.className="${INGRESS_CLASS}" \
     --set ingress.clusterIssuer="${CLUSTER_ISSUER}" \
-    --wait --timeout=3m
+    --wait --timeout=3m || rc=$?
   provision::xtrace_restore
+  if [[ $rc != 0 ]]; then
+    err "Dex could not be installed (see above)"
+    exit 1
+  fi
   
   # Verify Dex is running
   if kubectl -n "$NAMESPACE_SSO" get pods -l app.kubernetes.io/name=dex -o jsonpath='{.items[0].status.phase}' 2>/dev/null | grep -q "Running"; then
@@ -542,28 +553,24 @@ ensure_traefik_crds() {
 	return 1
 }
 
-# One value of Secret pomerium-secrets, a new one when the API server says that there is none. A failed
-# read stops here: new values end every session, and Pomerium's services no longer trust each other.
-pomerium_secret() { # KEY
-  local b64 value
-  b64=$(provision::read_live "Secret ${NAMESPACE_SSO}/pomerium-secrets" -n "$NAMESPACE_SSO" \
-    get secret pomerium-secrets -o jsonpath="{.data.$1}") || return 1
-  if [[ -n "$b64" ]]; then
-    value=$(printf '%s' "$b64" | base64 -d 2>/dev/null) && [[ -n "$value" ]] || {
-      err "Secret ${NAMESPACE_SSO}/pomerium-secrets: $1 is not valid base64, or empty - Pomerium not deployed"
-      return 1
-    }
-  else
-    value=$(openssl rand -base64 32 | tr -d '\n') && [[ ${#value} -ge 40 ]] || {
-      err "Could not generate $1 for Pomerium"
-      return 1
-    }
-  fi
-  printf '%s' "$value"
-}
-# Sets POMERIUM_SHARED_SECRET and POMERIUM_COOKIE_SECRET; the caller keeps xtrace off.
+# Sets POMERIUM_SHARED_SECRET and POMERIUM_COOKIE_SECRET: those of Secret pomerium-secrets, new ones
+# only when the API server says that there is no such Secret. A failed read, or a Secret without one of
+# them, stops here: new values end every session, and Pomerium's services no longer trust each other.
+# The caller keeps xtrace off.
 read_pomerium_secrets() {
-  POMERIUM_SHARED_SECRET=$(pomerium_secret sharedSecret) && POMERIUM_COOKIE_SECRET=$(pomerium_secret cookieSecret)
+  local live
+  live=$(provision::_read_secret "$NAMESPACE_SSO" pomerium-secrets sharedSecret cookieSecret) || return 1
+  if [[ -n "$live" ]]; then
+    POMERIUM_SHARED_SECRET=$(printf '%s' "$live" | jq -j .sharedSecret) &&
+      POMERIUM_COOKIE_SECRET=$(printf '%s' "$live" | jq -j .cookieSecret)
+    return
+  fi
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+  POMERIUM_SHARED_SECRET=$(openssl rand -base64 32 | tr -d '\n') && [[ ${#POMERIUM_SHARED_SECRET} -ge 40 ]] &&
+    POMERIUM_COOKIE_SECRET=$(openssl rand -base64 32 | tr -d '\n') && [[ ${#POMERIUM_COOKIE_SECRET} -ge 40 ]] || {
+    err "Could not generate new secrets for Pomerium"
+    return 1
+  }
 }
 # provision::pomerium_upgrade with Pomerium's credentials as Helm values in a file without a name
 # (written to 5, read from 6), so that they are in no argument and no trace.
@@ -1752,6 +1759,12 @@ validate_deployment() {
       info "Components became ready within the grace period. Re-checking..."
       # Re-run lightweight checks for user-friendly output
       quick_checks || true
+      # The pods alone do not say it: after a failed rollout the old ones still answer.
+      if [[ "$SKIP_DEX" != "true" ]] && ! provision::deployment_ready "$NAMESPACE_SSO" dex 60s; then
+        provision::warn_dex_not_ready "$NAMESPACE_SSO"
+        warn "  Validation failed: the rollout of Dex has not finished"
+        return 1
+      fi
       # Also re-validate protected route redirect
       if ! check_protected_redirect; then
         warn "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

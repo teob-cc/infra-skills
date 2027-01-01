@@ -1074,6 +1074,40 @@ check "T9 set -x: none of them in the trace" no_leak "$WORK/t9-x/output.txt"
 check "T9 set -x: none of them in an argument" no_leak "$WORK/t9-x/kubectl.log" "$WORK/t9-x/argv.log"
 check "T9 set -x: none of them left on disk" no_leak_on_disk t9-x
 
+for how in incomplete empty; do
+  setup_t "t9-$how" secret-refs.yaml; identity_script "t9-$how"
+  rc=0; STUB_POMERIUM_SECRETS=$how run_script "t9-$how" || rc=$?
+  stopped "t9-$how" "$rc" "T9 pomerium-secrets, cookieSecret $how" "Secret sso/pomerium-secrets is there, but has no usable value for: cookieSecret"
+  check "T9 pomerium-secrets, cookieSecret $how: no value shown" no_leak "$WORK/t9-$how/output.txt"
+done
+# The live credentials win over others in a routes file and in the release's own values, as --set did.
+OTHER='{"sharedSecret": "DUMMY-UCE-ROUTE-OLD-Secret", "cookieSecret": "DUMMY-UCE-ROUTE-OLD-Secret", "idpClientSecret": "DUMMY-UCE-ROUTE-OLD-Secret"}'
+LIVE="dummy-dex DUMMY-UCE-ROUTE-COOKIE DUMMY-UCE-ROUTE-SHARED"
+with_credentials() { # <case>: the routes file gets them too
+  C=$OTHER yq -i '.config = (env(C) | . style="") * (.config // {})' "$(routes_file "$1")"
+}
+setup_t t9-file secret-refs.yaml; with_credentials t9-file; identity_script t9-file
+rc=0; STUB_POMERIUM_SECRETS=present run_script t9-file || rc=$?
+check "T9 identity, credentials in the routes file: the live ones win" [ "$rc $(credentials t9-file)" = "0 $LIVE" ]
+check "T9 identity, credentials in the routes file: says that they are left out" grep -qF "Credentials do not belong in a routes file" "$WORK/t9-file/output.txt"
+check "T9 identity, credentials in the routes file: none in the output" no_leak "$WORK/t9-file/output.txt"
+check "T9 identity, credentials in the routes file: none in an argument" no_leak "$WORK/t9-file/kubectl.log" "$WORK/t9-file/argv.log"
+setup_t t9-own none; identity_script t9-own
+C=$OTHER jq '.config += (env.C | fromjson)' "$LIVE_VALUES" > "$WORK/t9-own/kubectl.log.helm-values"
+rc=0; STUB_POMERIUM_SECRETS=present run_script t9-own || rc=$?
+check "T9 identity, no routes file, other credentials in the release's values: the live ones win" [ "$rc $(credentials t9-own)" = "0 $LIVE" ]
+setup_t t9-apply secret-refs.yaml; with_credentials t9-apply
+rc=0; apply_routes t9-apply --force || rc=$?
+check "T9 apply, credentials in the routes file: they do not reach the release" [ "$rc $(credentials t9-apply)" = "0 " ]
+check "T9 apply, credentials in the routes file: says that they are left out" grep -qF "Credentials do not belong in a routes file" "$WORK/t9-apply/output.txt"
+# if-changed compares what the upgrade installs: the same arguments in the same order
+setup_t t9-same secret-refs.yaml
+rc=0; apply_routes t9-same || rc=$?
+helm_args() { grep -E '^helm upgrade (--install )?pomerium' "$WORK/t9-same/kubectl.log" | sed 's#/dev/fd/[0-9]*#FD#g' | "$@"; }
+check "T9 apply: the comparison and the upgrade give Helm the same arguments in the same order" \
+  bash -c '[[ "$1" == 0 && -n "$2" && "$2" == "$3" ]]' _ "$rc" \
+  "$(helm_args grep -v -- --dry-run=client)" "$(helm_args sed -n 's/ --dry-run=client -o json//p')"
+
 # ===== U. the review of dd77dc7 (INFRA-263 comment 21762) ===========================================
 WRITES='applied secret|annotate|rollout|^helm upgrade pomerium|^helm upgrade --install'
 untouched() { [[ "$(grep -E "$WRITES" "$WORK/$1/kubectl.log" | grep -cv -- --dry-run)" == 0 ]]; }

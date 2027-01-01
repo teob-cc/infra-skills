@@ -778,6 +778,14 @@ provision::github_app_mint_jwt() {
   printf '%s' "$jwt"
 }
 
+# curl config line for an Authorization header, so that the token is in no argument (see
+# provision::curl_user_cfg):  curl -K <(provision::curl_auth_cfg Bearer "$token") URL
+provision::curl_auth_cfg() {
+  local t="${2//\\/\\\\}"
+  t="${t//\"/\\\"}"
+  printf 'header = "Authorization: %s %s"\n' "$1" "$t"
+}
+
 # Validate credentials: obtain installation token and check org accessibility.
 provision::github_validate_credentials() { provision::without_xtrace provision::_github_validate_credentials "$@"; }
 provision::_github_validate_credentials() {
@@ -807,7 +815,7 @@ provision::_github_validate_credentials() {
 
   local install_token_response install_token
   install_token_response=$(curl -sS -X POST \
-    -H "Authorization: Bearer ${jwt}" \
+    -K <(provision::curl_auth_cfg Bearer "$jwt") \
     -H "Accept: application/vnd.github+json" \
     "${api_url}/app/installations/${GITHUB_APP_INSTALLATION_ID}/access_tokens")
   install_token=$(printf '%s' "$install_token_response" | jq -r '.token // empty' 2>/dev/null)
@@ -819,7 +827,7 @@ provision::_github_validate_credentials() {
   # Optionally check org accessibility if org specified
   if [[ -n "${GITHUB_ORG:-}" ]]; then
     local org_resp
-    org_resp=$(curl -sS -H "Authorization: token ${install_token}" -H "Accept: application/vnd.github+json" "${api_url}/orgs/${GITHUB_ORG}")
+    org_resp=$(curl -sS -K <(provision::curl_auth_cfg token "$install_token") -H "Accept: application/vnd.github+json" "${api_url}/orgs/${GITHUB_ORG}")
     local message
     message=$(printf '%s' "$org_resp" | jq -r '.message // empty' 2>/dev/null)
     if [[ "$message" == "Not Found" || "$message" == "Resource not accessible by integration" ]]; then
@@ -860,7 +868,7 @@ provision::_github_get_installation_token() {
   
   local token_response token
   token_response=$(curl -sS -X POST \
-    -H "Authorization: Bearer ${jwt}" \
+    -K <(provision::curl_auth_cfg Bearer "$jwt") \
     -H "Accept: application/vnd.github+json" \
     "${api_url}/app/installations/${GITHUB_APP_INSTALLATION_ID}/access_tokens")
   
@@ -868,7 +876,8 @@ provision::_github_get_installation_token() {
   
   if [[ -z "$token" || "$token" == "null" ]]; then
     provision::error "Failed to obtain GitHub App installation token"
-    provision::error "Response: ${token_response}"
+    # Not the response as it is: it can hold the token.
+    provision::error "GitHub's message: $(printf '%s' "$token_response" | jq -r '.message // "none"' 2>/dev/null || echo "no readable answer")"
     return 1
   fi
   
@@ -920,21 +929,58 @@ provision::_read_live() {
   printf '%s' "$out"
 }
 
-# The status of a Helm release (deployed, failed, pending-install, ...), empty when Helm answers that
-# there is none. The states are named because `helm list` alone leaves the pending ones out in Helm 3;
-# a release that was uninstalled with its history kept counts as none, as it does for Helm.
-# Usage: provision::read_helm_release NAMESPACE RELEASE
+# The values of KEY... in a Secret, as one JSON object {"<key>": "<value>"}; empty output means the API
+# server answered that there is no such Secret. A Secret that is there without one of the keys, or with
+# an empty or undecodable one, is an error that names the key: a new value beside what runs would not
+# be the one in use. Take a value out with a pipe: printf '%s' "$x" | jq -j '."<key>"'
+# Usage: provision::read_secret NAMESPACE SECRET KEY...
+provision::read_secret() { provision::without_xtrace provision::_read_secret "$@"; }
+provision::_read_secret() {
+  local ns="$1" name="$2" doc bad; shift 2
+  doc=$(provision::_read_live "Secret ${ns}/${name}" -n "$ns" get secret "$name" -o json) || return 1
+  [[ -n "$doc" ]] || return 0
+  bad=$(printf '%s' "$doc" | jq -rs '(if length != 1 or .[0].kind != "Secret" then error("no Secret") else .[0].data // {} end) as $d
+      | [$ARGS.positional[] | select(. as $k | (try ($d[$k] // "" | @base64d) catch "") == "")] | join(", ")' --args "$@" 2>/dev/null) || {
+    provision::error "Could not read Secret ${ns}/${name}: kubectl's answer is not a Secret. Nothing was changed on that guess; re-run."
+    return 1
+  }
+  if [[ -n "$bad" ]]; then
+    provision::error "Secret ${ns}/${name} is there, but has no usable value for: ${bad}"
+    provision::error "A new value would not be the one in use, so none is generated. Put the one in use back (a new one only if there never was one), then re-run:"
+    provision::error "  kubectl -n ${ns} edit secret ${name}"
+    return 1
+  fi
+  printf '%s' "$doc" | jq -c '.data as $d | [$ARGS.positional[] | {key: ., value: ($d[.] | @base64d)}] | from_entries' --args "$@"
+}
+
+# The Helm releases of a namespace (or -A) as a JSON list. `helm list` alone stops at 256 releases and,
+# in Helm 3, leaves out the pending ones, so the states are named and the limit is lifted. An answer
+# that is not a list of releases with a name, namespace, status and chart is a failure, without a word
+# from here: the caller says what it could not find out.
+# Usage: provision::helm_releases -n NAMESPACE | -A
+provision::helm_releases() (
+  set -o pipefail
+  helm list "$@" --deployed --failed --pending --uninstalling --superseded --max 0 -o json </dev/null |
+    jq -cs 'def text: type == "string" and length > 0;
+      if length == 1 and (.[0] | type) == "array"
+        and all(.[0][]; (.name | text) and (.namespace | text) and (.status | text) and (.chart | text))
+      then .[0] else error("helm list gave no list of releases with a name, namespace, status and chart") end'
+)
+
+# The status of a Helm release (deployed, failed, pending-install, ...), or another FIELD of its record
+# (chart); empty when Helm answers that there is none. A release that was uninstalled with its history
+# kept counts as none, as it does for Helm.
+# Usage: provision::read_helm_release NAMESPACE RELEASE [FIELD]
 provision::read_helm_release() {
-  local status
-  if ! status=$(set -o pipefail
-      helm list -n "$1" --deployed --failed --pending --uninstalling --superseded --max 0 -o json </dev/null |
-        jq -rs --arg name "$2" 'if length == 1 and (.[0] | type) == "array" then [.[0][] | select(.name == $name) | .status][0] // ""
-          else error("helm list gave no list") end'); then
+  local value
+  if ! value=$(set -o pipefail
+      provision::helm_releases -n "$1" |
+        jq -r --arg name "$2" --arg field "${3:-status}" '[.[] | select(.name == $name) | .[$field]][:1][]'); then
     provision::error "Could not read the Helm releases in ${1} (Helm's error is above), so this script cannot tell whether ${2} is installed."
     provision::error "Stopping before anything is installed or changed on that guess; re-run when the cluster answers."
     return 1
   fi
-  printf '%s' "$status"
+  printf '%s' "$value"
 }
 
 # --- Dex SSO Client Management ---
@@ -1459,9 +1505,9 @@ provision::_dex_set_github_orgs() {
   for try in 1 2 3 4 5; do
     rc=0; provision::_dex_orgs_attempt "$namespace_sso" "$@" || rc=$?
     [[ "$rc" == 75 ]] || return "$rc"
-    provision::info "ConfigMap 'dex-config' changed in the meantime; reading it again (attempt ${try} of 5)"
+    provision::info "ConfigMap 'dex-config' changed in the meantime, or the write was lost; reading it again (attempt ${try} of 5)"
   done
-  provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' keeps changing; the Dex GitHub orgs were not changed. Re-run"
+  provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' keeps changing, or does not keep what is written: the Dex GitHub orgs may not be as asked, and Dex may run an older configuration. Find out what writes it, then re-run"
   return 1
 }
 
@@ -1475,8 +1521,8 @@ provision::_dex_config_without_orgs() {
 }
 
 # One attempt of provision::dex_set_github_orgs. Returns 75 when something else changed the ConfigMap
-# between the read and the write. The configuration holds every client secret, so it stays in variables
-# and pipes, and kubectl's message about a failed write is not shown.
+# between the read and the end, or the write was lost. The configuration holds every client secret, so it
+# stays in variables and pipes, and kubectl's message about a failed write is not shown.
 provision::_dex_orgs_attempt() { # NAMESPACE_SSO ORG...
   local namespace_sso="$1" config_map version want have new_config others others_new have_new loaded doc answer hash rc
   local dex_started=false # set by _dex_load
@@ -1530,8 +1576,27 @@ provision::_dex_orgs_attempt() { # NAMESPACE_SSO ORG...
     provision::error "  The change may have been made all the same. Re-run: that checks the orgs and restarts Dex when it has to"
     return 1
   }
-  hash=$(printf '%s\n' "$doc" | provision::_dex_config_hash) && provision::_dex_load "$namespace_sso" "$hash" "$loaded" || return 1
-  provision::info "✓ Dex GitHub connector orgs now: $*"
+  # The live object counts, not the intended one: a write can be lost, and something else can restore the
+  # old configuration before or while Dex restarts. Then this starts again from what is there now.
+  hash=$(printf '%s\n' "$doc" | provision::_dex_config_hash) || return 1
+  provision::_dex_orgs_written "$namespace_sso" "$hash" || return
+  provision::_dex_load "$namespace_sso" "$hash" "$loaded" || return 1
+  provision::_dex_orgs_written "$namespace_sso" "$hash" || return
+  if [[ "$dex_started" == true || "$loaded" == "$hash" || "$loaded" == no-deployment ]]; then
+    provision::info "✓ Dex GitHub connector orgs now: $*"
+  else
+    provision::warn "The Dex GitHub orgs are written ($*), but Dex is not known to run them yet"
+  fi
+}
+# Whether the live Dex configuration is the one with this hash. Returns 75 when it is another one, 1
+# when that could not be found out.
+provision::_dex_orgs_written() { # NAMESPACE_SSO HASH
+  local now
+  now=$(provision::_dex_config_now_hash "$1") || {
+    provision::error "Could not check that the Dex GitHub orgs were written; re-run"
+    return 1
+  }
+  [[ "$now" == "$2" ]] || return 75
 }
 
 # --- ArgoCD credential for the Helm charts in Harbor ---------------------------
@@ -1548,22 +1613,26 @@ provision::curl_user_cfg() {
 # repo-harbor-charts (type helm, OCI) with the pull-only robot that harbor.sh keeps in
 # <harbor-ns>/harbor-node-pull. Called by harbor.sh and argocd.sh; idempotent.
 # Usage: provision::argocd_harbor_charts_repo HARBOR_HOST [ARGOCD_NS] [HARBOR_NS]
-# Returns 1 (and changes nothing) when the ArgoCD namespace or the robot Secret is missing.
-provision::argocd_harbor_charts_repo() {
-  local harbor_host="$1" argocd_ns="${2:-${NAMESPACE_ARGOCD:-argocd}}" harbor_ns="${3:-harbor}" user pass
+# Returns 2 (and changes nothing) when the API server says that the ArgoCD namespace or the robot
+# Secret is not there, 1 after an error when one cannot be read or the credential cannot be written.
+provision::argocd_harbor_charts_repo() { provision::without_xtrace provision::_argocd_harbor_charts_repo "$@"; }
+provision::_argocd_harbor_charts_repo() {
+  local harbor_host="$1" argocd_ns="${2:-${NAMESPACE_ARGOCD:-argocd}}" harbor_ns="${3:-harbor}" found robot doc answer rc=0
   [[ -n "$harbor_host" ]] || { provision::error "argocd_harbor_charts_repo: HARBOR_HOST is required"; return 1; }
-  kubectl get ns "$argocd_ns" >/dev/null 2>&1 || return 1
-  user=$(kubectl -n "$harbor_ns" get secret harbor-node-pull -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || true)
-  pass=$(kubectl -n "$harbor_ns" get secret harbor-node-pull -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
-  [[ -n "$user" && -n "$pass" ]] || return 1
-  # The password reaches jq through the environment, not argv (readable by any local user in ps).
-  HARBOR_PULL_PASS="$pass" jq -n --arg ns "$argocd_ns" --arg url "${harbor_host}/library/charts" --arg u "$user" '{
+  found=$(provision::_read_live "Namespace ${argocd_ns}" get ns "$argocd_ns" -o name) || return 1
+  [[ -n "$found" ]] || return 2
+  robot=$(provision::_read_secret "$harbor_ns" harbor-node-pull username password) || return 1
+  [[ -n "$robot" ]] || return 2
+  # The password stays in pipes and shell variables, not argv (readable by any local user in ps).
+  doc=$(printf '%s' "$robot" | jq -c --arg ns "$argocd_ns" --arg url "${harbor_host}/library/charts" '{
     apiVersion: "v1", kind: "Secret",
     metadata: {name: "repo-harbor-charts", namespace: $ns,
                labels: {"argocd.argoproj.io/secret-type": "repository"}},
     stringData: {type: "helm", name: "harbor-charts", url: $url, enableOCI: "true",
-                 username: $u, password: env.HARBOR_PULL_PASS}
-  }' | kubectl apply -f - >/dev/null
+                 username: .username, password: .password}
+  }') || { provision::error "Could not build Secret 'repo-harbor-charts'"; return 1; }
+  answer=$(printf '%s\n' "$doc" | kubectl apply -f - 2>&1) || rc=$?
+  [[ "$rc" == 0 ]] || { provision::_secret_write_error "Secret 'repo-harbor-charts'" "$argocd_ns" "$rc" "$answer"; return 1; }
 }
 
 # --- Pomerium route management ------------------------------------------------
@@ -1929,6 +1998,9 @@ provision::_pomerium_routes_resolve() {
 # The caller restarts Pomerium afterwards: provision::pomerium_restart.
 # Usage: provision::pomerium_upgrade always|if-changed SOURCE NAMESPACE_SSO HELM_UPGRADE_ARG...
 #   SOURCE: a routes file; "release" for the route-level values the release has now; "" for none
+# Of several values files the last one wins in Helm, so SOURCE comes first: a --values of the caller
+# (identity.sh: the credentials) wins over it, in the comparison as in the upgrade. Pomerium's
+# credentials in SOURCE itself are left out, with a warning: the live ones stay.
 # Returns 0 upgraded, 1 failed (an error says what, with "nothing applied" when that is certain),
 # 2 nothing to change.
 provision::pomerium_upgrade() {
@@ -1936,7 +2008,7 @@ provision::pomerium_upgrade() {
     provision::_with_private_file c provision::_pomerium_upgrade "$@"
 }
 provision::_pomerium_upgrade() {
-  local mode="$1" src="$2" ns="$3" rc=0
+  local mode="$1" src="$2" ns="$3" rc=0 creds
   local -a values=(--values -)
   shift 3
   case "$src" in
@@ -1944,18 +2016,29 @@ provision::_pomerium_upgrade() {
     release) provision::_with_private_file a provision::_pomerium_release_values "$ns" || return 1 ;;
     *)
       provision::pomerium_routes_has_refs "$src" || rc=$?
-      case "$rc" in
-        0)
-          provision::pomerium_routes_resolve "$src" >&7 ||
+      if (( rc <= 1 )); then
+        creds=$(provision::_pomerium_routes_credentials "$src") || rc=2
+        if [[ -n "$creds" ]]; then
+          provision::warn "$src: holds ${creds}. Credentials do not belong in a routes file: they are left out, the live ones stay"
+        fi
+      fi
+      case "$rc:${creds:+credentials}" in
+        0:*|1:credentials)
+          ( set -o pipefail
+            provision::pomerium_routes_resolve "$src" | jq -c "del($PROVISION_POMERIUM_CREDENTIALS)" ) >&7 ||
             { provision::error "$src: nothing applied"; return 1; }
-          provision::info "Secret references in header values resolved from secrets.sops (values not shown)" ;;
-        1) values=(--values "$src") ;;
+          [[ "$rc" != 0 ]] || provision::info "Secret references in header values resolved from secrets.sops (values not shown)" ;;
+        1:) values=(--values "$src") ;;
         *) provision::error "$src: nothing applied"; return 1 ;;
       esac ;;
   esac
+  # SOURCE before the first values file of the caller.
+  local -a helm_args=()
+  while (( $# > 0 )) && [[ "$1" != --values ]]; do helm_args+=("$1"); shift; done
+  set -- "${helm_args[@]}" ${values[@]+"${values[@]}"} "$@"
   if [[ "$mode" == if-changed ]]; then
     rc=0
-    provision::_pomerium_upgrade_compare "$ns" "$@" "${values[@]}" <&8 2>/dev/null || rc=$?
+    provision::_pomerium_upgrade_compare "$ns" "$@" <&8 2>/dev/null || rc=$?
     case "$rc" in
       0) return 2 ;;
       1) ;;
@@ -1970,7 +2053,7 @@ provision::_pomerium_upgrade() {
     return 1
   fi
   rc=0
-  provision::_helm_quiet "$@" "${values[@]}" <&9 || rc=1
+  provision::_helm_quiet "$@" <&9 || rc=1
   provision::pomerium_restart_owed "$ns" ||
     provision::warn "Cannot annotate ${ns}/pomerium-config - if Pomerium is not restarted now, rerun tools/k3s/apply-pomerium-routes.sh with --force"
   if (( rc != 0 )); then
@@ -1978,6 +2061,15 @@ provision::_pomerium_upgrade() {
   fi
   return "$rc"
 }
+
+# Which of Pomerium's credentials a routes file holds, as a list for a message. Prints no value.
+PROVISION_POMERIUM_CREDENTIALS='.config.idpClientSecret, .config.cookieSecret, .config.sharedSecret'
+provision::_pomerium_routes_credentials() ( # ROUTES_FILE
+  set -o pipefail
+  yq -o=json -I=0 'explode(.)' "$1" 2>/dev/null |
+    jq -rs "(.[0] // {}) | [paths] as \$p | [path($PROVISION_POMERIUM_CREDENTIALS)] | map(select(. as \$c | \$p | index([\$c])))
+      | map(join(\".\")) | join(\", \")" 2>/dev/null
+)
 
 # The route-level values of the release, for provision::_pomerium_upgrade (writes to 7, reads 8).
 # A release that cannot be read is an error, not a release without routes.
@@ -2012,7 +2104,7 @@ provision::_pomerium_upgrade_compare() (
   ns="$1"
   shift
   # Without a deployed release there is no manifest to ask for.
-  state=$(helm list -n "$ns" -o json </dev/null |
+  state=$(provision::helm_releases -n "$ns" |
     jq -er '[.[] | select(.name == "pomerium") | .status][0] // "none"') || exit 2
   [[ "$state" == deployed ]] || exit 1
   { helm "$@" --dry-run=client -o json | jq -er .manifest | provision::_pomerium_manifest_docs &&
@@ -2042,10 +2134,18 @@ provision::_pomerium_manifest_docs() {
       | .stringData["config.yaml"]) |= from_yaml' | jq -cs 'map(select(. != null))'
 }
 
-# Run Helm, show none of its output. After a failure say what kind it may be: each line is fixed text.
+# Run Helm, show none of its output: an error can quote the values. After a failure say what kind it may
+# be: each line is fixed text.
 # Usage: provision::_helm_quiet HELM_ARG...
 provision::_helm_quiet() {
-  local rc=0
+  local rc=0 a prev="" release="" ns=""
+  for a in "$@"; do
+    case "$prev" in
+      -n|--namespace) ns="$a" ;;
+      *) [[ -n "$release" || "$a" == upgrade || "$a" == -* ]] || release="$a" ;;
+    esac
+    prev="$a"
+  done
   # shellcheck disable=SC2015  # both branches only take Helm's status
   helm "$@" 2>&1 | awk '
     { l = tolower($0) }
@@ -2054,12 +2154,13 @@ provision::_helm_quiet() {
     l ~ /another operation/ { h["another Helm operation on the release is in progress, or was interrupted"] }
     l ~ /unreachable|connection refused|no such host|i\/o timeout/ { h["the cluster could not be reached"] }
     l ~ /forbidden|unauthorized/ { h["the cluster refused the request (permissions)"] }
+    l ~ /invalid ownership metadata/ { h["an object that the chart creates exists already and was not made by this release"] }
     l ~ /conflict/ { h["a field conflict with another manager of the resource"] }
     l ~ /template|execution error|unmarshal|parse/ { h["the chart or its values could not be rendered"] }
     END { for (x in h) print "[provision:error]   Likely cause, from words in the output of Helm: " x }' >&2 && rc=${PIPESTATUS[0]} || rc=${PIPESTATUS[0]}
   if (( rc != 0 )); then
-    provision::error "Helm failed (exit ${rc}). Its output is withheld, since it can quote header values and credentials."
-    provision::error "State of the release: helm status pomerium; rendering alone: helm template charts/pomerium with dummy values"
+    provision::error "Helm failed (exit ${rc}). Its output is withheld, since it can quote the values, credentials among them."
+    provision::error "State of the release: helm status ${release}${ns:+ -n $ns}; rendering alone: helm template with the same chart and dummy values"
   fi
   return "$rc"
 }
