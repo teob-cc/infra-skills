@@ -1,0 +1,1253 @@
+#!/usr/bin/env bash
+# Checks the version pins of the database operator, the exporters and Grafana's dashboard files.
+# No cluster is contacted: kubectl and helm are functions that answer from variables, and the
+# functions under test are cut out of the scripts. The charts of section 5 are fetched from their
+# public repositories, so it needs the network (or COMPONENT_PINS_CHARTS=<dir with the .tgz files>).
+#
+# What it checks:
+#   1. every *_DIGEST / *_SHA default in tools/k3s/observability.sh has the form its chart wants;
+#      the exporters, the curl image and the amneziawg chart's images are pinned by tag and digest;
+#   2. postgres.sh: the operator drift warning compares the chart and the image, and its command
+#      carries both pins; the Barman Cloud plugin is not installed beside an operator older than
+#      1.30, and one that is there is left alone; the default operator image goes with its own chart
+#      version only; a read that fails is never taken for "not installed" (operator, plugin, cluster,
+#      Secrets, pods, the folders and files of saved Secrets) and a failed write fails the run;
+#      a generated password survives a failed apply, and is on no command line and in no trace; from
+#      a file with several objects, or a List, only the one Secret is applied, and only when it is
+#      complete; a saved copy is found whatever part of it SOPS encrypted (with the real sops and a
+#      throwaway age key too, when sops and age-keygen are installed), and a file with YAML that yq
+#      reads in another way than kubectl (merge keys above all) stops the run;
+#   3. mysql.sh: the exporter's user and Secret get one password, a re-run keeps it, a changed one
+#      restarts the exporter; a failed read, SQL statement or write stops the run before the next
+#      step; no password is in a trace (bash -x); one with an unsupported character is refused; the
+#      user is changed only when it was there with another password (the stand-in for MySQL refuses
+#      ALTER USER with the same password, as password_history=1 does);
+#   4. observability.sh: the prune-dashboards init container deletes the dashboard files that the
+#      values no longer list, and nothing else, also when a provider folder is a link; without the
+#      whole list, or with a name that Helm could read as another one, there is no such container;
+#   5. the pins arrive in the rendered manifests: a misspelt chart value is ignored by Helm without
+#      an error, so each pinned chart is rendered and its image compared with the pin.
+# When a Secret is refused, the kubectl stand-ins print it in their error, as kubectl apply does with
+# its patch: none of the three scripts may let that text through.
+#
+# Usage: tests/component-pins/run.sh        (needs bash, yq, jq, helm, openssl)
+# Literal ${...} in single quotes below are code the tests look for, not expansions.
+# shellcheck disable=SC2016
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+for tool in yq jq helm openssl; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "Missing: $tool" >&2; exit 1; }
+done
+WORK="$(mktemp -d -t component-pins-test-XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+COMMON="$REPO/tools/provision-common.sh"
+PG="$REPO/tools/k3s/postgres.sh" MY="$REPO/tools/k3s/mysql.sh" OBS="$REPO/tools/k3s/observability.sh"
+
+failures=0
+ok() { echo "ok    $*"; }
+fail() { echo "FAIL  $*"; failures=$((failures + 1)); }
+check() { # <description> <command...>
+  local d="$1"; shift
+  if "$@"; then ok "$d"; else fail "$d"; fi
+}
+contains() { [[ "$1" == *"$2"* ]]; }
+lacks() { [[ "$1" != *"$2"* ]]; }
+# hidden <output>: a refused Secret was reported, without the error of the kubectl stand-in.
+hidden() { [[ "$1" == *"error is not shown"* && "$1" != *"the patch:"* ]]; }
+fn() { # <file> <name>: one function of a script, from `name() {` to the closing `}` line
+  local out
+  out="$(sed -nE "/^$2\(\) \{( #.*)?\$/,/^}\$/p" "$1")"
+  [[ -n "$out" ]] || { echo "function $2 not found in $1" >&2; exit 1; }
+  printf '%s\n' "$out"
+}
+fn_if() { # like fn, but nothing for a function the script does not have (an older script)
+  sed -n "/^$2() {\$/,/^}\$/p" "$1"
+}
+# What a stubbed kubectl read does: answer <present|absent|fail> <output> <kubectl args...>, the way
+# kubectl does it: NotFound is an error unless --ignore-not-found is given, a timeout always is one.
+# shellcheck disable=SC2329
+answer() {
+  local state="$1" out="$2"; shift 2
+  case "$state" in
+    present) printf '%s' "$out" ;;
+    absent) [[ "$*" == *--ignore-not-found* ]] || { echo 'Error from server (NotFound): not found' >&2; return 1; } ;;
+    *) echo 'Unable to connect to the server: net/http: TLS handshake timeout' >&2; return 1 ;;
+  esac
+}
+# The state of the database cluster: CLUSTER, and CLUSTER_AFTER once the run has written something.
+# shellcheck disable=SC2329
+cluster_state() {
+  if [[ -n "${CLUSTER_AFTER:-}" ]] && grep -qE '^kubectl .*(apply|patch)' "$CALLS"; then echo "$CLUSTER_AFTER"
+  else echo "${CLUSTER:-present}"; fi
+}
+# base64 that does not work: fail (cannot encode), decoder (decodes, then fails), newline (encodes one
+# line break more).
+# shellcheck disable=SC2329
+broken_base64() { # <mode> <base64 args...>
+  local mode="$1"; shift
+  case "$mode $*" in
+    fail*-d*|newline*-d*) command base64 "$@" ;;
+    fail*) return 1 ;;
+    decoder*-d*) command base64 "$@"; return 1 ;;
+    newline*) { cat; echo; } | command base64 "$@" ;;
+    *) command base64 "$@" ;;
+  esac
+}
+default_of() { # <file> <VAR>: the default of VAR="${VAR:-default}" or "${VAR-default}"
+  sed -nE "s/^$2=\"\\\$\{$2:?-([^}]*)\}\"\$/\1/p" "$1"
+}
+
+# The two settings as the script sets them, defaults included.
+sed -n '/^CNPG_VERSION=/,/^$/p' "$PG" > "$WORK/cnpg-settings.sh"
+cnpg_pins() { # [VAR=value...] -> "<chart> <image tag>" for these env.properties settings
+  env -u CNPG_VERSION -u CNPG_IMAGE_TAG "$@" bash --norc -euc 'source "$1"; echo "$CNPG_VERSION $CNPG_IMAGE_TAG"' _ "$WORK/cnpg-settings.sh"
+}
+read -r PIN_CHART PIN_TAG < <(cnpg_pins)
+for f in provision::without_xtrace provision::xtrace_off provision::xtrace_restore; do fn "$COMMON" "$f"; done > "$WORK/xtrace.sh"
+
+# --- 1. form of the pins ------------------------------------------------------------------------
+echo "== 1. tag and digest"
+while IFS= read -r v; do
+  d="$(default_of "$OBS" "$v")"
+  case "$v" in
+    GRAFANA_IMAGE_SHA|CURL_IMAGE_SHA) check "$v: 64 hex digits, no prefix" bash -c '[[ "$1" =~ ^[0-9a-f]{64}$ ]]' _ "$d" ;;
+    *) check "$v: sha256:<64 hex digits>" bash -c '[[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]]' _ "$d" ;;
+  esac
+done < <(sed -nE 's/^([A-Z_]+_IMAGE_(DIGEST|SHA))=.*/\1/p' "$OBS")
+for v in NODE_EXPORTER KUBE_STATE_METRICS BLACKBOX CURL; do
+  check "${v}_IMAGE_TAG has a default" [ -n "$(default_of "$OBS" "${v}_IMAGE_TAG")" ]
+done
+check "CNPG_IMAGE_TAG: version@sha256:<64 hex digits>" \
+  bash -c '[[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]]' _ "$PIN_TAG"
+for f in "$PG" "$MY"; do
+  imgs="$(grep -oE 'image: [^ ]*(postgres|mysqld)-exporter:[^ ]*' "$f" || true)"
+  check "$(basename "$f"): the exporter image has a tag and a digest" \
+    bash -c '[[ "$1" =~ ^image:\ [^\ ]+:v[0-9.]+@sha256:[0-9a-f]{64}$ ]]' _ "$imgs"
+done
+
+check "curl-test-pod.sh: its image has a tag and a digest" \
+  bash -c '[[ "$1" =~ ^--image=curlimages/curl:[0-9.]+@sha256:[0-9a-f]{64}$ ]]' _ "$(grep -oE -- '--image=[^ ]*' "$REPO/tools/debug/curl-test-pod.sh")"
+v="$(default_of "$PG" BARMAN_PLUGIN_CHART_VERSION)"
+check "the Barman Cloud plugin's chart is 0.9.0, as the manual says" \
+  bash -c '[[ "$1" == 0.9.0 ]] && grep -qF "\`BARMAN_PLUGIN_CHART_VERSION\`, default $1," "$2"' _ "$v" "$REPO/docs/POSTGRES-BACKUP.md"
+
+while IFS=$'\t' read -r name ref; do
+  check "charts/amneziawg: $name has a tag and a digest" \
+    bash -c '[[ "$1" =~ ^[^\ :@]+:[0-9][^\ :@]*@sha256:[0-9a-f]{64}$ ]]' _ "$ref"
+done < <(yq '.images | del(.pullPolicy) | to_entries | .[] | .key + "\t" + .value' "$REPO/charts/amneziawg/values.yaml")
+
+# --- 2. CloudNativePG and the Barman Cloud plugin ------------------------------------------------
+echo "== 2. postgres.sh: operator drift, plugin minimum"
+{ cat "$WORK/xtrace.sh"
+  for f in read_live live_primary_pod yaml_objects secret_in_file saved_copy only_secret secret_manifest ensure_generated_secret pg_backup_s3_manifest \
+           pg_readonly_manifest ensure_cluster_login_secret; do fn_if "$PG" "$f"; done
+  for f in warn_cnpg_chart_drift install_cnpg_operator cnpg_operator_minor install_barman_plugin \
+           ensure_backup_s3_secret ensure_pg_readonly_secret create_postgres_cluster pg_readonly_role_json \
+           ensure_pg_readonly_role ensure_cluster_backup deploy_postgres_exporter; do fn "$PG" "$f"; done
+} > "$WORK/pg.sh"
+# Two functions that create_postgres_cluster calls; a stub there, the real one when asked for.
+for f in enable_pgvector_extension warn_pg_hba_md5; do fn "$PG" "$f" > "$WORK/$f.sh"; done
+CALLS="$WORK/calls"   # every changing call, one per line
+# pg <live operator chart> <live operator image> <function> -> its output and "rc=<n>". States of
+# the live objects (present, absent, fail) come from OPERATOR, CRD, CERT_MANAGER, PLUGIN, CLUSTER
+# and SECRET (one Secret: SUPERUSER, APP, RO), PODS; OPERATOR_FIELDS, PLUGIN_FIELDS and CLUSTER_FIELDS
+# are the reads of single fields. APPLY=fail and ALTER=fail make a write fail, RO_ROLE is
+# PG_READONLY_ROLE, B64 is the mode of broken_base64, TRACE=1 runs the function under set -x. What was applied is in $WORK/applied.
+CLUSTER_JSON='{"spec":{"managed":{"roles":[]},"plugins":[{"name":"barman","isWALArchiver":true,"parameters":{"barmanObjectName":"store"}}]},
+  "status":{"managedRolesStatus":{"byStatus":{"reconciled":["reader"]}},"conditions":[{"type":"ContinuousArchiving","status":"True"}]}}'
+pg() {
+  # The variables and helpers are read by the sourced functions.
+  # shellcheck disable=SC2034,SC2329
+  ( : > "$CALLS"; : > "$WORK/applied"
+    log() { :; }; info() { echo "info $*"; }; warn() { echo "warn $*" >&2; }; err() { echo "err $*" >&2; }
+    wal_archive_enabled() { true; }
+    enable_pgvector_extension() { :; }; warn_pg_hba_md5() { :; }
+    provision::assert_plaintext_ignored() { :; }
+    sleep() { :; }
+    # Another password at every call, so that a second one shows.
+    openssl() { echo "openssl $*" >> "$CALLS"; echo x >> "$WORK/openssl"; echo "generated$(grep -c x "$WORK/openssl")"; }
+    # <file>.clear is the decrypted text of a file whose metadata is encrypted too. SOPS=real: sops itself.
+    sops() {
+      case "${SOPS:-present}" in
+        real) command sops "$@" ;;
+        present) if [[ -f "$2.clear" ]]; then cat "$2.clear"; else cat "$2"; fi ;;
+        *) echo 'Could not decrypt value: Input string saved-value does not match' >&2; return 1 ;;
+      esac
+    }
+    [[ "${B64:-ok}" == ok ]] || base64() { broken_base64 "$B64" "$@"; }
+    helm() { echo "helm $*"; echo "helm $*" >> "$CALLS"; }
+    live_chart_label="$1" live_operator_image="$2"
+    kubectl() {
+      case "$*" in
+        *"get crd certificates"*) answer "${CERT_MANAGER:-present}" crd/certificates "$@" ;;
+        *"get crd"*) answer "${CRD:-present}" crd/clusters "$@" ;;
+        *"get ns"*) answer present ns "$@" ;;
+        *"get deploy plugin-barman-cloud"*jsonpath*)
+          case "${PLUGIN:-absent}" in
+            present) answer "${PLUGIN_FIELDS:-present}" "${PLUGIN_CHART-}" "$@" ;;
+            *) answer "${PLUGIN:-absent}" '' "$@" ;;
+          esac ;;
+        *"get deploy plugin-barman-cloud"*) answer "${PLUGIN:-absent}" deployment/plugin "$@" ;;
+        *"get deploy cnpg"*helm*chart*) answer "${OPERATOR_FIELDS:-${OPERATOR:-present}}" "$live_chart_label" "$@" ;;
+        *"get deploy cnpg"*image*) answer "${OPERATOR_FIELDS:-${OPERATOR:-present}}" "$live_operator_image" "$@" ;;
+        *"get deploy cnpg"*) answer "${OPERATOR:-present}" deployment/operator "$@" ;;
+        *"get cluster"*phase*) answer "$(cluster_state)" 'Cluster in healthy state' "$@" ;;
+        *"get cluster"*readyInstances*) answer "$(cluster_state)" 1 "$@" ;;
+        *"get cluster"*imageName*) answer "${CLUSTER_FIELDS:-$(cluster_state)}" live-image "$@" ;;
+        *"get cluster"*"-o json"|*"get cluster"*"-o json "*) answer "$(cluster_state)" "$CLUSTER_JSON" "$@" ;;
+        *"get cluster"*) answer "$(cluster_state)" cluster/postgres-cluster "$@" ;;
+        *"get secret postgres-cluster-superuser"*) answer "${SUPERUSER:-present}" c3VwZXJzZWNyZXQ= "$@" ;;
+        *"get secret postgres-cluster-app"*) answer "${APP:-present}" secret/app "$@" ;;
+        *"get secret ro "*) answer "${RO:-${SECRET:-present}}" secret/ro "$@" ;;
+        *"get secret"*) answer "${SECRET:-present}" secret/x "$@" ;;
+        *"get pod"*) answer "${PODS:-present}" postgres-cluster-1 "$@" ;;
+        *"rollout status"*) ;;
+        *"exec "*) echo "kubectl $*" >> "$CALLS"; [[ "$*" == *" -At "* || "${ALTER:-ok}" == ok ]] ;;
+        *) echo "kubectl $*" >> "$CALLS"
+           case "$*" in
+             *"-f -"*) cat >> "$WORK/applied" ;;
+             *"apply -f "*) cat "${!#}" >> "$WORK/applied" ;;
+           esac
+           [[ "${APPLY:-ok}" == ok ]] || { echo "error: the server was unable to return a response, the patch: $(cat "$WORK/applied")" >&2; return 1; } ;;
+      esac
+    }
+    SKIP_OPERATOR=false FORCE_CLEANUP=false REPO_ROOT="${CASE_REPO:-/nonexistent}" ENVS_ROOT="$WORK/envs"
+    CNPG_NAMESPACE=cnpg-system NAMESPACE_POSTGRES=postgres ENV_NAME=fake
+    CNPG_VERSION="$PIN_CHART" CNPG_IMAGE_TAG="${CASE_TAG-$PIN_TAG}" BARMAN_PLUGIN_CHART_VERSION=9.9.9
+    BARMAN_PLUGIN_NAME=barman PG_BACKUP_OBJECTSTORE=store PG_BACKUP_SERVER_NAME='' PG_BACKUP_BUCKET=b
+    PG_BACKUP_S3_SECRET=s3 PG_BACKUP_S3_USER=u PG_BACKUP_SOPS_FILE=s3.yaml
+    PG_BACKUP_SCHEDULE=x
+    PG_READONLY_ROLE="${RO_ROLE-}" PG_READONLY_SECRET=ro PG_READONLY_SOPS_FILE=ro.yaml PG_RECOVER_FROM=''
+    barman_plugin_json() { echo '{}'; }
+    # Every POSTGRES_* setting of the Cluster manifest.
+    while IFS= read -r v; do printf -v "$v" x; done < <(grep -oE 'POSTGRES_[A-Z_]+' "$WORK/pg.sh" | grep -v '^POSTGRES_$' | sort -u)
+    # shellcheck disable=SC1091
+    source "$WORK/pg.sh"
+    # shellcheck disable=SC1090
+    [[ ! -f "$WORK/$3.sh" ]] || source "$WORK/$3.sh"
+    set +e
+    ( set -e; [[ -z "${TRACE:-}" ]] || set -x
+      # COND=1: called before ||, as its callers do; set -e is off inside it then.
+      if [[ -n "${COND:-}" ]]; then "$3" || exit 1; else "$3"; fi ) 2>&1; echo "rc=$?" )
+}
+changed_nothing() { [[ ! -s "$CALLS" ]]; }
+not_called() { ! grep -q -- "$1" "$CALLS"; }
+fresh_envs() { rm -rf "$WORK/envs"; mkdir -p "$WORK/envs/fake/secrets.sops"; }
+IMG=registry.example.test:5000/cloudnative-pg/cloudnative-pg
+out="$(pg "cloudnative-pg-$PIN_CHART" "$IMG:$PIN_TAG" warn_cnpg_chart_drift)"
+check "same chart, same image -> no warning" lacks "$out" "warn "
+out="$(pg "cloudnative-pg-$PIN_CHART" "$IMG:${PIN_TAG%%@*}" warn_cnpg_chart_drift)"
+check "same chart, same tag without a digest -> no warning" lacks "$out" "warn "
+out="$(pg "cloudnative-pg-$PIN_CHART" "$IMG:1.2.3" warn_cnpg_chart_drift)"
+check "same chart, another image -> warns" contains "$out" "image tag 1.2.3; the pins are chart $PIN_CHART"
+check "the command carries both pins" contains "$out" "--version $PIN_CHART --set image.tag=$PIN_TAG --reset-values"
+other="${PIN_TAG%%@*}@sha256:$(printf 'ab%.0s' {1..32})"
+out="$(pg "cloudnative-pg-$PIN_CHART" "$IMG:$other" warn_cnpg_chart_drift)"
+check "same chart, same tag, another digest -> warns, with that digest" contains "$out" "image tag $other; the pins are chart $PIN_CHART"
+out="$(CASE_TAG="${PIN_TAG%%@*}" pg "cloudnative-pg-$PIN_CHART" "$IMG:$PIN_TAG" warn_cnpg_chart_drift)"
+check "same chart, same tag, a pin without a digest -> no warning" lacks "$out" "warn "
+out="$(pg cloudnative-pg-0.1.0 "$IMG:$PIN_TAG" warn_cnpg_chart_drift)"
+check "another chart -> warns" contains "$out" "runs cloudnative-pg-0.1.0"
+out="$(CASE_TAG='' pg "cloudnative-pg-$PIN_CHART" "$IMG:1.2.3" warn_cnpg_chart_drift)"
+check "empty CNPG_IMAGE_TAG -> only the chart counts" lacks "$out" "warn "
+out="$(pg cloudnative-pg-0.1.0 "" warn_cnpg_chart_drift)"
+check "image unreadable -> still warns about the chart" contains "$out" "image tag unknown"
+out="$(OPERATOR_FIELDS=fail pg "cloudnative-pg-$PIN_CHART" "$IMG:1.2.3" warn_cnpg_chart_drift)"
+check "drift: a failed read stops the run instead of hiding the difference" contains "$out" "rc=1"
+
+check "chart $PIN_CHART gets the image pin" bash -c '[[ "$1" == 1.30.3@sha256:* ]]' _ "$PIN_TAG"
+for v in 0.28.0 0.30.0; do
+  check "CNPG_VERSION=$v alone -> the chart's own image" [ "$(cnpg_pins CNPG_VERSION=$v)" = "$v " ]
+done
+check "an explicit image goes with any chart" [ "$(cnpg_pins CNPG_VERSION=0.28.0 CNPG_IMAGE_TAG=1.29.1)" = "0.28.0 1.29.1" ]
+check "an explicit empty image -> the chart's own" [ "$(cnpg_pins CNPG_IMAGE_TAG=)" = "$PIN_CHART " ]
+
+out="$(OPERATOR=absent CRD=absent pg "" "" install_cnpg_operator)"
+check "operator: absent -> installed with both pins" contains "$out" "helm upgrade --install cnpg cnpg/cloudnative-pg --namespace cnpg-system --create-namespace --version $PIN_CHART --set image.tag=$PIN_TAG"
+out="$(OPERATOR=absent pg "" "" install_cnpg_operator)"
+check "operator: absent, CRDs there -> says that instances restart, installs" \
+  bash -c '[[ "$1" == *"restarts the instances"*"helm upgrade --install cnpg"* ]]' _ "$out"
+out="$(pg cloudnative-pg-0.1.0 "$IMG:1.2.3" install_cnpg_operator)"
+check "operator: another version runs -> warns" contains "$out" "restarts every instance"
+check "operator: ... and is left alone" changed_nothing
+for c in "OPERATOR=fail" "OPERATOR=fail CRD=fail" "OPERATOR=absent CRD=fail"; do
+  # shellcheck disable=SC2163  # the words are assignments
+  out="$(for w in $c; do export "$w"; done; pg "cloudnative-pg-0.1.0" "$IMG:1.2.3" install_cnpg_operator)"
+  check "operator: $c -> no helm call" changed_nothing
+  check "operator: $c -> exit 1" contains "$out" "rc=1"
+done
+
+out="$(pg x "$IMG:1.29.4" install_barman_plugin)"
+check "plugin: operator 1.29 is refused" contains "$out" "CloudNativePG operator 1.29 is too old"
+check "plugin: refused before any helm call" lacks "$out" "helm "
+check "plugin: refused with exit 1" contains "$out" "rc=1"
+out="$(pg x "$IMG:1.30.0@sha256:abc" install_barman_plugin)"
+check "plugin: operator 1.30 is accepted" contains "$out" "helm upgrade --install plugin-barman-cloud"
+out="$(PLUGIN=fail pg x "$IMG:1.30.3" install_barman_plugin)"
+check "plugin: failed Deployment read -> no helm call" changed_nothing
+check "plugin: failed Deployment read -> exit 1, says why" bash -c '[[ "$1" == *"Could not read Deployment cnpg-system/plugin-barman-cloud"*rc=1 ]]' _ "$out"
+out="$(PLUGIN=present PLUGIN_FIELDS=fail pg x "$IMG:1.30.3" install_barman_plugin)"
+check "plugin: failed label read -> no helm call" changed_nothing
+check "plugin: failed label read -> exit 1" contains "$out" "rc=1"
+out="$(PLUGIN=present PLUGIN_CHART='' pg x "$IMG:1.30.3" install_barman_plugin)"
+check "plugin: a Deployment without a chart label is not upgraded" changed_nothing
+check "plugin: ... and the difference is reported" contains "$out" "runs an unknown chart"
+out="$(PLUGIN=present PLUGIN_CHART=plugin-barman-cloud-0.8.0 pg x "$IMG:1.30.3" install_barman_plugin)"
+check "plugin: an older one is left alone" changed_nothing
+check "plugin: ... with the restart warning" contains "$out" "so every instance restarts"
+out="$(PLUGIN=present PLUGIN_CHART=plugin-barman-cloud-0.8.1 pg x "$IMG:1.29.4" install_barman_plugin)"
+check "plugin: one that is there beside operator 1.29 -> left alone, exit 0, a warning" \
+  bash -c '[[ "$1" == *"warn "*"Upgrade the"*rc=0 && ! -s "$2" ]]' _ "$out" "$CALLS"
+out="$(OPERATOR=fail pg x "$IMG:1.30.3" install_barman_plugin)"
+check "plugin: operator version unreadable -> no helm call" changed_nothing
+check "plugin: operator version unreadable -> exit 1" contains "$out" "rc=1"
+out="$(CERT_MANAGER=fail pg x "$IMG:1.30.3" install_barman_plugin)"
+check "plugin: failed cert-manager read is not 'not installed'" lacks "$out" "cert-manager is not installed"
+check "plugin: failed cert-manager read -> exit 1" contains "$out" "rc=1"
+out="$(CERT_MANAGER=absent pg x "$IMG:1.30.3" install_barman_plugin)"
+check "plugin: cert-manager absent -> says so" contains "$out" "cert-manager is not installed"
+
+out="$(CLUSTER=fail pg x x create_postgres_cluster)"
+check "cluster: failed read -> the manifest is not applied" changed_nothing
+check "cluster: failed read -> exit 1" contains "$out" "rc=1"
+out="$(CLUSTER_FIELDS=fail pg x x create_postgres_cluster)"
+check "cluster: failed image read -> exit 1, not 'no difference'" contains "$out" "rc=1"
+out="$(pg x x create_postgres_cluster)"
+check "cluster: another image runs -> warns, changes nothing" \
+  bash -c '[[ "$1" == *"runs live-image"*rc=0 && ! -s "$2" ]]' _ "$out" "$CALLS"
+out="$(CLUSTER=absent pg x x create_postgres_cluster)"
+check "cluster: absent -> created" grep -q '^kubectl apply' "$CALLS"
+fresh_envs
+for f in ensure_backup_s3_secret ensure_pg_readonly_secret; do
+  out="$(SECRET=fail pg x x "$f")"
+  check "$f: failed read -> no new key" changed_nothing
+  check "$f: failed read -> reports failure" contains "$out" "rc=1"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: absent -> a key is generated" grep -q '^openssl rand' "$CALLS"
+done
+
+# A value that this script makes up once: failed writes, reruns, the SOPS copy.
+mkdir -p "$WORK/repo/tools/sops"
+cat > "$WORK/repo/tools/sops/encrypt.sh" <<EOF
+#!/usr/bin/env bash
+sed -E 's/(password|ACCESS_SECRET_KEY): .*/\1: ENC[x]/' "$WORK/envs/\$1/secrets.plain/\$2" > "$WORK/envs/\$1/secrets.sops/\$2"
+EOF
+mkdir -p "$WORK/repo-refuses/tools/sops"
+printf '#!/bin/sh\necho "saved-value in $2 is no good" >&2; exit 1\n' > "$WORK/repo-refuses/tools/sops/encrypt.sh"
+chmod +x "$WORK"/repo*/tools/sops/encrypt.sh
+field() { yq -N '.stringData | (.password // .ACCESS_SECRET_KEY)' "$1"; }
+applied_objects() { yq -N -o=json -I=0 '.' "$WORK/applied" | jq -r '.kind + "/" + .metadata.name' | tr '\n' ' '; }
+# A throwaway key, and no key or setting of the person who runs this.
+age_recipient=''
+if command -v sops >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
+  unset "${!SOPS_@}"
+  mkdir "$WORK/home"
+  export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home" SOPS_AGE_KEY_FILE="$WORK/age.txt" SOPS_CONFIG="$WORK/sops.yaml"
+  echo '{}' > "$SOPS_CONFIG"
+  age-keygen -o "$SOPS_AGE_KEY_FILE" 2>/dev/null
+  age_recipient="$(age-keygen -y "$SOPS_AGE_KEY_FILE")"
+else
+  echo "skip  the checks with the real sops: sops or age-keygen is not installed"
+fi
+RO_ROLE=reader   # the script has checked it by then
+for c in "ensure_backup_s3_secret s3" "ensure_pg_readonly_secret ro"; do
+  read -r f name <<< "$c"
+  plain="$WORK/envs/fake/secrets.plain/$name.yaml" copy="$WORK/envs/fake/secrets.sops/$name.yaml"
+  fresh_envs
+  out="$(COND=1 SECRET=absent APPLY=fail pg x x "$f")"
+  check "$f: failed apply -> reports failure" contains "$out" "rc=1"
+  check "$f: failed apply -> kubectl's error, which can hold the value, is not shown" hidden "$out"
+  before="$(field "$plain")"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: the rerun applies the value of the failed run, not a second one" \
+    bash -c '[[ -n "$1" && "$1" == "$2" && "$1" == "$3" && "$4" == *rc=0 ]]' _ "$before" "$(field "$WORK/applied")" "$(field "$plain")" "$out"
+  check "$f: ... and generates none" not_called '^openssl'
+  fresh_envs
+  out="$(SECRET=absent CASE_REPO="$WORK/repo-refuses" pg x x "$f")"
+  check "$f: failed encryption -> a warning that names the file, without the error; the plaintext stays" \
+    bash -c '[[ "$1" == *"could not SOPS-encrypt"*"secrets.plain/$2.yaml"*"encrypt.sh fake $2.yaml"*rc=0 && "$1" != *saved-value* && -s "$3" ]]' _ "$out" "$name" "$plain"
+  # A name that an earlier version of the script wrote to first, readable for everybody.
+  fresh_envs; mkdir "${plain%/*}"; echo old > "$plain.tmp"; chmod 0644 "$plain.tmp"
+  SECRET=absent pg x x "$f" >/dev/null
+  check "$f: the plaintext has mode 0600, also beside an old .tmp file, and no other file is left" \
+    bash -c '[[ -n "$(find "$1" -perm 0600)" && "$(ls -A "${1%/*}")" == "$2.yaml"$'"'\\n'"'"$2.yaml.tmp" ]]' _ "$plain" "$name"
+  fresh_envs
+  out="$(SECRET=absent CASE_REPO="$WORK/repo" pg x x "$f")"
+  check "$f: encrypted -> the plaintext is gone, the SOPS copy is there" \
+    bash -c '[[ "$1" == *"commit it in the envs repo"*rc=0 && ! -e "$2" && -s "$3" ]]' _ "$out" "$plain" "$copy"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: with a SOPS copy -> applies that one, generates none" \
+    bash -c '[[ "$1" == *rc=0 && -s "$2/applied" ]] && ! grep -q "^openssl" "$2/calls"' _ "$out" "$WORK"
+  out="$(COND=1 SECRET=absent APPLY=fail pg x x "$f")"
+  check "$f: SOPS copy, failed apply -> failure, and not 'could not decrypt'" \
+    bash -c '[[ "$1" == *"Could not apply"*rc=1 && "$1" != *"not decrypt"* ]]' _ "$out"
+  check "$f: ... and kubectl's error is not shown" hidden "$out"
+  out="$(SECRET=absent SOPS=fail pg x x "$f")"
+  check "$f: SOPS copy that cannot be decrypted -> failure, nothing applied" \
+    bash -c '[[ "$1" == *"Could not decrypt"*rc=1 && ! -s "$2" ]]' _ "$out" "$WORK/applied"
+  check "$f: ... and the error of sops, which can quote a value, is not shown" lacks "$out" saved-value
+  printf 'kind: Secret\n  bad: [\n' > "$copy"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: unreadable SOPS copy -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+  printf 'kind: Secret\nmetadata: {name: other, namespace: postgres}\n' > "$copy"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: another Secret in that SOPS file -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+
+  # The same rules for the SOPS copy and for a plaintext that an earlier run left.
+  key=password other_key=username
+  [[ "$name" == ro ]] || key=ACCESS_SECRET_KEY other_key=ACCESS_KEY_ID
+  mine="{apiVersion: v1, kind: Secret, metadata: {name: $name, namespace: postgres}, stringData: {$other_key: u, $key: saved-value}}"
+  for file in "$copy" "$plain"; do
+    fresh_envs; mkdir -p "${file%/*}"
+    printf '%s\n---\n' '{apiVersion: v1, kind: ConfigMap, metadata: {name: unrelated, namespace: postgres}}' "$mine" \
+      "{apiVersion: v1, kind: Secret, metadata: {name: $name, namespace: elsewhere}, stringData: {$key: z}}" > "$file"
+    out="$(SECRET=absent pg x x "$f")"
+    check "$f: ${file#"$WORK/envs/"} with other objects -> only this Secret is applied" \
+      bash -c '[[ "$1" == *rc=0 && "$2" == "Secret/$3 " && "$4" == saved-value ]]' _ "$out" "$(applied_objects)" "$name" "$(field "$WORK/applied")"
+    while IFS= read -r c; do
+      printf '%s\n' "$c" > "$file"
+      out="$(COND=1 SECRET=absent pg x x "$f")"
+      check "$f: ${file#"$WORK/envs/"}: ${c#*postgres\}, } -> failure, nothing applied, no new value" \
+        bash -c '[[ "$1" == *rc=1 && "$1" != *saved-value* && ! -s "$2" ]]' _ "$out" "$CALLS"
+    done <<EOF
+{kind: Secret, metadata: {name: $name, namespace: postgres}, stringData: {$other_key: u}}
+{kind: Secret, metadata: {name: $name, namespace: postgres}, data: {$other_key: dQ==}}
+{kind: Secret, metadata: {name: $name, namespace: postgres}, stringData: {$key: saved-value}}
+{kind: Secret, metadata: {name: $name, namespace: postgres}, stringData: {$other_key: u, $key: ""}}
+{kind: Secret, metadata: {name: $name, namespace: postgres}, data: {$other_key: dQ==, $key: ""}}
+EOF
+    printf '%s\n---\n%s\n' "$mine" "$mine" > "$file"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: ${file#"$WORK/envs/"}: the Secret twice -> failure, nothing applied" \
+      bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+  done
+
+  # Where a saved copy can be: any name that the SOPS tools take, and never "none" without a look.
+  for v in secrets.sops/bundle.yml secrets.sops/bundle.yaml; do
+    fresh_envs; printf '%s\n' "$mine" > "$WORK/envs/fake/$v"
+    out="$(SECRET=absent pg x x "$f")"
+    check "$f: saved in $v -> that value is applied, none generated" \
+      bash -c '[[ "$1" == *rc=0 && "$2" == saved-value ]] && ! grep -q "^openssl" "$3"' _ "$out" "$(field "$WORK/applied")" "$CALLS"
+  done
+  fresh_envs; v="$WORK/envs/fake/secrets.sops/bundle.yml"
+  printf 'kind: ENC[x]\nmetadata: {name: "ENC[x]"}\n' > "$v"; printf '%s\n' "$mine" > "$v.clear"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: saved in a file with encrypted metadata -> that value is applied" \
+    bash -c '[[ "$1" == *rc=0 && "$2" == saved-value ]]' _ "$out" "$(field "$WORK/applied")"
+  out="$(COND=1 SECRET=absent SOPS=fail pg x x "$f")"
+  check "$f: ... that cannot be decrypted -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+  fresh_envs; mkdir "$WORK/envs/fake/secrets.plain"; printf '%s\n' "$mine" > "$WORK/envs/fake/secrets.plain/bundle.yml"
+  out="$(COND=1 SECRET=absent pg x x "$f")"
+  check "$f: saved only in secrets.plain/bundle.yml -> failure that names it, no new value" \
+    bash -c '[[ "$1" == *"fake/secrets.plain/bundle.yml"*rc=1 && "$1" != *saved-value* && ! -s "$2" ]]' _ "$out" "$CALLS"
+  # Encrypted names, and Secrets in a List.
+  list="{apiVersion: v1, kind: List, items: [{apiVersion: v1, kind: ConfigMap, metadata: {name: unrelated, namespace: postgres}}, $mine]}"
+  while IFS='|' read -r what text clear; do
+    fresh_envs; v="$WORK/envs/fake/secrets.sops/bundle.yml"
+    printf '%s\n' "$text" > "$v"; [[ -z "$clear" ]] || printf '%s\n' "$clear" > "$v.clear"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: saved with $what -> only that Secret is applied, none generated" \
+      bash -c '[[ "$1" == *rc=0 && "$2" == "Secret/$3 " && "$4" == saved-value ]] && ! grep -q "^openssl" "$5"' _ "$out" "$(applied_objects)" "$name" "$(field "$WORK/applied")" "$CALLS"
+    [[ -n "$clear" ]] || continue
+    out="$(COND=1 SECRET=absent SOPS=fail pg x x "$f")"
+    check "$f: ... not to be decrypted -> failure, no new value, nothing quoted" \
+      bash -c '[[ "$1" == *rc=1 && "$1" != *saved-value* && ! -s "$2" ]]' _ "$out" "$CALLS"
+  done <<EOF
+a readable kind and an encrypted name|{kind: Secret, metadata: {name: "ENC[x]", namespace: postgres}}|$mine
+a readable kind and an encrypted namespace|{kind: Secret, metadata: {name: $name, namespace: "ENC[x]"}}|$mine
+encrypted names in a List|{kind: List, items: [{kind: ConfigMap, metadata: {name: x}}, {kind: Secret, metadata: {name: "ENC[x]"}}]}|$list
+encrypted kinds in a List|{kind: List, items: [{kind: "ENC[x]", metadata: {name: $name, namespace: postgres}}]}|$list
+a List|$list|
+EOF
+  fresh_envs; mkdir "$WORK/envs/fake/secrets.plain"; printf '%s\n' "$list" > "$WORK/envs/fake/secrets.plain/bundle.yml"
+  out="$(COND=1 SECRET=absent pg x x "$f")"
+  check "$f: a List only in secrets.plain/bundle.yml -> failure that names it, no new value" \
+    bash -c '[[ "$1" == *"fake/secrets.plain/bundle.yml"*rc=1 && "$1" != *saved-value* && ! -s "$2" ]]' _ "$out" "$CALLS"
+  fresh_envs; printf '%s\n' "{kind: SecretList, items: [${mine/kind: Secret, /}]}" > "$WORK/envs/fake/secrets.sops/bundle.yml"
+  out="$(COND=1 SECRET=absent pg x x "$f")"
+  check "$f: in a SecretList, without a kind of its own -> failure, no new value" \
+    bash -c '[[ "$1" == *"bundle.yml"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+  if [[ -n "$age_recipient" ]]; then
+    for regex in '' '^(metadata|data|stringData)$' '^(data|stringData)$'; do
+      for doc in "one Secret|$mine" "a List|$list"; do
+        fresh_envs; v="$WORK/envs/fake/secrets.sops/bundle.yml"; printf '%s\n' "${doc#*|}" > "$WORK/clear.yaml"
+        command sops --encrypt --age "$age_recipient" ${regex:+--encrypted-regex "$regex"} "$WORK/clear.yaml" > "$v"
+        out="$(COND=1 SECRET=absent SOPS=real pg x x "$f")"
+        check "$f: real sops, encrypted_regex '$regex', ${doc%%|*} -> only that Secret is applied, none generated" \
+          bash -c '[[ "$1" == *rc=0 && "$2" == "Secret/$3 " && "$4" == saved-value ]] && ! grep -q "^openssl" "$5"' _ "$out" "$(applied_objects)" "$name" "$(field "$WORK/applied")" "$CALLS"
+        out="$(COND=1 SECRET=absent SOPS=real SOPS_AGE_KEY_FILE=/dev/null pg x x "$f")"
+        check "$f: ... without the age key -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+      done
+    done
+  fi
+  # YAML that yq's JSON does not show as kubectl reads it. Each case holds the Secret; \n is a line break.
+  vals="stringData: {$other_key: u, $key: saved-value}"
+  while IFS='~' read -r what text; do
+    for v in secrets.sops secrets.plain; do
+      fresh_envs; mkdir -p "$WORK/envs/fake/$v"; printf '%b\n' "$text" > "$WORK/envs/fake/$v/bundle.yml"
+      out="$(COND=1 SECRET=absent pg x x "$f")"
+      check "$f: $what in $v -> failure that names the file and the reason, no new value" \
+        bash -c '[[ "$1" == *"/bundle.yml"*"merge keys (<<)"*rc=1 && "$1" != *saved-value* && ! -s "$2" ]]' _ "$out" "$CALLS"
+    done
+    fresh_envs; v="$WORK/envs/fake/secrets.sops/bundle.yml"
+    printf 'kind: ENC[x]\n' > "$v"; printf '%b\n' "$text" > "$v.clear"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: $what, seen after decryption only -> failure, no new value" \
+      bash -c '[[ "$1" == *"/bundle.yml"*"merge keys (<<)"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+    fresh_envs; mkdir "${plain%/*}"; printf '%b\n' "$text" > "$plain"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: $what in the plaintext of an earlier run -> failure with the reason, nothing applied" \
+      bash -c '[[ "$1" == *"merge keys (<<)"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+  done <<EOF
+a merged name~{kind: Secret, metadata: {namespace: postgres, <<: {name: $name}}, $vals}
+a merged name with the tag that SOPS writes~kind: Secret\nmetadata:\n    namespace: postgres\n    !!merge <<:\n        name: $name\n$vals
+a merged namespace~{kind: Secret, metadata: {name: $name, <<: {namespace: postgres}}, $vals}
+a merged name in a List~{kind: List, items: [{kind: Secret, metadata: {namespace: postgres, <<: {name: $name}}, $vals}]}
+a merged name in a map with a tag~{kind: Secret, metadata: !a {namespace: postgres, <<: {name: $name}}, $vals}
+a merge key in quotes~{kind: Secret, metadata: {namespace: postgres, "<<": {name: $name}}, $vals}
+merged metadata, in the second document~kind: ConfigMap\n---\nkind: Secret\n<<: {metadata: {name: $name, namespace: postgres}}\n$vals
+a merged name, with another document after it~{kind: Secret, metadata: {namespace: postgres, <<: {name: $name}}, $vals}\n---\nkind: ConfigMap
+a name that is there twice~{kind: Secret, metadata: {name: $name, namespace: postgres, name: other}, $vals}
+metadata that is there twice~{kind: Secret, metadata: {name: $name, namespace: postgres}, $vals, metadata: {labels: {a: b}}}
+a !!binary name~{kind: Secret, metadata: {name: !!binary $(printf '%s' "$name" | base64), namespace: postgres}, $vals}
+a !!binary key~{kind: Secret, metadata: {!!binary bmFtZQ==: $name, namespace: postgres}, $vals}
+EOF
+  while IFS='~' read -r what text; do
+    fresh_envs; printf '%b\n' "$text" > "$WORK/envs/fake/secrets.sops/bundle.yml"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: $what -> the saved value is applied, none generated" \
+      bash -c '[[ "$1" == *rc=0 && "$2" == "Secret/$3 " && "$4" == saved-value ]] && ! grep -q "^openssl" "$5"' _ "$out" "$(applied_objects)" "$name" "$(field "$WORK/applied")" "$CALLS"
+  done <<EOF
+values and a comment with <<~# <<: {a: b}\n{kind: Secret, metadata: {name: $name, namespace: postgres, annotations: {a: "<<", b: "x\\n<<: y"}}, $vals}
+another object with a key twice and a !!binary value~{kind: ConfigMap, data: {a: b, a: c}, binaryData: {d: !!binary cm8=}}\n---\n{kind: Secret, metadata: {name: $name, namespace: postgres}, $vals}
+aliases for the metadata, a name and a key~m: &m {name: &n $name, namespace: postgres}\nk: &k kind\n*k : Secret\nmetadata: *m\n$vals
+tags on the kind, the name and the metadata~{kind: !a Secret, metadata: !b {name: !c $name, namespace: !!str postgres}, $vals}
+documents with a directive, an end mark and an empty one~%YAML 1.1\n---\n---\nkind: ConfigMap\n...\n---\n{kind: Secret, metadata: {name: $name, namespace: postgres}, $vals}\n---
+EOF
+  if [[ -n "$age_recipient" ]]; then
+    for regex in '' '^(metadata|data|stringData)$' '^(data|stringData)$'; do
+      while IFS='~' read -r what text; do
+        fresh_envs; v="$WORK/envs/fake/secrets.sops/bundle.yml"; printf '%s\n' "$text" > "$WORK/clear.yaml"
+        command sops --encrypt --age "$age_recipient" ${regex:+--encrypted-regex "$regex"} "$WORK/clear.yaml" > "$v"
+        out="$(COND=1 SECRET=absent SOPS=real pg x x "$f")"
+        check "$f: real sops, encrypted_regex '$regex', $what -> failure with the reason, no new value" \
+          bash -c 'grep -qF "!!merge <<:" "$3" && [[ "$1" == *"/bundle.yml"*"merge keys (<<)"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS" "$v"
+      done <<EOF
+a merged name~{kind: Secret, metadata: {namespace: postgres, <<: {name: $name}}, $vals}
+a merged namespace~{kind: Secret, metadata: {name: $name, <<: {namespace: postgres}}, $vals}
+a merged name in a List~{kind: List, items: [{kind: Secret, metadata: {namespace: postgres, <<: {name: $name}}, $vals}]}
+EOF
+    done
+  fi
+  # base64 with line breaks: the API server takes it, and gets it as it was saved.
+  for b in '"c2F2ZWQt\ndmFsdWU=\n"' '"c2F2ZWQt\r\ndmFsdWU="'; do
+    for file in "$copy" "$plain"; do
+      fresh_envs; mkdir -p "${file%/*}"
+      printf '{kind: Secret, metadata: {name: %s, namespace: postgres}, data: {%s: dQ==, %s: %s}}\n' "$name" "$other_key" "$key" "$b" > "$file"
+      out="$(COND=1 SECRET=absent pg x x "$f")"
+      check "$f: ${file#"$WORK/envs/"} with line breaks in its base64 ($b) -> applied as it is" \
+        bash -c '[[ "$1" == *rc=0 && "$2" == "$3" ]]' _ "$out" "$(yq -N -o=json '.' "$WORK/applied" | jq -c ".data.$key")" "$b"
+    done
+  done
+  fresh_envs
+  printf 'kind: Secret\nmetadata: {name: %s, namespace: postgres}\ndata:\n  %s: dQ==\n  %s: |\n    c2F2ZWQt\n    dmFsdWU=\n' "$name" "$other_key" "$key" > "$copy"
+  out="$(COND=1 SECRET=absent pg x x "$f")"
+  check "$f: a block of base64 -> applied as it is" \
+    bash -c '[[ "$1" == *rc=0 && "$2" == "\"c2F2ZWQt\\ndmFsdWU=\\n\"" ]]' _ "$out" "$(yq -N -o=json '.' "$WORK/applied" | jq -c ".data.$key")"
+  for v in secrets.sops secrets.plain; do
+    fresh_envs; mkdir -p "$WORK/envs/fake/$v"; ln -s /nonexistent/file "$WORK/envs/fake/$v/bundle.yaml"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: a dangling link in $v -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+    fresh_envs; rm -rf "$WORK/envs/fake/$v"; ln -s /nonexistent/folder "$WORK/envs/fake/$v"
+    out="$(COND=1 SECRET=absent pg x x "$f")"
+    check "$f: $v is a dangling link -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+    # Root can read everything, so there is nothing to see as root.
+    [[ "$(id -u)" != 0 ]] || continue
+    for mode in "0600 $v" "0300 $v" "0000 $v" "0000 $v/bundle.yml" "0600"; do
+      fresh_envs; mkdir -p "$WORK/envs/fake/$v"; printf '%s\n' "$mine" > "$WORK/envs/fake/$v/bundle.yml"
+      file="$WORK/envs/fake"; [[ "$mode" != *" "* ]] || file="$file/${mode#* }"
+      chmod "${mode%% *}" "$file"
+      out="$(COND=1 SECRET=absent pg x x "$f")"
+      chmod 0700 "$file"
+      check "$f: copy in $v, mode ${mode%% *} on fake${file#"$WORK/envs/fake"} -> failure, no new value" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+    done
+  done
+  fresh_envs; printf -- '- a list\n' > "$WORK/envs/fake/secrets.sops/list.yaml"; : > "$WORK/envs/fake/secrets.sops/empty.yml"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: files without any object are no copy and no failure" \
+    bash -c '[[ "$1" == *rc=0 && "$2" == generated* ]]' _ "$out" "$(field "$WORK/applied")"
+  rm -rf "$WORK/envs"; mkdir -p "$WORK/envs/fake"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: a new environment without those folders -> a value is generated" \
+    bash -c '[[ "$1" == *rc=0 && "$2" == generated* ]]' _ "$out" "$(field "$WORK/applied")"
+  # Line breaks at the end of the value, which is the last thing in the file.
+  fresh_envs
+  printf 'kind: Secret\nmetadata: {name: %s, namespace: postgres}\nstringData:\n  %s: u\n  %s: |+\n    saved-value\n\n\n' "$name" "$other_key" "$key" > "$copy"
+  out="$(SECRET=absent pg x x "$f")"
+  check "$f: line breaks at the end of the saved value arrive" \
+    [ "$(yq -N -o=json '.' "$WORK/applied" | jq -c ".stringData.$key")" = '"saved-value\n\n\n"' ]
+
+  fresh_envs
+  out="$(SECRET=absent TRACE=1 pg x x "$f")"
+  check "$f: bash -x does not print the value" bash -c '[[ "$1" == *"+ "* && "$1" != *generated[0-9]* ]]' _ "$out"
+done
+unset RO_ROLE
+
+# The login Secrets of an existing cluster.
+for c in "SUPERUSER postgres-cluster-superuser" "APP postgres-cluster-app"; do
+  read -r v name <<< "$c"
+  out="$(export "$v=fail"; pg x x create_postgres_cluster)"
+  check "$name: failed read -> no Secret made" changed_nothing
+  check "$name: failed read -> exit 1" contains "$out" "rc=1"
+  out="$(export "$v=absent" TRACE=1; pg x x create_postgres_cluster)"
+  check "$name: absent -> created with a new password" \
+    bash -c '[[ "$1" == generated[0-9]* ]]' _ "$(yq -N 'select(.metadata.name == "'"$name"'") | .data.password | @base64d' "$WORK/applied")"
+  check "$name: the password is not in kubectl's arguments" bash -c 'grep -q "create" "$1" && ! grep -q "generated" "$1"' _ "$CALLS"
+  check "$name: bash -x does not print it" bash -c '[[ "$1" != *generated[0-9]* ]]' _ "$out"
+  out="$(export "$v=absent"; APPLY=fail pg x x create_postgres_cluster)"
+  check "$name: failed write -> exit 1" contains "$out" "rc=1"
+  check "$name: failed write -> kubectl's error, which can hold the password, is not shown" hidden "$out"
+  for b in fail decoder newline; do
+    out="$(export "$v=absent"; B64="$b" pg x x create_postgres_cluster)"
+    check "$name: base64 is broken ($b) -> exit 1, no Secret with an empty or another password" \
+      bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$WORK/applied"
+  done
+done
+SUPERUSER=absent APP=absent pg x x create_postgres_cluster >/dev/null
+check "postgres-cluster-app: user, host, port, dbname" \
+  [ "$(yq -N 'select(.metadata.name == "postgres-cluster-app") | .data | [.username, .host, .port, .dbname] | map(@base64d) | join(" ")' "$WORK/applied")" = \
+    "app postgres-cluster-rw.postgres.svc.cluster.local 5432 app" ]
+
+# The read-only login: unreadable is not "not configured".
+fresh_envs
+out="$(CLUSTER=absent RO_ROLE=reader RO=fail pg x x create_postgres_cluster)"
+check "new cluster: unreadable read-only Secret -> no Cluster manifest" changed_nothing
+check "new cluster: unreadable read-only Secret -> exit 1" contains "$out" "rc=1"
+out="$(CLUSTER=absent RO_ROLE=reader RO=absent APPLY=fail pg x x create_postgres_cluster)"
+check "new cluster: read-only Secret not written -> no Cluster manifest, exit 1" \
+  bash -c '[[ "$1" == *rc=1 ]] && ! grep -q "^kind: Cluster" "$2"' _ "$out" "$WORK/applied"
+out="$(CLUSTER=absent CLUSTER_AFTER=present RO_ROLE=reader pg x x create_postgres_cluster)"
+check "new cluster: with the Secret -> the manifest has the role and its password Secret" \
+  [ "$(yq -N 'select(.kind == "Cluster") | .spec.managed.roles[0] | .name + " " + .passwordSecret.name' "$WORK/applied")" = "reader ro" ]
+out="$(CLUSTER=absent CLUSTER_AFTER=fail pg x x create_postgres_cluster)"
+check "new cluster: unreadable after the wait -> exit 1" contains "$out" "rc=1"
+out="$(RO=fail CLUSTER=fail pg x x ensure_pg_readonly_role)"
+check "read-only role: not configured -> a skip, no failure" bash -c '[[ "$1" == rc=0 && ! -s "$2" ]]' _ "$out" "$CALLS"
+out="$(RO_ROLE=reader pg x x ensure_pg_readonly_role)"
+check "read-only role: added, and its session settings set" \
+  bash -c '[[ "$1" == *rc=0 ]] && grep -q "patch cluster" "$2" && grep -q "exec .* -q " "$2"' _ "$out" "$CALLS"
+for c in "RO=fail" "CLUSTER=fail" "CLUSTER_AFTER=fail" "PODS=fail" "ALTER=fail"; do
+  # shellcheck disable=SC2163
+  out="$(export "$c"; RO_ROLE=reader pg x x ensure_pg_readonly_role)"
+  check "read-only role: $c -> exit 1" contains "$out" "rc=1"
+done
+out="$(RO_ROLE=reader CLUSTER=absent pg x x ensure_pg_readonly_role)"
+check "read-only role: no cluster -> a skip" contains "$out" "rc=0"
+
+# The other steps of a run.
+out="$(PODS=fail pg x x enable_pgvector_extension)"
+check "pgvector: unreadable pods -> exit 1" contains "$out" "rc=1"
+out="$(PODS=absent pg x x enable_pgvector_extension)"
+check "pgvector: no pod -> a skip" contains "$out" "rc=0"
+out="$(pg x x enable_pgvector_extension)"
+check "pgvector: enabled in both databases" [ "$(grep -c 'CREATE EXTENSION' "$CALLS")" = 2 ]
+check "pgvector: the superuser password is not in kubectl's arguments" not_called supersecret
+out="$(CLUSTER=fail pg x x warn_pg_hba_md5)"
+check "pg_hba check: unreadable cluster -> exit 1" contains "$out" "rc=1"
+out="$(CLUSTER=fail pg x x ensure_cluster_backup)"
+check "scheduled backup: unreadable cluster -> exit 1" contains "$out" "rc=1"
+out="$(pg x x ensure_cluster_backup)"
+check "scheduled backup: applied" grep -q '^kind: ScheduledBackup' "$WORK/applied"
+out="$(APP=fail pg x x deploy_postgres_exporter)"
+check "PostgreSQL exporter: unreadable Secret -> exit 1" contains "$out" "rc=1"
+out="$(APP=absent pg x x deploy_postgres_exporter)"
+check "PostgreSQL exporter: no Secret -> a skip" bash -c '[[ "$1" == *rc=0 && ! -s "$2" ]]' _ "$out" "$CALLS"
+
+# --- 3. the MySQL exporter's password --------------------------------------------------------------
+echo "== 3. mysql.sh: exporter user and Secret carry the same password"
+{ cat "$WORK/xtrace.sh"
+  sed -n "/^MYSQL_ROOT_SH='/,/'\$/p" "$MY"
+  for f in read_live live_mysql_pod get_mysql_root_password get_mysql_pod get_mysql_host secret_manifest plain_password exporter_login; do fn_if "$MY" "$f"; done
+  for f in mysql_root apply_mysql_secret; do fn "$MY" "$f"; done
+  for f in install_percona_operator create_mysql_instance deploy_mysql_exporter provision_credentials; do fn "$MY" "$f"; done
+  # Its dashboard JSON has a lone } too, so this one is cut up to the line that calls it.
+  sed -n '/^deploy_mysql_dashboard() {$/,/^deploy_mysql_dashboard$/p' "$MY" | sed '$d'
+} > "$WORK/my.sh"
+# The pod: kubectl exec runs the script's own command here, with this mysql and this mounted Secret.
+mkdir -p "$WORK/bin" "$WORK/users-secret"; printf rootpw > "$WORK/users-secret/root"
+cat > "$WORK/bin/mysql" <<EOF
+#!/bin/sh
+users="$WORK/users"   # one file for each user, with its password
+if [ "\$1" = -uexporter ]; then
+  [ -z "\$LOGIN_ERROR" ] || { echo "\$LOGIN_ERROR" >&2; exit 1; }
+  [ -n "\$MYSQL_PWD" ] && [ -f "\$users/exporter" ] && [ "\$MYSQL_PWD" = "\$(cat "\$users/exporter")" ] && exit 0
+  echo "ERROR 1045 (28000): Access denied for user 'exporter'@'localhost' (using password: YES)" >&2; exit 1
+fi
+[ "\$1 \$MYSQL_PWD" = "-uroot rootpw" ] || exit 1
+sql="\$(cat)"
+printf '%s\n' "\$sql" >> "$WORK/sql"
+[ -n "\$sql" ] || exit 1
+[ -z "\$FAIL_SQL" ] || case "\$sql" in *"\$FAIL_SQL"*) echo "ERROR 1064 (42000): near '\$sql'" >&2; exit 1 ;; esac
+printf '%s\n' "\$sql" | tr ';' '\n' | while read -r s; do
+  case "\$s" in "CREATE USER IF NOT EXISTS '"*|"ALTER USER '"*) ;; *) continue ;; esac
+  user="\${s#*\'}"; user="\${user%%\'*}"; pw="\${s#*IDENTIFIED BY \'}"; pw="\${pw%%\'*}"
+  case "\$s" in
+    CREATE*) [ -f "\$users/\$user" ] || printf '%s' "\$pw" > "\$users/\$user" ;;
+    *) [ -f "\$users/\$user" ] || { echo "ERROR 1396 (HY000): no such user" >&2; exit 1; }
+       [ "\$(cat "\$users/\$user")" != "\$pw" ] || { echo "ERROR 3638 (HY000): the password history policy" >&2; exit 1; }
+       printf '%s' "\$pw" > "\$users/\$user" ;;
+  esac
+done
+EOF
+chmod +x "$WORK/bin/mysql"
+# my <password in the live Secret> [function] -> output and "rc=<n>"; EXPORTER_SECRET, OPERATOR, CRD
+# CLUSTER, ROOT_SECRET, PODS and OBS_NS are the states of the live objects, STATE is the cluster's status.
+# USER_PW is the password that the user exporter has in MySQL (none: there is no such user), LOGIN_ERROR
+# what its login says instead; HOST=fail|empty: get_mysql_host; RAND=fail|short: openssl rand.
+# SQL=<text>: the statement with that text fails; SECRET_WRITE=fail, APPLY=fail, HELM=fail; B64: the mode
+# of broken_base64; TRACE=1: set -x. A Secret that kubectl got is in secret.yaml, its values, encoded and
+# decoded, in secret-values; every other manifest is in exporter.yaml.
+# shellcheck disable=SC2329  # helpers of the sourced function
+my() {
+( for f in "$CALLS" "$WORK"/{sql,exec-args,secret-password,secret-values,secret.yaml,exporter.yaml}; do : > "$f"; done
+  rm -rf "$WORK/users"; mkdir "$WORK/users"
+  [[ -z "${USER_PW:-}" ]] || printf '%s' "$USER_PW" > "$WORK/users/exporter"
+  [[ -z "${SHOP_PW:-}" ]] || printf '%s' "$SHOP_PW" > "$WORK/users/shop"
+  log() { :; }; info() { :; }; warn() { echo "warn $*" >&2; }; err() { echo "err $*" >&2; }
+  pod_exec() { # -n mysql exec [-i] <pod> -c mysql -- sh -c <script> <args...>
+    printf '%s\n' "$*" >> "$WORK/exec-args"
+    [[ "$*" == *-uexporter* ]] || echo "mysql_root" >> "$CALLS"   # a login changes nothing
+    [[ "$*" == "-n mysql exec -i mysql-0 -c mysql -- sh -c "* ]] || return 1
+    shift 10
+    local script="${1//\/etc\/mysql\/mysql-users-secret/$WORK/users-secret}"; shift
+    PATH="$WORK/bin:$PATH" FAIL_SQL="${SQL:-}" LOGIN_ERROR="${LOGIN_ERROR:-}" sh -c "$script" "$@"
+  }
+  got_manifest() { # stdin
+    cat > "$WORK/got.yaml"
+    [[ "$(yq -N .kind "$WORK/got.yaml")" == Secret ]] || { echo "kubectl $*" >> "$CALLS"; mv "$WORK/got.yaml" "$WORK/exporter.yaml"; [[ "${APPLY:-ok}" == ok ]]; return; }
+    echo "secret $(yq -N .metadata.name "$WORK/got.yaml")" >> "$CALLS"; [[ "${SECRET_WRITE:-ok}" == ok ]] || { echo "error: refused, the patch: $(cat "$WORK/got.yaml")" >&2; return 1; }
+    mv "$WORK/got.yaml" "$WORK/secret.yaml"
+    yq -N '.data.MYSQL_PASSWORD // "" | @base64d' "$WORK/secret.yaml" | tr -d '\n' > "$WORK/secret-password"
+    yq -N '.data[] | (., @base64d)' "$WORK/secret.yaml" > "$WORK/secret-values"
+  }
+  # shellcheck disable=SC2120  # the script calls it with -d
+  [[ "${B64:-ok}" == ok ]] || base64() { broken_base64 "$B64" "$@"; }
+  helm() { echo "helm $*" >> "$CALLS"; [[ "${HELM:-ok}" == ok ]]; }
+  both() { MYSQL_READY=false; create_mysql_instance; deploy_mysql_exporter; }
+  sleep() { :; }
+  live="$1"
+  kubectl() {
+    case "$*" in
+      *" exec "*) pod_exec "$@" ;;
+      *"get secret mysql-exporter-credentials"*)
+        local name=''; [[ "$*" != *'{.metadata.name}/'* ]] || name=mysql-exporter-credentials/
+        answer "${EXPORTER_SECRET:-present}" "$name$(printf '%s' "$live" | command base64)" "$@" ;;
+      *"get secret"*) answer "${ROOT_SECRET:-present}" cm9vdHB3 "$@" ;;
+      *"get pods"*) answer "${PODS:-present}" mysql-0 "$@" ;;
+      *"get ns observability"*) answer "${OBS_NS:-present}" ns "$@" ;;
+      *"get crd"*) answer "${CRD:-present}" crd/x "$@" ;;
+      *"get ns"*) answer present ns "$@" ;;
+      *"get deploy ps-operator"*) answer "${OPERATOR:-present}" deployment/ps-operator "$@" ;;
+      *"get perconaservermysql"*state*) answer "$(cluster_state)" "${STATE:-ready}" "$@" ;;
+      *"get perconaservermysql"*) answer "$(cluster_state)" ps/mysql "$@" ;;
+      *"rollout status"*) ;;
+      *"apply -f -"*) got_manifest "$@" ;;
+      *"apply"*) echo "kubectl $*" >> "$CALLS"; [[ "${APPLY:-ok}" == ok ]] || { echo "error: refused, the patch: $(cat "${!#}")" >&2; return 1; } ;;
+    esac
+  }
+  # shellcheck disable=SC2034
+  NAMESPACE_MYSQL=mysql PERCONA_NAMESPACE=percona PERCONA_PS_OPERATOR_VERSION=1 SKIP_OPERATOR=false FORCE_CLEANUP="${CLEANUP:-false}"
+  # shellcheck disable=SC2034
+  ENV_NAME=fake ENVS_ROOT="$WORK/envs" APP_ID=shop MYSQL_READY=true NAMESPACE_OBSERVABILITY=observability
+  # shellcheck disable=SC2034
+  MYSQL_CLUSTER_NAME=mysql MYSQL_IMAGE=x MYSQL_STORAGE_CLASS=x MYSQL_STORAGE_SIZE=1Gi
+  # shellcheck disable=SC1091
+  source "$WORK/my.sh"
+  case "${HOST:-}" in
+    fail) get_mysql_host() { return 1; } ;;
+    empty) get_mysql_host() { :; } ;;
+  esac
+  case "${RAND:-}" in
+    fail) openssl() { [[ "$1" != rand ]] || return 1; command openssl "$@"; } ;;
+    short) openssl() { if [[ "$1" == rand ]]; then echo c2hvcnQ=; else command openssl "$@"; fi; } ;;
+  esac
+  set +e
+  # shellcheck disable=SC2086  # a function and its argument
+  ( set -e; [[ -z "${TRACE:-}" ]] || set -x; ${2:-deploy_mysql_exporter} ) 2>&1; echo "rc=$?" )
+}
+template() { yq 'select(.kind == "Deployment") | .spec.template' "$WORK/exporter.yaml"; }
+EXPORTER_SECRET=absent my "" >/dev/null
+pw="$(cat "$WORK/secret-password")"
+sql="$(cat "$WORK/sql")"
+check "a password was generated" [ -n "$pw" ]
+check "the order is user, Secret, Deployment" \
+  [ "$(uniq "$CALLS" | tr '\n' ' ')" = "mysql_root secret mysql-exporter-credentials kubectl apply -f - " ]
+check "a new user is created with that password, then granted, and never altered" \
+  bash -c '[[ "$1" == "CREATE USER IF NOT EXISTS '"'exporter'@'%'"' IDENTIFIED BY '"'"'$2'"'"' WITH MAX_USER_CONNECTIONS 3;"*GRANT* && "$1" != *"ALTER USER"* ]]' _ "$sql" "$pw"
+EXPORTER_SECRET=absent USER_PW=other-pw my "" >/dev/null
+check "no Secret, but the user is there -> both get one new password" \
+  bash -c '[[ -n "$1" && "$1" != other-pw && "$1" == "$2" ]]' _ "$(cat "$WORK/secret-password")" "$(cat "$WORK/users/exporter")"
+for c in "ERROR 3118 (HY000): Access denied. Account is locked." "ERROR 2002 (HY000): x"; do
+  out="$(EXPORTER_SECRET=absent LOGIN_ERROR="$c" my "")"
+  check "the new user's login fails with '${c%%:*}' -> exit 1, no ALTER USER, no Secret, no Deployment, and not 'nothing was changed'" \
+    bash -c '[[ "$1" == *rc=1 && "$1" != *"othing was changed"* && "$(sort -u "$2")" == mysql_root ]] && ! grep -q "ALTER USER" "$3"' _ "$out" "$CALLS" "$WORK/sql"
+done
+USER_PW=other-pw my "already-there" >/dev/null
+check "a re-run keeps the Secret's password" [ "$(cat "$WORK/secret-password")" = "already-there" ]
+check "... and sets it on a user that has another one" contains "$(cat "$WORK/sql")" "ALTER USER 'exporter'@'%' IDENTIFIED BY 'already-there'"
+for c in "USER_PW=already-there" "LOGIN_ERROR=ERROR 1226 (42000): User 'exporter' has exceeded the 'max_user_connections' resource" \
+         "LOGIN_ERROR=ERROR 1203 (42000): User exporter already has more than 'max_user_connections' active connections"; do
+  # shellcheck disable=SC2163  # an assignment
+  out="$(export "$c"; SQL='IDENTIFIED BY' my "already-there")"
+  check "the user has the Secret's password (${c:0:22}) -> its account is not changed, only the grant, exit 0" \
+    bash -c '[[ "$1" == *rc=0 && "$(cat "$2")" == "GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO "* && "$3" == already-there ]]' _ "$out" "$WORK/sql" "$(cat "$WORK/secret-password")"
+done
+check "the login's password is not in kubectl's arguments" bash -c 'grep -q -- -uexporter "$1" && ! grep -q already-there "$1"' _ "$WORK/exec-args"
+for c in "ERROR 2002 (HY000): Can't connect to local MySQL server" "ERROR 1862 (HY000): already-there" \
+         "ERROR 3118 (HY000): Access denied for user 'exporter'. Account is locked. already-there" "error: unable to upgrade connection: already-there"; do
+  out="$(LOGIN_ERROR="$c" my "already-there")"
+  check "the login fails with '${c%%:*}' -> exit 1, nothing changed, the error text is not shown" \
+    bash -c '[[ "$1" == *"Could not find out"*"Nothing was changed"*rc=1 && "$1" != *already-there* && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+out="$(LOGIN_ERROR="ERROR 3118 (HY000): Account is locked." my "already-there")"
+check "a locked account -> the advice is to unlock it" \
+  bash -c '[[ "$1" == *"(mysql: ERROR 3118)"*"ERROR 3118: the account is locked; unlock it"*"ACCOUNT UNLOCK"* ]]' _ "$out"
+check "... and deleting the Secret is the advice for an expired password only" \
+  [ "$(grep 'delete Secret' <<< "$out" | grep -vc 'ERROR 1862: its password has expired')" = 0 ]
+for c in HOST=fail HOST=empty; do
+  # shellcheck disable=SC2163
+  out="$(export "$c"; my "already-there")"
+  check "MySQL's host name: $c -> exit 1, nothing changed" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+for c in RAND=fail RAND=short; do
+  # shellcheck disable=SC2163
+  out="$(export "$c"; EXPORTER_SECRET=absent my "")"
+  check "new password: $c -> exit 1 before any SQL" bash -c '[[ "$1" == *"Could not generate"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+my "already-there" >/dev/null
+first="$(template)"
+my "already-there" >/dev/null
+check "the same password -> the same pod template, no restart" [ "$first" = "$(template)" ]
+my "changed" >/dev/null
+check "a changed password -> another pod template, so the exporter restarts" [ "$first" != "$(template)" ]
+check "the password itself is not in the manifest" lacks "$(cat "$WORK/exporter.yaml")" "changed"
+out="$(EXPORTER_SECRET=fail my "already-there")"
+check "failed Secret read -> no ALTER USER, no new Secret, no Deployment" changed_nothing
+check "failed Secret read -> exit 1, names the Secret, without kubectl's error" \
+  bash -c '[[ "$1" == *"mysql-exporter-credentials (kubectl"*"error is not shown"*rc=1 && "$1" != *"TLS handshake"* ]]' _ "$out"
+for c in "OPERATOR=fail" "OPERATOR=fail CRD=fail"; do
+  # shellcheck disable=SC2163
+  out="$(for w in $c; do export "$w"; done; my "" install_percona_operator)"
+  check "MySQL operator: $c -> no helm call" changed_nothing
+  check "MySQL operator: $c -> exit 1" contains "$out" "rc=1"
+done
+OPERATOR=absent CRD=absent my "" install_percona_operator >/dev/null
+check "MySQL operator: absent -> installed" grep -q '^helm upgrade --install ps-operator' "$CALLS"
+out="$(CLUSTER=fail my "" create_mysql_instance)"
+check "MySQL cluster: failed read -> no new root password, no manifest" changed_nothing
+check "MySQL cluster: failed read -> exit 1" contains "$out" "rc=1"
+
+for c in 'CREATE USER' 'ALTER USER' GRANT; do
+  out="$(SQL="$c" USER_PW=other-pw my "already-there")"
+  check "failed $c, Secret there -> exit 1, no Secret and no Deployment applied, no password shown" \
+    bash -c '[[ "$1" == *rc=1 && "$1" != *already-there* && "$(sort -u "$2")" == mysql_root ]]' _ "$out" "$CALLS"
+done
+for c in 'CREATE USER' GRANT; do
+  out="$(SQL="$c" EXPORTER_SECRET=absent my "")"
+  check "failed $c, no Secret, MySQL ready -> exit 1, nothing applied" \
+    bash -c '[[ "$1" == *rc=1 && "$(sort -u "$2")" == mysql_root ]]' _ "$out" "$CALLS"
+  out="$(SQL="$c" EXPORTER_SECRET=absent STATE=initializing my "" both)"
+  check "failed $c, no Secret, MySQL still starting (first install) -> skipped, nothing applied" \
+    bash -c '[[ "$1" == *"not ready yet"*"user did not finish"*rc=0 && "$1" != *"not be created"* && "$(sort -u "$2")" == mysql_root ]]' _ "$out" "$CALLS"
+  out="$(SQL="$c" EXPORTER_SECRET=absent my "" both)"
+  check "failed $c, no Secret, MySQL seen ready in this run -> exit 1" contains "$out" "rc=1"
+done
+out="$(EXPORTER_SECRET=absent SECRET_WRITE=fail my "")"
+check "Secret not written -> kubectl's error, which can hold the password, is not shown" hidden "$out"
+check "SQL done, Secret not written -> exit 1, no Deployment" \
+  bash -c '[[ "$1" == *rc=1 ]] && ! grep -q "^kubectl" "$2"' _ "$out" "$CALLS"
+EXPORTER_SECRET=absent USER_PW="$(cat "$WORK/users/exporter")" my "" >/dev/null
+pw="$(cat "$WORK/secret-password")"
+check "... the rerun converges: user, MYSQL_PASSWORD and .my.cnf have one password" \
+  bash -c '[[ -n "$1" && "$1" == "$(cat "$2/users/exporter")" ]] && grep -qxF "password=$1" "$2/secret-values"' _ "$pw" "$WORK"
+out="$(APPLY=fail my "already-there")"
+check "failed Deployment apply -> exit 1" contains "$out" "rc=1"
+out="$(my "")"
+check "Secret there without MYSQL_PASSWORD -> no new password, nothing applied" changed_nothing
+check "Secret there without MYSQL_PASSWORD -> exit 1, says so" \
+  bash -c '[[ "$1" == *"has no MYSQL_PASSWORD"*rc=1 ]]' _ "$out"
+# A password that would not arrive unchanged in the SQL, in .my.cnf and in the Secret.
+for v in $'live-secret-pw\n' $'live-secret\npw' "live-secret'pw" 'live-secret\pw' 'live-secret pw' 'live-secret#pw' 'live-secret"pw' 'live-secret-pé'; do
+  out="$(my "$v")"
+  check "exporter password $(printf %q "$v"): refused before any SQL, not shown" \
+    bash -c '[[ "$1" == *"does not support"*"Delete the Secret to get a new password"*rc=1 && "$1" != *live-secret* && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+my 'aZ09+/=_.:@~-' >/dev/null
+check "every supported character arrives unchanged" [ "$(cat "$WORK/secret-password")" = 'aZ09+/=_.:@~-' ]
+for b in fail decoder newline; do
+  out="$(EXPORTER_SECRET=absent B64="$b" my "")"
+  check "base64 is broken ($b), new password -> exit 1, nothing changed, not even the user" \
+    bash -c '[[ "$1" == *"nothing was changed"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+out="$(B64=fail my "already-there")"
+check "failed base64, Secret there -> exit 1, nothing changed" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+out="$(CLUSTER=absent CLUSTER_AFTER=present B64=fail my "" create_mysql_instance)"
+check "MySQL cluster: failed base64 -> exit 1, no Secret, no cluster" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+out="$(CLUSTER=absent CLUSTER_AFTER=present SECRET_WRITE=fail my "" create_mysql_instance)"
+check "MySQL cluster: Secret not written -> exit 1, no cluster" \
+  bash -c '[[ "$1" == *rc=1 && "$(cat "$2")" == "secret mysql-secrets" ]]' _ "$out" "$CALLS"
+check "MySQL cluster: ... and kubectl's error is not shown" hidden "$out"
+for c in ROOT_SECRET=fail PODS=fail; do
+  # shellcheck disable=SC2163
+  out="$(export "$c"; my "already-there")"
+  check "exporter: $c -> exit 1, nothing changed" bash -c '[[ "$1" == *rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
+done
+out="$(TRACE=1 my "live-secret-pw")"
+check "bash -x: neither the password nor .my.cnf is in the trace" \
+  bash -c '[[ "$1" == *"+ "* && "$1" != *live-secret-pw* && "$1" != *"$2"* && "$1" != *"[client]"* ]]' _ "$out" "$(printf live-secret-pw | base64)"
+check "bash -x: tracing is on again for the Deployment" contains "${out##*xtrace_restore}" "+ kubectl apply"
+out="$(EXPORTER_SECRET=absent TRACE=1 my "")"
+check "bash -x: a new password is not in the trace either" lacks "$out" "$(cat "$WORK/secret-password")"
+out="$(CLUSTER=absent CLUSTER_AFTER=present TRACE=1 my "" create_mysql_instance)"
+leaked=no
+while IFS= read -r v; do
+  [[ ${#v} -lt 20 || "$out" != *"$v"* ]] || leaked=yes
+done < "$WORK/secret-values"
+check "bash -x: a new cluster's passwords are not in the trace" [ "$leaked" = no ]
+check "MySQL cluster: its Secret has seven different passwords, and comes before the cluster" \
+  bash -c '[[ "$1" == "mysql-secrets heartbeat monitor operator orchestrator replication root xtrabackup 7" && "$(head -1 "$2")" == "secret mysql-secrets" && "$(sed -n 2p "$2")" == "kubectl apply -f -"* ]]' _ \
+  "$(yq -o=json "$WORK/secret.yaml" | jq -r '[.metadata.name] + (.data | keys) + [.data | map(@base64d | select(length == 32)) | unique | length] | join(" ")')" "$CALLS"
+out="$(CLUSTER=absent CLUSTER_AFTER=fail my "" create_mysql_instance)"
+check "MySQL cluster: unreadable after the wait -> exit 1" contains "$out" "rc=1"
+out="$(CLEANUP=true HELM=fail my "" install_percona_operator)"
+check "MySQL --force-cleanup: a failed uninstall stops the run" \
+  bash -c '[[ "$1" == *rc=1 && "$(cat "$2")" == "helm uninstall"* && "$(grep -c . "$2")" == 1 ]]' _ "$out" "$CALLS"
+check "MySQL --force-cleanup: nothing to remove is no failure (--ignore-not-found)" grep -q '^helm uninstall .*--ignore-not-found' "$CALLS"
+out="$(OBS_NS=fail my "" deploy_mysql_dashboard)"
+check "MySQL dashboard: unreadable namespace -> exit 1, not 'not found'" contains "$out" "rc=1"
+out="$(OBS_NS=absent my "" deploy_mysql_dashboard)"
+check "MySQL dashboard: no observability -> a skip" bash -c '[[ "$1" == *rc=0 && ! -s "$2" ]]' _ "$out" "$CALLS"
+
+out="$(SQL='GRANT' my "" "provision_credentials shop")"
+check "app credentials: failed GRANT -> exit 1, no Secret" \
+  bash -c '[[ "$1" == *rc=1 ]] && ! grep -q "^kubectl" "$2"' _ "$out" "$CALLS"
+check "app credentials: the password is set after the grant" contains "$(sed '/GRANT/!d; s/.*GRANT//' "$WORK/sql")" "ALTER USER"
+out="$(TRACE=1 my "" "provision_credentials shop")"
+pw="$(yq -r '.stringData.MYSQL_PASSWORD // ""' "$WORK/envs/fake/secrets.plain/shop-db.secret.yaml" 2>/dev/null || true)"
+check "app credentials: applied" bash -c '[[ "$1" == *rc=0 ]] && grep -q "^kubectl apply -f " "$2"' _ "$out" "$CALLS"
+check "app credentials: bash -x does not print the password" bash -c '[[ -n "$1" && "$2" != *"$1"* ]]' _ "$pw" "$out"
+check "app credentials: a new user has the password of the Secret" [ "$pw" = "$(cat "$WORK/users/shop")" ]
+SHOP_PW=other-pw my "" "provision_credentials shop" >/dev/null
+check "app credentials: an existing user gets it too" \
+  [ "$(yq -r '.stringData.MYSQL_PASSWORD' "$WORK/envs/fake/secrets.plain/shop-db.secret.yaml" 2>/dev/null)" = "$(cat "$WORK/users/shop")" ]
+out="$(SQL='ALTER USER' my "" "provision_credentials shop")"
+check "app credentials: failed SQL -> exit 1, without mysql's error, which can quote the password" \
+  bash -c '[[ "$1" == *"error is not shown"*rc=1 && "$1" != *"IDENTIFIED BY"* ]]' _ "$out"
+out="$(APPLY=fail my "" "provision_credentials shop")"
+check "app credentials: Secret refused -> exit 1" contains "$out" "rc=1"
+check "app credentials: ... and kubectl's error is not shown" hidden "$out"
+
+my "already-there" >/dev/null
+check "MySQL exporter: its only argument is --config.my-cnf with the mounted file" \
+  [ "$(template | yq '.spec.containers[0].args | join(" ")')" = "--config.my-cnf=/etc/mysql-exporter/.my.cnf" ]
+check "MySQL exporter: that file is the .my.cnf of the Secret that was written, with user, password, host and port" \
+  bash -c '[[ "$1" == "$2" && "$3" == "$4" ]]' _ \
+  "$(template | yq -o=json | jq -r '.spec as $s | $s.containers[0].volumeMounts[] | . as $m | $s.volumes[] | select(.name == $m.name) | .secret | .secretName + " " + .items[0].key + " " + $m.mountPath + "/" + .items[0].path')" \
+  "$(yq .metadata.name "$WORK/secret.yaml") .my.cnf $(template | yq '.spec.containers[0].args[0] | sub("--config.my-cnf=", "")')" \
+  "$(yq '.data[".my.cnf"] | @base64d' "$WORK/secret.yaml")" \
+  $'[client]\nuser=exporter\npassword=already-there\nhost=mysql-mysql.mysql.svc.cluster.local\nport=3306'
+check "the manifest parses" bash -c 'yq eval -e "select(.kind == \"Deployment\")" "$1" >/dev/null' _ "$WORK/exporter.yaml"
+
+# --- 4. dashboard files that the values no longer list -----------------------------------------------
+echo "== 4. observability.sh: prune-dashboards"
+fn "$OBS" grafana_prune_init_container > "$WORK/prune-fn.sh"
+cat > "$WORK/values.yaml" <<'YAML'
+dashboards:
+  default:
+    logs: {gnetId: 1}
+  kubernetes:
+    # a comment
+    nodes: {gnetId: 2}
+    empty-today: {gnetId: 3}
+  postgresql: {}
+YAML
+# shellcheck disable=SC2034,SC2329
+prune() { # <values file> -> the rendered block
+  ( warn() { echo "warn $*" >&2; }
+    # shellcheck disable=SC2030  # only for this subshell
+    CURL_IMAGE_TAG=1.2.3 CURL_IMAGE_SHA=abc
+    # shellcheck disable=SC1091
+    source "$WORK/prune-fn.sh"
+    grafana_prune_init_container "$1" )
+}
+prune "$WORK/values.yaml" > "$WORK/block.yaml"
+check "one init container, same image as the download" \
+  [ "$(yq '.extraInitContainers | length' "$WORK/block.yaml") $(yq '.extraInitContainers[0].image' "$WORK/block.yaml")" = "1 docker.io/curlimages/curl:1.2.3@sha256:abc" ]
+check "no Helm template markers (the chart runs the block through tpl)" lacks "$(cat "$WORK/block.yaml")" "{{"
+D="$(cd "$WORK" && pwd -P)/dashboards"   # the script compares real paths; $TMPDIR is behind a link on macOS
+mkdir -p "$D/default" "$D/kubernetes" "$D/postgresql" "$D/shared" "$D/other"
+for f in default/logs kubernetes/nodes kubernetes/pods postgresql/old shared/mine other/mine; do echo '{}' > "$D/$f.json"; done
+: > "$D/kubernetes/empty-today.json"; : > "$D/kubernetes/gone upstream.json"; echo x > "$D/kubernetes/notes.txt"
+yq '.extraInitContainers[0].args[0]' "$WORK/block.yaml" | sed "s#/var/lib/grafana/dashboards#$D#" > "$WORK/prune.sh"
+check "the script exits 0" bash -c 'sh "$1" > "$2"' _ "$WORK/prune.sh" "$WORK/prune.out"
+left="$(cd "$D" && find . -type f | sort | tr '\n' ' ')"
+check "only the unlisted dashboards of those folders are gone ($left)" [ "$left" = \
+  "./default/logs.json ./kubernetes/empty-today.json ./kubernetes/nodes.json ./kubernetes/notes.txt ./other/mine.json ./shared/mine.json " ]
+check "a listed but empty file is reported" grep -q 'WARNING: kubernetes/empty-today.json is empty' "$WORK/prune.out"
+check "each removal is logged" [ "$(grep -c '^removing ' "$WORK/prune.out")" = 3 ]
+check "a missing dashboards folder -> exit 0" sh -c 'sed "s#$2#/nonexistent-dir#" "$1" | sh 2>/dev/null' _ "$WORK/prune.sh" "$D"
+# Links and paths that lead out of the provider's own folder.
+rm -rf "$D"; mkdir -p "$D/default" "$D/shared" "$WORK/outside/up"
+D="$(cd "$D" && pwd -P)"
+for f in "$D/default/logs" "$D/default/old" "$D/shared/mine" "$WORK/outside/theirs" "$WORK/up"; do echo '{}' > "$f.json"; done
+ln -s default "$D/kubernetes"; ln -s "$WORK/outside" "$D/postgresql"
+sh "$WORK/prune.sh" > "$WORK/prune.out" 2>&1
+check "a linked provider folder: a dashboard that another provider lists stays" [ -e "$D/default/logs.json" ]
+check "a linked provider folder: files outside the dashboards stay" [ -e "$WORK/outside/theirs.json" ]
+check "a linked provider folder is skipped, and says so" [ "$(grep -c '^skipping ' "$WORK/prune.out")" = 2 ]
+check "... the real folder is still cleaned" [ ! -e "$D/default/old.json" ]
+rm "$D/postgresql" "$D/kubernetes"; mv "$D" "$D.real"; ln -s "$D.real" "$D"; echo '{}' > "$D.real/default/old.json"
+sh "$WORK/prune.sh" > "$WORK/prune.out" 2>&1
+check "the dashboards folder itself is a link -> nothing is deleted" [ -e "$D.real/default/old.json" ]
+printf 'dashboards: {}\n' > "$WORK/none.yaml"
+out="$(prune "$WORK/none.yaml" 2>&1)"
+check "no dashboards in the values -> no container that would delete everything" lacks "$out" "extraInitContainers"
+check "... and a warning" contains "$out" "warn No dashboards"
+printf 'adminPassword: x\n' > "$WORK/nokey.yaml"
+out="$(prune "$WORK/nokey.yaml" 2>&1 || true)"
+check "no dashboards key -> no container either" lacks "$out" "extraInitContainers"
+# The step of the script itself, from the call to the line before the values are used.
+sed -n '/^  grafana_prune_block=/,/^  grafana_values_guard "\$grafana_values"$/p' "$OBS" | sed '$d' > "$WORK/prune-step.sh"
+# shellcheck disable=SC2030,SC2034,SC2329  # read by the pieces of the script
+prune_step() { # <values file>: adds the block to the file, as a run does; FAIL=<yq|jq|tr|block>,
+# or a list that is short without a failure: FAIL=<yq-short|jq-short|jq-cut|jq-end>, or an unknown count: FAIL=count
+  ( set +e
+    ( set -e
+      warn() { echo "warn $*" >&2; }
+      CURL_IMAGE_TAG=1.2.3 CURL_IMAGE_SHA=abc grafana_values="$1"
+      # shellcheck disable=SC1091
+      source "$WORK/prune-fn.sh"
+      # Part of the output, then a failure.
+      case "${FAIL:-}" in
+        yq) yq() { command yq -o=yaml "${@/-o=json/}" 2>/dev/null | head -n 1; return 1; } ;;
+        jq) jq() { command jq "$@" | cut -d' ' -f1; return 1; } ;;
+        tr) tr() { command tr "$@" | cut -d' ' -f1; return 1; } ;;
+        yq-short) yq() { if [[ "$*" == *-o=json* ]]; then command yq "$@" | command jq -c 'del(.kubernetes.nodes)'; else command yq "$@"; fi; } ;;
+        jq-short) jq() { command jq "$@" | sed 's/ [^ ]*$//'; } ;;
+        jq-cut) jq() { command jq "$@" | sed 's/........$//'; } ;;   # inside the last word: the count is right
+        jq-end) jq() { command jq "$@" | sed 's/.$//'; } ;;
+        count) yq() { [[ "$*" != *length* ]] || return 1; command yq "$@"; } ;;
+        block) grafana_prune_init_container() { printf 'extraInitContainers:\n  - name: prune-dashboards\n'; return 1; } ;;
+      esac
+      # shellcheck disable=SC1091
+      source "$WORK/prune-step.sh" ) 2>&1; echo "rc=$?" )
+}
+cp "$WORK/values.yaml" "$WORK/step.yaml"; out="$(prune_step "$WORK/step.yaml")"
+check "the script adds the container to the Grafana values" \
+  [ "$(yq '.extraInitContainers | map(.name) | join(" ")' "$WORK/step.yaml") $out" = "prune-dashboards rc=0" ]
+for v in yq jq tr block yq-short jq-short jq-cut jq-end count; do
+  cp "$WORK/values.yaml" "$WORK/step.yaml"; out="$(FAIL=$v prune_step "$WORK/step.yaml")"
+  # The script has no tr here any more; when it does not fail, the container has the whole list.
+  if [[ "$out" == *warn* || "$v" != tr ]]; then
+    check "a list cut short ($v fails) -> no container, the values stay whole, a warning" \
+      bash -c '[[ "$1" == *"not cleaned up in this run"*rc=0 && "$(yq ". | keys | join(\" \")" "$2")" == dashboards ]]' _ "$out" "$WORK/step.yaml"
+  else
+    check "a failing tr cuts nothing from the list" grep -q 'keep=" default/logs.json kubernetes/empty-today.json kubernetes/nodes.json "' "$WORK/step.yaml"
+  fi
+done
+while IFS= read -r v; do
+  printf 'dashboards:\n  default: {logs: {}}\n  %s\n' "$v" > "$WORK/step.yaml"
+  out="$(prune_step "$WORK/step.yaml")"
+  check "refused, no container: $v" \
+    bash -c '[[ "$1" == *"not cleaned up in this run"*rc=0 && "$(yq .extraInitContainers "$2")" == null ]]' _ "$out" "$WORK/step.yaml"
+done <<'EOF'
+two words: {x: {}}
+"..": {x: {}}
+../dashboards/shared: {x: {}}
+"*": {x: {}}
+"": {x: {}}
+"line\nbreak": {x: {}}
+"end\n": {x: {}}
+kubernetes: {two words: {}}
+kubernetes: {"line\nbreak": {}}
+kubernetes: {"end\n": {}}
+kubernetes: {"$(id)": {}}
+kubernetes: {a/b: {}}
+kubernetes: [x]
+kubernetes: {on: {}}
+kubernetes: {No: {}}
+kubernetes: {y: {}}
+kubernetes: {TRUE: {}}
+kubernetes: {null: {}}
+kubernetes: {1e3: {}}
+kubernetes: {0x10: {}}
+kubernetes: {2001-01-01: {}}
+off: {x: {}}
+EOF
+printf 'dashboards:\n  default: {on-call: {}, node: {}, _yes: {}}\n' > "$WORK/step.yaml"; prune_step "$WORK/step.yaml" >/dev/null
+check "a name that only starts like such a word is fine" \
+  grep -qF 'keep=" default/_yes.json default/node.json default/on-call.json "' "$WORK/step.yaml"
+
+# The Secrets of observability.sh, when the API server refuses them. The functions and, for the code
+# between them, the lines from <1> to the last one before <2> (both regular expressions).
+for f in ensure_grafana_pg_readonly prometheus_export_secret_object prometheus_export_store_secret prometheus_export_ensure_secret; do fn "$OBS" "$f"; done > "$WORK/obs-fn.sh"
+obs_piece() { sed -n "/$1/,/$2/p" "$OBS" | sed '$d'; }
+obs_piece 'create secret generic alertmanager-deadman ' '^    fi$' > "$WORK/deadman.sh"
+obs_piece 'kubectl -n default get secret resend-api-key -o yaml' '^    fi$' > "$WORK/resend.sh"
+obs_piece 'create secret generic grafana-dex-secret ' 'cat >> "\$grafana_values" <<EOF$' > "$WORK/dex.sh"
+# shellcheck disable=SC2034,SC2329  # read by the pieces of the script
+refused() { # <piece or function>: every apply fails, every value is saved-value
+  ( set +e
+    ( set -e
+      log() { :; }; info() { :; }; warn() { echo "warn $*" >&2; }; err() { echo "err $*" >&2; }
+      provision::assert_plaintext_ignored() { :; }
+      sops() { cat "$2"; echo 'Input string saved-value does not match' >&2; }
+      kubectl() {
+        case "$*" in
+          *"create secret "*) echo "{kind: Secret, stringData: {x: saved-value}}" ;;
+          *" get secret resend-api-key "*) echo "{kind: Secret, stringData: {x: saved-value}}" ;;
+          *" get pod "*) echo pod ;;
+          *" get "*|*" exec "*) ;;
+          *apply*) echo "error: refused, the patch: $(cat "${!#}" 2>/dev/null || cat)" >&2; return 1 ;;
+        esac
+      }
+      ENVS_ROOT="$WORK/envs" ENV_NAME=fake REPO_ROOT=/nonexistent NAMESPACE_OBSERVABILITY=observability
+      PROMETHEUS_EXPORT_SECRET=export PROMETHEUS_EXPORT_USER=u ALERTMANAGER_DEADMAN_URL=saved-value DEX_CLIENT_SECRET_GRAFANA=saved-value
+      UCE_GRAFANA_PG_SECRET=uce UCE_GRAFANA_PG_PASSWORD=saved-value UCE_PG_DATABASE=d UCE_PG_RO_ROLE=r UCE_PG_DATASOURCE_READY=''
+      # shellcheck disable=SC1091
+      source "$WORK/obs-fn.sh"
+      case "$1" in
+        *.sh)
+          # shellcheck disable=SC1090
+          source "$WORK/$1" ;;
+        store) echo '{"kind": "Secret", "data": {"password": "saved-value"}}' | prometheus_export_store_secret true ;;
+        restore) prometheus_export_ensure_secret ;;
+        # Called as the script calls it.
+        grafana) ensure_grafana_pg_readonly || true; echo "datasource=$UCE_PG_DATASOURCE_READY" ;;
+      esac ) 2>&1; echo "rc=$?" )
+}
+fresh_envs; echo '{kind: Secret, stringData: {x: saved-value}}' > "$WORK/envs/fake/secrets.sops/export.yaml"
+for c in deadman.sh resend.sh dex.sh store restore; do
+  out="$(refused "$c")"
+  check "a refused Secret (${c%.sh}) -> exit 1, reported without the value" \
+    bash -c '[[ "$1" == *"not shown"*rc=1 && "$1" != *saved-value* && "$1" != *"the patch:"* ]]' _ "$out"
+done
+out="$(refused grafana)"
+check "a refused Secret (Grafana's PostgreSQL login) -> a warning without the value, no datasource, the run goes on" \
+  bash -c '[[ "$1" == *"warn "*"not shown"*datasource=false*rc=0 && "$1" != *saved-value* && "$1" != *"the patch:"* ]]' _ "$out"
+
+# --- 5. the pins in the rendered manifests -------------------------------------------------------------
+echo "== 5. rendered manifests"
+CHARTS="${COMPONENT_PINS_CHARTS:-$WORK/charts}"
+PROM_REPO=https://prometheus-community.github.io/helm-charts
+want=("prometheus $(default_of "$OBS" PROMETHEUS_CHART_VERSION) $PROM_REPO"
+      "prometheus-blackbox-exporter $(default_of "$OBS" BLACKBOX_CHART_VERSION) $PROM_REPO"
+      "grafana $(default_of "$OBS" GRAFANA_CHART_VERSION) https://grafana.github.io/helm-charts"
+      "cloudnative-pg $PIN_CHART https://cloudnative-pg.github.io/charts")
+if [[ -z "${COMPONENT_PINS_CHARTS:-}" ]]; then
+  mkdir -p "$CHARTS"
+  for w in "${want[@]}"; do
+    read -r c v r <<< "$w"
+    helm pull "$c" --version "$v" --repo "$r" -d "$CHARTS" >/dev/null 2>"$WORK/pull-$c.err" &
+  done
+  wait
+fi
+for w in "${want[@]}"; do
+  read -r c v r <<< "$w"
+  [[ -f "$CHARTS/$c-$v.tgz" ]] || { echo "chart $c $v not available: $(cat "$WORK/pull-$c.err" 2>/dev/null)" >&2; exit 1; }
+done
+REAL_HELM="$(command -v helm)"
+render() { # <chart> <version> <helm template args...>
+  local chart="$CHARTS/$1-$2.tgz"; shift 2
+  # An error is shown and leaves nothing to compare, so the check after it fails.
+  "$REAL_HELM" template t "$chart" "$@" 2>"$WORK/render.err" || cat "$WORK/render.err" >&2
+}
+images() { yq -N '.. | select(has("image")) | .image | select(tag == "!!str")' | sort -u; }
+has_image() { grep -qxF -- "$2" <<< "$1"; }
+while IFS= read -r v; do
+  printf -v "$v" '%s' "$(default_of "$OBS" "$v")"
+done < <(sed -nE 's/^([A-Z_]+_(IMAGE_(TAG|DIGEST|SHA)|CHART_VERSION))="\$\{.*/\1/p' "$OBS")
+# A piece of a values heredoc, from line <1> to before line <2> (both regular expressions), expanded.
+values_piece() { eval "cat <<EOF
+$(sed -n "/$1/,/$2/p" "$OBS" | sed '$d')
+EOF"; }
+
+# shellcheck disable=SC2031,SC2034,SC2153  # set by the loop above; read by the pieces of the script
+{
+GRAFANA_ADMIN_PASSWORD=x
+values_piece '^kube-state-metrics:$' '^EOF$' > "$WORK/exporters.yaml"
+got="$(render prometheus "$PROMETHEUS_CHART_VERSION" -f "$WORK/exporters.yaml" | images)"
+check "kube-state-metrics runs the pinned tag and digest" has_image "$got" \
+  "registry.k8s.io/kube-state-metrics/kube-state-metrics:${KUBE_STATE_METRICS_IMAGE_TAG}@${KUBE_STATE_METRICS_IMAGE_DIGEST}"
+check "node-exporter runs the pinned tag and digest" has_image "$got" \
+  "quay.io/prometheus/node-exporter:${NODE_EXPORTER_IMAGE_TAG}@${NODE_EXPORTER_IMAGE_DIGEST}"
+
+values_piece '^adminPassword: \${GRAFANA_ADMIN_PASSWORD}$' '^\${grafana_env_value_from}$' > "$WORK/grafana.yaml"
+got="$(render grafana "$GRAFANA_CHART_VERSION" -f "$WORK/grafana.yaml" --set dashboards.default.x.gnetId=1 | images)"
+check "Grafana runs the pinned tag and digest" has_image "$got" "docker.io/grafana/grafana:${GRAFANA_IMAGE_TAG}@sha256:${GRAFANA_IMAGE_SHA}"
+check "its dashboard download runs the pinned curl" has_image "$got" "docker.io/curlimages/curl:${CURL_IMAGE_TAG}@sha256:${CURL_IMAGE_SHA}"
+
+# The whole values file and the script's prune step, through the chart: the container runs after the
+# download, on the same volume, and keeps exactly the files that the download writes.
+grafana_env_value_from='envValueFrom: {}' grafana_extra_datasources='' GRAFANA_STORAGE_CLASS=x GRAFANA_STORAGE_SIZE=1Gi
+NAMESPACE_OBSERVABILITY=observability
+values_piece '^adminPassword: \${GRAFANA_ADMIN_PASSWORD}$' '^EOF$' > "$WORK/grafana-full.yaml"
+out="$(prune_step "$WORK/grafana-full.yaml")"
+render grafana "$GRAFANA_CHART_VERSION" -f "$WORK/grafana-full.yaml" > "$WORK/grafana-out.yaml"
+gf() { yq -N -o=json 'select(.kind == "Deployment")' "$WORK/grafana-out.yaml" | jq -r ".spec.template.spec | $1"; }
+check "Grafana: the prune container comes after the download, on the storage volume" \
+  [ "$(gf '[.initContainers[].name] | join(" ") | sub(".*download-dashboards"; "download-dashboards")') $(gf '.initContainers[] | select(.name == "prune-dashboards") | .volumeMounts[0] | .name + ":" + .mountPath')" = \
+    "download-dashboards prune-dashboards storage:/var/lib/grafana" ]
+downloads="$(yq -N 'select(.kind == "ConfigMap") | .data["download_dashboards.sh"] | select(. != null)' "$WORK/grafana-out.yaml" | grep -oE '/var/lib/grafana/dashboards/[^" ]+\.json' | sed 's#.*/dashboards/##' | sort -u)"
+keeps="$(gf '.initContainers[] | select(.name == "prune-dashboards") | .args[0]' | sed -n 's/^keep="\(.*\)"$/\1/p' | xargs -n1 | sort -u)"
+check "Grafana: it keeps exactly the $(grep -c . <<< "$downloads") files that the download writes" bash -c '[[ -n "$1" && "$1" == "$2" ]]' _ "$downloads" "$keeps"
+
+# The script's own helm command, with helm rendering instead of installing.
+sed -n '/^ *helm upgrade --install prometheus-blackbox-exporter /,/-f "\$blackbox_values"$/p' "$OBS" > "$WORK/blackbox-cmd.sh"
+# shellcheck disable=SC2329  # helm: called by the piece of the script
+blackbox() (
+  helm() {
+    local args=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --set|-f) args+=("$1" "$2"); shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    render prometheus-blackbox-exporter "$BLACKBOX_CHART_VERSION" "${args[@]}"
+  }
+  NAMESPACE_OBSERVABILITY=observability blackbox_values=/dev/null
+  # shellcheck disable=SC1091
+  source "$WORK/blackbox-cmd.sh"
+)
+got="$(blackbox | images)"
+check "blackbox exporter runs the pinned tag and digest" has_image "$got" \
+  "quay.io/prometheus/blackbox-exporter:${BLACKBOX_IMAGE_TAG}@${BLACKBOX_IMAGE_DIGEST}"
+}
+
+OPERATOR=absent CRD=absent pg "" "" install_cnpg_operator >/dev/null
+set_arg="$(sed -nE 's/^helm upgrade --install cnpg .* --set ([^ ]+).*/\1/p' "$CALLS")"
+got="$(render cloudnative-pg "$PIN_CHART" --set "$set_arg" | yq -N 'select(.kind == "Deployment") | .spec.template.spec.containers[0].image')"
+check "the CNPG operator runs the pinned tag and digest" [ "$got" = "ghcr.io/cloudnative-pg/cloudnative-pg:$PIN_TAG" ]
+
+{ fn_if "$PG" read_live; fn "$PG" deploy_postgres_exporter; } > "$WORK/pgexp.sh"
+# shellcheck disable=SC2034,SC2329
+( log() { :; }; info() { :; }; warn() { :; }
+  kubectl() { if [[ "$*" == "apply -f -" ]]; then cat > "$WORK/pgexp.yaml"; elif [[ "$*" == *" get "* ]]; then echo found; fi; }
+  NAMESPACE_POSTGRES=postgres
+  # shellcheck disable=SC1091
+  source "$WORK/pgexp.sh"
+  deploy_postgres_exporter )
+pgexp() { yq -N "select(.kind == \"Deployment\") | .spec.template.spec.containers[0] | $1" "$WORK/pgexp.yaml"; }
+# The flag of postgres_exporter >= 0.21; the exporter refuses to start with an unknown one.
+check "PostgreSQL exporter: its only argument is --datasource.uri with host, database, sslmode" \
+  [ "$(pgexp '.args | join(" ")')" = "--datasource.uri=postgres-cluster-rw.postgres.svc.cluster.local:5432/postgres?sslmode=disable" ]
+check "PostgreSQL exporter: user and password come from the Secret" \
+  [ "$(pgexp '[.env[] | .name + "=" + .valueFrom.secretKeyRef.name + "/" + .valueFrom.secretKeyRef.key] | join(" ")')" = \
+    "DATA_SOURCE_USER=postgres-cluster-app/username DATA_SOURCE_PASS=postgres-cluster-app/password" ]
+
+echo
+if (( failures > 0 )); then echo "$failures check(s) failed"; exit 1; fi
+echo "all checks passed"

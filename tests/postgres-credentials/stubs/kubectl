@@ -17,6 +17,8 @@
 #     session whose SQL holds <text> gets only the lines up to the first one holding it (the
 #     connection is lost there), and the stub then fails; STUB_CUT_BEFORE=<text>: the same, but
 #     the line holding <text> is not sent either.
+#   STUB_APPLY_FAIL=<end of a file name>: `apply -f` of that file fails and prints it, as kubectl
+#     prints its patch when the API server refuses an update.
 #   STUB_NO_NS=1: `get ns` finds no namespace; STUB_NO_NS_CREATE=1: `create ns` fails; `create ns`
 #     of a namespace this run already created fails with AlreadyExists, as kubectl does.
 set -uo pipefail
@@ -40,6 +42,7 @@ case "$args" in
     cat > "$log.applied/stdin-$n.json"; exit 0 ;;
   *" apply -f "*)
     f=""; prev=""; for a in "$@"; do [[ "$prev" == -f ]] && f="$a"; prev="$a"; done
+    if [[ -n "${STUB_APPLY_FAIL:-}" && "$f" == *"$STUB_APPLY_FAIL" ]]; then echo "kubectl stub: refused, the patch: $(cat "$f")" >&2; exit 1; fi
     mkdir -p "$log.applied"; cp "$f" "$log.applied/$(basename "$f")"; exit 0 ;;
   *" exec "*)
     psql_args=(); seen=false; stdin=false

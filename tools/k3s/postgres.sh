@@ -322,13 +322,26 @@ NAMESPACE_SSO="${NAMESPACE_SSO:-sso}"
 
 # CloudNativePG operator settings
 # Note: CNPG_VERSION is the Helm chart version, not the operator version
-# Chart 0.29.1 = Operator 1.30.1 (supports Kubernetes 1.34-1.36, Postgres 14-18).
+# Chart 0.29.2 = Operator 1.30.2 (supports Kubernetes 1.34-1.36).
+# No chart ships the last 1.30 patches (the next chart, 0.30.0, carries 1.31.0), so
+# CNPG_IMAGE_TAG sets the operator image over the chart, through its documented image.tag value.
+# That is safe only within one minor, after comparing the two release manifests: 1.30.3 has the
+# RBAC of 1.30.2 and the same CRDs, less one default that the operator now applies itself.
+# The chart has no digest field, so the digest rides in the tag. Empty = the chart's appVersion.
+# The default belongs to that one chart: with another CNPG_VERSION the image is the chart's own
+# appVersion, unless CNPG_IMAGE_TAG says otherwise (keep it within the chart's minor).
 # Earlier pairs: 0.22.0 = 1.24.0 (EOL May 2025), 0.27.0 = 1.28.0, 0.28.0 = 1.29.0.
 # Only the latest CNPG minor is supported (plus 3 months); bump this every quarter.
 # This script installs the operator but never upgrades a running one; to upgrade,
 # see the warning printed by install_cnpg_operator below.
 CNPG_NAMESPACE="${CNPG_NAMESPACE:-cnpg-system}"
-CNPG_VERSION="${CNPG_VERSION:-0.29.1}"
+CNPG_VERSION="${CNPG_VERSION:-0.29.2}"
+CNPG_IMAGE_TAG_FOR_0_29_2="1.30.3@sha256:9f17767e19b273220953f92a5554da7ed6b4aef8c99eae64340c3f8215136357"
+if [[ "$CNPG_VERSION" == "0.29.2" ]]; then
+  CNPG_IMAGE_TAG="${CNPG_IMAGE_TAG-$CNPG_IMAGE_TAG_FOR_0_29_2}"
+else
+  CNPG_IMAGE_TAG="${CNPG_IMAGE_TAG-}"
+fi
 
 # Optional read-only login on postgres-cluster (e.g. for an operator's or an
 # agent's Postgres MCP server): set PG_READONLY_ROLE (e.g. claude_ro) in
@@ -354,11 +367,11 @@ fi
 # Unset (or "off") = nothing of it is installed, created or patched, and the cluster
 # manifest renders without a plugins block.
 #   BARMAN_PLUGIN_CHART_VERSION  Helm chart of the Barman Cloud plugin (CNPG-I), installed next
-#                                to the operator in $CNPG_NAMESPACE. Chart 0.8.1 = plugin v0.15.1,
-#                                which needs CloudNativePG >= 1.26 and cert-manager (identity.sh
+#                                to the operator in $CNPG_NAMESPACE. Chart 0.9.0 = plugin v0.16.0,
+#                                which needs CloudNativePG >= 1.30 and cert-manager (identity.sh
 #                                installs it). Like the operator, a running plugin is never
 #                                upgraded here: a new plugin version changes the sidecar image
-#                                and so restarts every instance.
+#                                and so restarts every instance. Upgrade the operator first.
 #   PG_BACKUP_BUCKET             MinIO bucket (default cnpg-backups); objects land under
 #                                s3://<bucket>/<cluster name>/{base,wals}
 #   PG_BACKUP_OBJECTSTORE        name of the ObjectStore CR in $NAMESPACE_POSTGRES
@@ -374,7 +387,7 @@ if [[ -n "$PG_WAL_ARCHIVE" && "$PG_WAL_ARCHIVE" != "minio" ]]; then
   err "PG_WAL_ARCHIVE='${PG_WAL_ARCHIVE}' is not supported (use minio, or leave it unset)"
   exit 1
 fi
-BARMAN_PLUGIN_CHART_VERSION="${BARMAN_PLUGIN_CHART_VERSION:-0.8.1}"
+BARMAN_PLUGIN_CHART_VERSION="${BARMAN_PLUGIN_CHART_VERSION:-0.9.0}"
 BARMAN_PLUGIN_NAME="barman-cloud.cloudnative-pg.io"
 NAMESPACE_MINIO="${NAMESPACE_MINIO:-minio}"
 PG_BACKUP_BUCKET="${PG_BACKUP_BUCKET:-cnpg-backups}"
@@ -2344,12 +2357,13 @@ SQL
 
   # Apply to kubectl
   info "Applying secret to Kubernetes..."
-  kubectl apply -f "$secret_file" || {
-    err "Failed to apply secret to Kubernetes"
+  # kubectl's error can hold the password: a refused update prints the patch.
+  kubectl apply -f "$secret_file" 2>/dev/null || {
+    err "Failed to apply secret ${app_namespace}/${app_id}-db to Kubernetes (kubectl's error is not shown, it can hold the password)"
     exit 1
   }
   if [[ -n "$mig_role" ]]; then
-    kubectl apply -f "$mig_secret_file" || { err "Failed to apply the migration secret to Kubernetes"; exit 1; }
+    kubectl apply -f "$mig_secret_file" 2>/dev/null || { err "Failed to apply the migration secret ${app_namespace}/${app_id}-db-migrate to Kubernetes (kubectl's error is not shown, it can hold the password)"; exit 1; }
   fi
 
   info "✓ Secret applied to namespace: ${app_namespace}"
@@ -2566,20 +2580,266 @@ ensure_dns_records() {
 
 ensure_dns_records
 
+# read_live <what> <kubectl get args...>: one object as kubectl prints it. Empty output means the
+# API server answered that the object is not there. A read that fails for any other reason (a
+# timeout, no permission, an unknown resource type) returns 1 after an error, so call it as
+# x=$(read_live ...) || exit 1: a failed read must never pass for "not installed".
+# (mysql.sh has the same helper.)
+read_live() {
+  local what="$1" out; shift
+  if ! out=$(kubectl "$@" --ignore-not-found); then
+    err "Could not read ${what} (kubectl's error is above), so this script cannot tell whether it is there."
+    err "Stopping before anything is installed or changed on that guess; re-run when the cluster answers."
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+# live_primary_pod: the primary instance of postgres-cluster, empty when the API server says that
+# there is none. Returns 1 when the pods cannot be read.
+live_primary_pod() {
+  local pods
+  # {.items[*]} and not {.items[0]}: the latter is an error on an empty list.
+  pods=$(read_live "the primary pod of postgres-cluster" -n "$NAMESPACE_POSTGRES" get pods \
+    -l cnpg.io/cluster=postgres-cluster,cnpg.io/instanceRole=primary \
+    -o jsonpath='{.items[*].metadata.name}') || return 1
+  printf '%s' "${pods%% *}"
+}
+
+# yaml_objects: prints the objects of the YAML on stdin as JSON, one on a line; a List gives its items.
+# Returns 1 when it cannot be read, and says nothing: the errors of yq and jq can quote a value.
+# It also returns 1 when yq's JSON can hide which object it is: merge keys (yq drops what comes through
+# <<, with or without the tag !!merge that SOPS writes), a kind or name that is there twice, or as
+# !!binary. For each document yq gives [document, merge tags, [key, its tag, tag of the value] per map].
+# jq reads them as one input (-s): else only the last document decides its exit code.
+yaml_objects() {
+  local docs
+  docs=$(yq eval -o=json -I=0 '[., [... | select(tag == "!!merge") | tag], [.. | select(tag == "!!map") |
+    [to_entries | .[] | [.key, (.key | tag), (.value | tag)]]]]' - 2>/dev/null) || return 1
+  printf '%s\n' "$docs" | jq -c -s 'def flat: if type != "object" then empty
+      elif (.items | type) == "array" then .items[] | flat else . end;
+    def ours: map(select(.[0] | IN("kind", "metadata", "name", "namespace", "items")));
+    .[] | if .[1] != [] or any(.[2][]; any(.[]; .[0] == "<<" or .[1] == "!!binary")
+      or (ours | any(.[]; .[2] == "!!binary") or length != (unique_by(.[0]) | length)))
+    then error("cannot be told") else .[0] | flat end' 2>/dev/null
+}
+
+# secret_in_file <file> <namespace> <name>: true when the YAML file holds that Secret. Returns 1 when
+# it does not, 2 when that cannot be told. The encrypted_regex in .sops.yaml decides what SOPS leaves
+# readable; when a kind, name or namespace is not, the file is decrypted to look. An object without a
+# kind counts as a Secret (a SecretList may leave it out); only_secret then refuses it.
+secret_in_file() {
+  local objects names
+  objects=$(yaml_objects < "$1") || return 2
+  names=$(printf '%s\n' "$objects" | jq -r '.kind, .metadata.name?, .metadata.namespace? | tostring' 2>/dev/null) || return 2
+  if [[ "$names" == *'ENC['* ]]; then
+    objects=$(sops -d "$1" 2>/dev/null | yaml_objects) || return 2
+  fi
+  printf '%s\n' "$objects" | jq -es --arg ns "$2" --arg name "$3" 'any(.[];
+    (.kind // "Secret") == "Secret" and .metadata.name? == $name and .metadata.namespace? == $ns)' >/dev/null 2>&1
+}
+
+# saved_copy <folder> <namespace> <name>: prints the YAML file of an environment's secrets.sops or
+# secrets.plain (the names that tools/sops/apply.sh takes) that holds that Secret; nothing when none
+# does, or when there is no such folder. Returns 1, after an error, when it cannot tell: a folder
+# that cannot be listed, or a file that cannot be read, must never pass for "no saved copy".
+saved_copy() {
+  local folder="$1" f rc
+  if [[ ! -e "$folder" && ! -L "$folder" && -x "${folder%/*}" ]]; then return 0; fi
+  # Without x on the folder its files look as if they were not there.
+  if [[ ! -d "$folder" || ! -x "$folder" ]] || ! ls "$folder/" >/dev/null; then
+    err "Could not list ${folder#"${ENVS_ROOT}/"}, which may hold the saved copy of secret $2/$3; not generating a new one"
+    return 1
+  fi
+  for f in "$folder/"*.y*ml; do
+    [[ -e "$f" || -L "$f" ]] || continue   # the pattern itself: no such file
+    [[ ! -d "$f" ]] || continue
+    rc=0; secret_in_file "$f" "$2" "$3" || rc=$?
+    case "$rc" in
+      0) printf '%s\n' "$f"; return 0 ;;
+      1) ;;
+      *) err "Could not read ${f#"${ENVS_ROOT}/"}, which may be the saved copy of secret $2/$3; not generating a new one"
+         err "Possible reasons: no permission, no YAML, not to be decrypted, or it has merge keys (<<), or a kind, name or namespace twice or as !!binary text, which this script does not read (write them out)."
+         return 1 ;;
+    esac
+  done
+}
+
+# only_secret <namespace> <name> <key>...: reads YAML on stdin and prints that one Secret, without
+# the other objects of the file or of its List. Returns 1 when it is not there exactly once, or when
+# one of the keys is missing or empty. Says nothing else: the errors of yq and jq can quote a value.
+only_secret() {
+  local ns="$1" name="$2" docs; shift 2
+  docs=$(yaml_objects) || return 1
+  printf '%s\n' "$docs" | jq -cse --arg ns "$ns" --arg name "$name" --arg keys "$*" '
+    [.[] | select(.kind == "Secret")
+         | select(.metadata.name? == $name and .metadata.namespace? == $ns)]
+    | if length == 1 then .[0] else error("not exactly one") end
+    | . as $s
+    | if all($keys | split(" ")[]; . as $k
+        | if ($s.stringData // {} | has($k)) then $s.stringData[$k]
+          elif ($s.data[$k] | type) == "string" then $s.data[$k] | gsub("[\r\n]"; "") | @base64d
+          else null end   # @base64d takes a missing key for the text "null", and no line breaks
+        | type == "string" and length > 0)
+      then $s else error("a required key is missing or empty") end' 2>/dev/null
+}
+
+# secret_manifest <namespace> <name> <key> <value> [<key> <value> ...]: prints an Opaque Secret. The
+# whole manifest is built before anything is printed, and each value is decoded again and compared:
+# a failed or cut encoding must not reach the cluster as an empty or another password. Returns 1
+# then, and for an empty value. printf is a builtin, so no value is on a command line.
+# (mysql.sh has the same helper.)
+secret_manifest() {
+  local out encoded
+  printf -v out 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\ntype: Opaque\ndata:' "$2" "$1"
+  shift 2
+  while [[ $# -ge 2 ]]; do
+    encoded=$(printf '%s' "$2" | base64 | tr -d '\n') || return 1
+    # The dot shows a decoder that failed, and keeps a line break that the encoder added.
+    [[ -n "$2" && "$(printf '%s' "$encoded" | base64 -d && printf .)" == "$2." ]] || return 1
+    out+=$'\n'"  $1: ${encoded}"
+    shift 2
+  done
+  printf '%s\n' "$out"
+}
+
+# ensure_generated_secret <label> <name> <file> <key> <manifest function> [<key>...]: a Secret in
+# NAMESPACE_POSTGRES whose value this script makes up once. Kept when the cluster has it; applied
+# from the envs repo's SOPS copy when there is one; otherwise generated, applied, and encrypted into
+# secrets.sops/<file> (the plaintext is removed). The value is never printed.
+#   <key> is the field that must be encrypted before the plaintext goes; <manifest function> prints
+#   the manifest with a new value; the last keys are the other fields that the Secret must have.
+# From a file, only this Secret is applied (only_secret), whatever else the file holds.
+# Returns 1 on every failure. Callers use it before ||, where set -e is off, so each step that
+# writes says so itself. Call it through provision::without_xtrace.
+ensure_generated_secret() {
+  local label="$1" secret="$2" file="$3" key="$4" manifest_fn="$5"; shift 5
+  local ns="$NAMESPACE_POSTGRES" dir="${ENVS_ROOT}/${ENV_NAME}" live sops_copy other manifest tmp
+  local plain="${dir}/secrets.plain/${file}"
+
+  live=$(read_live "Secret ${ns}/${secret}" -n "$ns" get secret "$secret" -o name) || return 1
+  if [[ -n "$live" ]]; then
+    info "${label}: keeping the existing secret ${ns}/${secret}"
+    if [[ -f "$plain" ]]; then
+      warn "  a plaintext file is still at ${plain#"${ENVS_ROOT}/"}; if it is this secret:"
+      warn "  tools/sops/encrypt.sh ${ENV_NAME} ${file}, then delete the plaintext"
+    fi
+    return 0
+  fi
+
+  sops_copy=$(saved_copy "${dir}/secrets.sops" "$ns" "$secret") || return 1
+  if [[ -n "$sops_copy" ]]; then
+    info "${label}: applying ${secret} from ${sops_copy#"${ENVS_ROOT}/"}"
+    # The dot keeps the line breaks at the end, which $(...) drops: they can belong to a value.
+    if ! command -v sops >/dev/null 2>&1 || ! manifest=$(sops -d "$sops_copy" 2>/dev/null && printf .) || [[ "$manifest" == . ]]; then
+      err "Could not decrypt ${sops_copy#"${ENVS_ROOT}/"} (sops and the age key are needed; sops's error is not shown, it can quote a value);"
+      err "apply the env's secrets first: tools/sops/apply.sh ${ENV_NAME}"
+      return 1
+    fi
+    manifest=$(printf '%s' "${manifest%.}" | only_secret "$ns" "$secret" "$key" "$@") || {
+      err "${sops_copy#"${ENVS_ROOT}/"} does not hold secret ${ns}/${secret} exactly once with a value for each of: ${key} $*"
+      err "Nothing was applied, and no new value was generated; correct the file and re-run."
+      return 1
+    }
+    printf '%s\n' "$manifest" | kubectl apply -f - >/dev/null 2>&1 || {
+      err "Could not apply secret ${ns}/${secret} from ${sops_copy#"${ENVS_ROOT}/"} (kubectl's error is not shown, it can hold the value)"
+      return 1
+    }
+    return 0
+  fi
+  if [[ -e "${dir}/secrets.sops/${file}" ]]; then
+    err "${ENV_NAME}/secrets.sops/${file} is there but does not hold secret ${ns}/${secret}; not overwriting it with a new one"
+    return 1
+  fi
+
+  provision::assert_plaintext_ignored "$plain" || return 1
+  if [[ -e "$plain" ]]; then
+    # An earlier run wrote it and then could not apply it. A second value would disagree with it.
+    info "${label}: using the value that an earlier run left in ${plain#"${ENVS_ROOT}/"}"
+  else
+    other=$(saved_copy "${plain%/*}" "$ns" "$secret") || return 1
+    if [[ -n "$other" ]]; then
+      err "Secret ${ns}/${secret} is in ${other#"${ENVS_ROOT}/"} and not in secrets.sops; not generating another value"
+      err "Encrypt that file (tools/sops/encrypt.sh ${ENV_NAME} ${other##*/}) and re-run, or remove the Secret from it."
+      return 1
+    fi
+    manifest=$("$manifest_fn") || { err "Could not generate secret ${ns}/${secret}"; return 1; }
+    # Written beside it and renamed: a half-written file must not pass for the value. The file is new,
+    # with mode 0600, and its name is not that of a YAML file.
+    if ! tmp=$(umask 077; mkdir -p "${plain%/*}" && mktemp "${plain%/*}/.${file%.y*ml}.XXXXXX") \
+       || ! printf '%s\n' "$manifest" > "$tmp" || ! mv -f "$tmp" "$plain"; then
+      [[ -z "$tmp" ]] || rm -f "$tmp"
+      err "Could not write ${plain#"${ENVS_ROOT}/"}"
+      return 1
+    fi
+    info "${label}: generated a value for secret ${ns}/${secret}"
+  fi
+  manifest=$(only_secret "$ns" "$secret" "$key" "$@" < "$plain") || {
+    err "${plain#"${ENVS_ROOT}/"} does not hold secret ${ns}/${secret} exactly once with a value for each of: ${key} $*"
+    err "(or it has merge keys (<<), or a kind, name or namespace twice or as !!binary text, which this script does not read)."
+    err "Nothing was applied, and the file was not overwritten with a new value; correct it and re-run."
+    return 1
+  }
+  printf '%s\n' "$manifest" | kubectl apply -f - >/dev/null 2>&1 || {
+    err "Could not apply secret ${ns}/${secret} (kubectl's error is not shown, it can hold the value)."
+    err "Its value stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}; the next run applies that one and generates none."
+    return 1
+  }
+  if command -v sops >/dev/null 2>&1 && \
+     "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$file" >/dev/null 2>&1 && \
+     grep -q "${key}: ENC\\[" "${dir}/secrets.sops/${file}"; then
+    rm -f "$plain"
+    info "  encrypted to ${ENV_NAME}/secrets.sops/${file} - commit it in the envs repo"
+  else
+    warn "  could not SOPS-encrypt it (the error is not shown, it can quote a value); the plaintext stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}:"
+    warn "  tools/sops/encrypt.sh ${ENV_NAME} ${file}, then delete the plaintext"
+  fi
+}
+
+# ensure_cluster_login_secret <name> <user> [<key> <value>...]: a login Secret of postgres-cluster.
+# The operator makes these but sometimes does not; then one with a new password, made only when the
+# API server says that there is none. create, not apply: the operator's own Secret, should it appear
+# meanwhile, wins. The password goes to kubectl on stdin; the arguments here are no secrets.
+# Returns 1 on every failure. Call it through provision::without_xtrace.
+ensure_cluster_login_secret() {
+  local name="$1" user="$2" ns="$NAMESPACE_POSTGRES" live pw manifest; shift 2
+  live=$(read_live "Secret ${ns}/${name}" -n "$ns" get secret "$name" -o name) || return 1
+  [[ -z "$live" ]] || return 0
+  warn "Secret ${ns}/${name} missing - creating it manually"
+  pw=$(openssl rand -base64 24 | tr -d '\n') && [[ -n "$pw" ]] || { err "Could not generate a password for ${ns}/${name}"; return 1; }
+  manifest=$(secret_manifest "$ns" "$name" username "$user" password "$pw" "$@") || {
+    err "Could not build Secret ${ns}/${name} (a value is empty or could not be encoded); it was not created"
+    return 1
+  }
+  printf '%s\n' "$manifest" | kubectl create -f - 2>/dev/null || { err "Could not create Secret ${ns}/${name} (kubectl's error is not shown, it can hold the password)"; return 1; }
+}
+
 # ============================================================================
 # Phase 1: Install CloudNativePG Operator
 # ============================================================================
 # A running operator is left alone: an operator upgrade restarts every Postgres
 # instance (a single-instance cluster has no switchover), so it is a planned step,
-# not a side effect of re-running this script. Say so when the live chart differs.
+# not a side effect of re-running this script. Say so when the live chart or image differs.
 warn_cnpg_chart_drift() {
-  local live_chart
-  live_chart=$(kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
-    -o jsonpath='{.metadata.labels.helm\.sh/chart}' 2>/dev/null || true)
-  if [[ -n "$live_chart" && "$live_chart" != "cloudnative-pg-${CNPG_VERSION}" ]]; then
-    warn "CloudNativePG operator runs ${live_chart}; CNPG_VERSION is ${CNPG_VERSION}. Not upgrading it here."
+  local live_chart live_image live_tag live_digest="" pin_digest="" set_tag=""
+  live_chart=$(read_live "the operator's chart label" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
+    -o jsonpath='{.metadata.labels.helm\.sh/chart}') || exit 1
+  live_image=$(read_live "the operator's image" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
+    -o jsonpath='{.spec.template.spec.containers[0].image}') || exit 1
+  # The tag without registry, repository and digest: a registry port has a colon too.
+  live_tag="${live_image%%@*}"
+  live_tag="${live_tag##*/}"
+  live_tag="${live_tag##*:}"
+  # A digest counts when both have one: the same tag can be another build.
+  [[ "$live_image" != *@* ]] || live_digest="@${live_image#*@}"
+  [[ "$CNPG_IMAGE_TAG" != *@* ]] || pin_digest="@${CNPG_IMAGE_TAG#*@}"
+  if [[ -n "$live_chart" && "$live_chart" != "cloudnative-pg-${CNPG_VERSION}" ]] \
+     || [[ -n "$live_image" && -n "$CNPG_IMAGE_TAG" && "$live_tag" != "${CNPG_IMAGE_TAG%%@*}" ]] \
+     || [[ -n "$live_digest" && -n "$pin_digest" && "$live_digest" != "$pin_digest" ]]; then
+    [[ -n "$CNPG_IMAGE_TAG" ]] && set_tag=" --set image.tag=${CNPG_IMAGE_TAG}"
+    warn "CloudNativePG operator runs ${live_chart:-an unknown chart}, image tag ${live_tag:-unknown}${live_digest}; the pins are chart ${CNPG_VERSION}, image tag ${CNPG_IMAGE_TAG:-from the chart}. Not upgrading it here."
     warn "  Read the CNPG release notes, back up, then (restarts every instance):"
-    warn "  helm upgrade cnpg cnpg/cloudnative-pg -n ${CNPG_NAMESPACE} --version ${CNPG_VERSION} --reset-values --wait"
+    warn "  helm upgrade cnpg cnpg/cloudnative-pg -n ${CNPG_NAMESPACE} --version ${CNPG_VERSION}${set_tag} --reset-values --wait"
     warn "  (--reuse-values fails across chart versions: the new templates need values the old chart lacks)"
   fi
 }
@@ -2601,27 +2861,20 @@ install_cnpg_operator() {
     info "✓ Force cleanup completed"
   fi
 
-  # Check if already installed
-  # First check if CRDs exist (most reliable indicator)
-  if kubectl get crd clusters.postgresql.cnpg.io >/dev/null 2>&1; then
-    info "✓ CloudNativePG CRDs already configured"
-
-    # Check if operator is running
-    if kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg >/dev/null 2>&1; then
-      info "CloudNativePG operator already installed and running"
-      warn_cnpg_chart_drift
-      return 0
-    else
-      warn "CloudNativePG CRDs exist but operator deployment not found"
-      warn "This might indicate an incomplete installation"
-    fi
-  fi
-
-  # Additional check for namespace and deployment
-  if kubectl get ns "$CNPG_NAMESPACE" >/dev/null 2>&1 && \
-     kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg >/dev/null 2>&1; then
+  # Already there? The Deployment decides. An upgrade restarts every instance, so the install below
+  # runs only once the API server has said that there is none.
+  local live_operator live_crd
+  live_operator=$(read_live "Deployment ${CNPG_NAMESPACE}/cnpg-cloudnative-pg" \
+    -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg -o name) || exit 1
+  if [[ -n "$live_operator" ]]; then
     info "CloudNativePG operator already installed"
+    warn_cnpg_chart_drift
     return 0
+  fi
+  live_crd=$(read_live "CRD clusters.postgresql.cnpg.io" get crd clusters.postgresql.cnpg.io -o name) || exit 1
+  if [[ -n "$live_crd" ]]; then
+    warn "CloudNativePG CRDs exist but there is no Deployment ${CNPG_NAMESPACE}/cnpg-cloudnative-pg (an incomplete"
+    warn "  installation, or --force-cleanup). Installing the operator restarts the instances of Clusters that exist."
   fi
 
   # Add Helm repo
@@ -2631,11 +2884,12 @@ install_cnpg_operator() {
   helm repo update
 
   # Install CloudNativePG operator
-  info "Installing CloudNativePG operator v${CNPG_VERSION}..."
+  info "Installing CloudNativePG operator (chart ${CNPG_VERSION}, image tag ${CNPG_IMAGE_TAG:-from the chart})..."
   helm upgrade --install cnpg cnpg/cloudnative-pg \
     --namespace "$CNPG_NAMESPACE" \
     --create-namespace \
     --version "$CNPG_VERSION" \
+    --set "image.tag=${CNPG_IMAGE_TAG}" \
     --wait \
     --timeout 5m
 
@@ -2663,47 +2917,56 @@ install_cnpg_operator
 # Recovery and the restore drill: docs/POSTGRES-BACKUP.md.
 wal_archive_enabled() { [[ "$PG_WAL_ARCHIVE" == "minio" ]]; }
 
-# "1.30" from the operator's image (…/cloudnative-pg:1.30.1[@sha256:…]); empty if unknown.
+# "1.30" from the operator's image (…/cloudnative-pg:1.30.1[@sha256:…]); empty if there is no such
+# Deployment or its tag is no version; returns 1 when the read fails.
 cnpg_operator_minor() {
   local image tag
-  image=$(kubectl -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
-            -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+  image=$(read_live "the operator's image" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
+            -o jsonpath='{.spec.template.spec.containers[0].image}') || return 1
   tag="${image%%@*}"
   tag="${tag##*:}"
-  [[ "$tag" =~ ^v?([0-9]+)\.([0-9]+) ]] && echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+  if [[ "$tag" =~ ^v?([0-9]+)\.([0-9]+) ]]; then echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"; fi
 }
 
 install_barman_plugin() {
   wal_archive_enabled || return 0
   log "=== Phase 1b: Barman Cloud plugin ==="
 
-  if ! kubectl get crd certificates.cert-manager.io >/dev/null 2>&1; then
+  local cert_manager
+  cert_manager=$(read_live "CRD certificates.cert-manager.io" get crd certificates.cert-manager.io -o name) || exit 1
+  if [[ -z "$cert_manager" ]]; then
     err "cert-manager is not installed; the Barman Cloud plugin needs it for its operator TLS."
     err "Run tools/k3s/identity.sh ${ENV_NAME} first."
     exit 1
   fi
-  local minor
-  minor=$(cnpg_operator_minor)
-  if [[ -z "$minor" ]]; then
-    warn "Could not read the CloudNativePG operator version; the plugin needs 1.26 or later"
-  elif (( ${minor%%.*} == 1 && ${minor#*.} < 26 )); then
-    err "CloudNativePG operator ${minor} is too old for the Barman Cloud plugin (needs 1.26+)."
-    err "Upgrade the operator first (see the CNPG_VERSION note above), or unset PG_WAL_ARCHIVE."
-    exit 1
-  fi
 
-  local live_chart
-  live_chart=$(kubectl -n "$CNPG_NAMESPACE" get deploy plugin-barman-cloud \
-                 -o jsonpath='{.metadata.labels.helm\.sh/chart}' 2>/dev/null || true)
-  if [[ -n "$live_chart" ]]; then
+  # The Deployment decides, not its chart label: one without the label is installed all the same.
+  local live_plugin live_chart
+  live_plugin=$(read_live "Deployment ${CNPG_NAMESPACE}/plugin-barman-cloud" \
+                  -n "$CNPG_NAMESPACE" get deploy plugin-barman-cloud -o name) || exit 1
+  if [[ -n "$live_plugin" ]]; then
+    live_chart=$(read_live "the Barman Cloud plugin's chart label" -n "$CNPG_NAMESPACE" get deploy plugin-barman-cloud \
+                   -o jsonpath='{.metadata.labels.helm\.sh/chart}') || exit 1
+    live_chart="${live_chart:-an unknown chart}"
     info "Barman Cloud plugin already installed (${live_chart})"
     if [[ "$live_chart" != "plugin-barman-cloud-${BARMAN_PLUGIN_CHART_VERSION}" ]]; then
       warn "Barman Cloud plugin runs ${live_chart}; BARMAN_PLUGIN_CHART_VERSION is ${BARMAN_PLUGIN_CHART_VERSION}. Not upgrading it here."
-      warn "  A new plugin version changes the sidecar image, so every instance restarts. Read the"
-      warn "  plugin's upgrade notes (0.8.x renamed its RBAC objects), then:"
+      warn "  A new plugin version changes the sidecar image, so every instance restarts. Upgrade the"
+      warn "  operator first, read the plugin's upgrade notes (0.8.x renamed its RBAC objects), then:"
       warn "  helm upgrade plugin-barman-cloud cnpg/plugin-barman-cloud -n ${CNPG_NAMESPACE} --version ${BARMAN_PLUGIN_CHART_VERSION} --wait"
     fi
     return 0
+  fi
+
+  # The minimum belongs to this chart's version: a plugin that runs already is not touched by it.
+  local minor
+  minor=$(cnpg_operator_minor) || exit 1
+  if [[ -z "$minor" ]]; then
+    warn "No CloudNativePG operator version found in ${CNPG_NAMESPACE}; the plugin needs 1.30 or later"
+  elif (( ${minor%%.*} == 1 && ${minor#*.} < 30 )); then
+    err "CloudNativePG operator ${minor} is too old for the Barman Cloud plugin (needs 1.30+)."
+    err "Upgrade the operator first (see the CNPG_VERSION note above), or unset PG_WAL_ARCHIVE."
+    exit 1
   fi
 
   if ! helm repo list 2>/dev/null | grep -q cloudnative-pg; then
@@ -2720,65 +2983,29 @@ install_barman_plugin() {
   info "✓ Barman Cloud plugin installed"
 }
 
-# The plugin's S3 key. Kept when the cluster has it; applied from the envs repo's SOPS copy
-# when there is one (a rebuilt node, whose MinIO data came back from the NAS with this very
-# key in it); otherwise generated, applied, and encrypted into envs/<env>/secrets.sops.
-# The secret key is never printed.
-ensure_backup_s3_secret() {
-  local ns="$NAMESPACE_POSTGRES" secret="$PG_BACKUP_S3_SECRET" f sops_copy=""
-  if kubectl -n "$ns" get secret "$secret" >/dev/null 2>&1; then
-    info "Backup S3 key: keeping the existing secret ${ns}/${secret}"
-    return 0
-  fi
-  for f in "${ENVS_ROOT}/${ENV_NAME}/secrets.sops/"*.yaml; do
-    [[ -f "$f" ]] || continue
-    if [[ -n "$(NS="$ns" NAME="$secret" yq eval 'select(.kind == "Secret" and .metadata.name == strenv(NAME) and .metadata.namespace == strenv(NS)) | .metadata.name' "$f" 2>/dev/null)" ]]; then
-      sops_copy="$f"
-      break
-    fi
-  done
-  if [[ -n "$sops_copy" ]]; then
-    info "Backup S3 key: applying ${secret} from ${sops_copy#"${ENVS_ROOT}/"}"
-    if ! command -v sops >/dev/null 2>&1 || ! sops -d "$sops_copy" | kubectl apply -f - >/dev/null; then
-      err "Could not decrypt ${sops_copy#"${ENVS_ROOT}/"} (sops and the age key are needed);"
-      err "apply the env's secrets first: tools/sops/apply.sh ${ENV_NAME}"
-      return 1
-    fi
-    return 0
-  fi
-
-  local plain="${ENVS_ROOT}/${ENV_NAME}/secrets.plain/${PG_BACKUP_SOPS_FILE}" key
-  provision::assert_plaintext_ignored "$plain" || return 1
-  key="$(openssl rand -base64 48 | tr -d '/+=\n' | cut -c1-40)"
-  ( umask 077
-    mkdir -p "$(dirname "$plain")"
-    cat > "$plain" <<YAML
+# The plugin's S3 key (ensure_generated_secret). On a rebuilt node the SOPS copy matters: its MinIO
+# data came back from the NAS with this very key in it.
+pg_backup_s3_manifest() {
+  local key
+  key=$(openssl rand -base64 48 | tr -d '/+=\n' | cut -c1-40) && [[ -n "$key" ]] || return 1
+  cat <<YAML
 # The MinIO access key of the Barman Cloud plugin (WAL archive and base backups of
-# postgres-cluster in ${ns}); its MinIO policy reaches bucket ${PG_BACKUP_BUCKET} only.
+# postgres-cluster in ${NAMESPACE_POSTGRES}); its MinIO policy reaches bucket ${PG_BACKUP_BUCKET} only.
 # Written by infra-skills tools/k3s/postgres.sh; never commit.
 apiVersion: v1
 kind: Secret
 metadata:
-  name: ${secret}
-  namespace: ${ns}
+  name: ${PG_BACKUP_S3_SECRET}
+  namespace: ${NAMESPACE_POSTGRES}
 type: Opaque
 stringData:
   ACCESS_KEY_ID: ${PG_BACKUP_S3_USER}
   ACCESS_SECRET_KEY: "${key}"
 YAML
-  )
-  unset key
-  kubectl apply -f "$plain" >/dev/null
-  info "Backup S3 key: generated a key into secret ${ns}/${secret}"
-  if command -v sops >/dev/null 2>&1 && \
-     "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$PG_BACKUP_SOPS_FILE" >/dev/null && \
-     grep -q 'ACCESS_SECRET_KEY: ENC\[' "${ENVS_ROOT}/${ENV_NAME}/secrets.sops/${PG_BACKUP_SOPS_FILE}"; then
-    rm -f "$plain"
-    info "  encrypted to ${ENV_NAME}/secrets.sops/${PG_BACKUP_SOPS_FILE} - commit it in the envs repo"
-  else
-    warn "  could not SOPS-encrypt it; the plaintext stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}:"
-    warn "  tools/sops/encrypt.sh ${ENV_NAME} ${PG_BACKUP_SOPS_FILE}, then delete the plaintext"
-  fi
+}
+ensure_backup_s3_secret() {
+  provision::without_xtrace ensure_generated_secret "Backup S3 key" "$PG_BACKUP_S3_SECRET" \
+    "$PG_BACKUP_SOPS_FILE" ACCESS_SECRET_KEY pg_backup_s3_manifest ACCESS_KEY_ID
 }
 
 # Bucket, bucket-scoped policy and the plugin's user, made with the mc that ships in the
@@ -2849,7 +3076,7 @@ ensure_backup_object_store() {
 
   kubectl get ns "$NAMESPACE_POSTGRES" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_POSTGRES"
   ensure_backup_s3_secret || { err "No S3 key for the plugin; continuous backup not set up"; exit 1; }
-  ensure_minio_bucket_and_user || exit 1
+  provision::without_xtrace ensure_minio_bucket_and_user || exit 1
 
   # The ObjectStore is the plugin's own CR, not the Cluster spec: applying it on a re-run
   # only carries PG_BACKUP_RETENTION and the endpoint over. An instanceSidecarConfiguration
@@ -2900,49 +3127,27 @@ barman_plugin_json() {
 # Enable pgvector extension in PostgreSQL databases
 # ============================================================================
 enable_pgvector_extension() {
-  local namespace="$NAMESPACE_POSTGRES"
-  
+  local pg_pod db
+
   # Wait a bit for the database to be fully ready
   sleep 5
-  
-  # Find a PostgreSQL pod
-  local pg_pod
-  pg_pod=$(kubectl -n "$namespace" get pods -l cnpg.io/cluster=postgres-cluster -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
-  
+
+  pg_pod=$(live_primary_pod) || exit 1
   if [[ -z "$pg_pod" ]]; then
     warn "No PostgreSQL pod found - skipping pgvector extension enablement"
     return 0
   fi
-  
-  # Get superuser credentials
-  if ! kubectl -n "$namespace" get secret postgres-cluster-superuser >/dev/null 2>&1; then
-    warn "PostgreSQL superuser secret not found - skipping pgvector extension enablement"
-    return 0
-  fi
-  
-  local superuser superpass
-  superuser=$(kubectl -n "$namespace" get secret postgres-cluster-superuser -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "postgres")
-  superpass=$(kubectl -n "$namespace" get secret postgres-cluster-superuser -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
-  
-  if [[ -z "$superpass" ]]; then
-    warn "Failed to retrieve superuser password - skipping pgvector extension enablement"
-    return 0
-  fi
-  
-  # Enable extension in postgres database (template database)
+
+  # As postgres over the pod's socket, as everywhere in this script: no password on a command line.
   info "Enabling pgvector extension in PostgreSQL..."
-  if kubectl -n "$namespace" exec "$pg_pod" -- env PGPASSWORD="$superpass" psql -U "$superuser" -d postgres -c "CREATE EXTENSION IF NOT EXISTS vector;" >/dev/null 2>&1; then
-    info "✓ pgvector extension enabled in postgres database"
-  else
-    warn "⚠ Failed to enable pgvector extension in postgres database (may already be enabled or image may not include pgvector)"
-  fi
-  
-  # Enable extension in app database
-  if kubectl -n "$namespace" exec "$pg_pod" -- env PGPASSWORD="$superpass" psql -U "$superuser" -d app -c "CREATE EXTENSION IF NOT EXISTS vector;" >/dev/null 2>&1; then
-    info "✓ pgvector extension enabled in app database"
-  else
-    warn "⚠ Failed to enable pgvector extension in app database (may already be enabled or image may not include pgvector)"
-  fi
+  for db in postgres app; do
+    if kubectl -n "$NAMESPACE_POSTGRES" exec "$pg_pod" -c postgres -- \
+         psql -U postgres -d "$db" -c "CREATE EXTENSION IF NOT EXISTS vector;" >/dev/null 2>&1; then
+      info "✓ pgvector extension enabled in ${db} database"
+    else
+      warn "⚠ Failed to enable pgvector extension in ${db} database (may already be enabled or image may not include pgvector)"
+    fi
+  done
 }
 
 # ============================================================================
@@ -2965,46 +3170,19 @@ pg_readonly_role_json() {
   }'
 }
 
-# The password Secret. Kept when the cluster has it; applied from the envs repo's
-# SOPS copy when there is one; otherwise generated, applied, and encrypted into
-# envs/<env>/secrets.sops (the plaintext is removed). The value is never printed.
-ensure_pg_readonly_secret() {
-  local ns="$NAMESPACE_POSTGRES" secret="$PG_READONLY_SECRET" f sops_copy=""
-  if kubectl -n "$ns" get secret "$secret" >/dev/null 2>&1; then
-    info "Read-only login: keeping the existing secret ${ns}/${secret}"
-    return 0
-  fi
-  for f in "${ENVS_ROOT}/${ENV_NAME}/secrets.sops/"*.yaml; do
-    [[ -f "$f" ]] || continue
-    if [[ -n "$(NS="$ns" NAME="$secret" yq eval 'select(.kind == "Secret" and .metadata.name == strenv(NAME) and .metadata.namespace == strenv(NS)) | .metadata.name' "$f" 2>/dev/null)" ]]; then
-      sops_copy="$f"
-      break
-    fi
-  done
-  if [[ -n "$sops_copy" ]]; then
-    info "Read-only login: applying ${secret} from ${sops_copy#"${ENVS_ROOT}/"}"
-    if ! command -v sops >/dev/null 2>&1 || ! sops -d "$sops_copy" | kubectl apply -f - >/dev/null; then
-      err "Could not decrypt ${sops_copy#"${ENVS_ROOT}/"} (sops and the age key are needed);"
-      err "apply the env's secrets first: tools/sops/apply.sh ${ENV_NAME}"
-      return 1
-    fi
-    return 0
-  fi
-
-  local plain="${ENVS_ROOT}/${ENV_NAME}/secrets.plain/${PG_READONLY_SOPS_FILE}" pw
-  provision::assert_plaintext_ignored "$plain" || return 1
-  pw="$(openssl rand -base64 36 | tr -d '/+=\n' | cut -c1-40)"
-  ( umask 077
-    mkdir -p "$(dirname "$plain")"
-    cat > "$plain" <<YAML
+# The password Secret (ensure_generated_secret).
+pg_readonly_manifest() {
+  local pw
+  pw=$(openssl rand -base64 36 | tr -d '/+=\n' | cut -c1-40) && [[ -n "$pw" ]] || return 1
+  cat <<YAML
 # The password of the read-only Postgres role ${PG_READONLY_ROLE} (pg_read_all_data) of the CNPG cluster
-# postgres-cluster in ${ns}, read by CNPG (spec.managed.roles passwordSecret).
+# postgres-cluster in ${NAMESPACE_POSTGRES}, read by CNPG (spec.managed.roles passwordSecret).
 # Written by infra-skills tools/k3s/postgres.sh; never commit.
 apiVersion: v1
 kind: Secret
 metadata:
-  name: ${secret}
-  namespace: ${ns}
+  name: ${PG_READONLY_SECRET}
+  namespace: ${NAMESPACE_POSTGRES}
   labels:
     cnpg.io/reload: "true"
 type: kubernetes.io/basic-auth
@@ -3012,31 +3190,24 @@ stringData:
   username: ${PG_READONLY_ROLE}
   password: "${pw}"
 YAML
-  )
-  unset pw
-  kubectl apply -f "$plain" >/dev/null
-  info "Read-only login: generated a password into secret ${ns}/${secret}"
-  if command -v sops >/dev/null 2>&1 && \
-     "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$PG_READONLY_SOPS_FILE" >/dev/null && \
-     grep -q 'password: ENC\[' "${ENVS_ROOT}/${ENV_NAME}/secrets.sops/${PG_READONLY_SOPS_FILE}"; then
-    rm -f "$plain"
-    info "  encrypted to ${ENV_NAME}/secrets.sops/${PG_READONLY_SOPS_FILE} - commit it in the envs repo"
-  else
-    warn "  could not SOPS-encrypt it; the plaintext stays (git-ignored) at ${plain#"${ENVS_ROOT}/"}:"
-    warn "  tools/sops/encrypt.sh ${ENV_NAME} ${PG_READONLY_SOPS_FILE}, then delete the plaintext"
-  fi
+}
+ensure_pg_readonly_secret() {
+  provision::without_xtrace ensure_generated_secret "Read-only login" "$PG_READONLY_SECRET" \
+    "$PG_READONLY_SOPS_FILE" password pg_readonly_manifest username
 }
 
 # The managed role on an existing cluster (a new cluster gets it from its manifest),
-# then the session settings once CNPG reports the role.
+# then the session settings once CNPG reports the role. An empty PG_READONLY_ROLE means "not
+# configured" and is a skip; a Secret, cluster or pod that cannot be read or written fails the run.
 ensure_pg_readonly_role() {
   [[ -n "$PG_READONLY_ROLE" ]] || return 0
   log "=== Read-only login: ${PG_READONLY_ROLE} ==="
   local ns="$NAMESPACE_POSTGRES" role="$PG_READONLY_ROLE" cluster_json patch role_json
 
-  ensure_pg_readonly_secret || { warn "Read-only login skipped (no password secret)"; return 0; }
+  ensure_pg_readonly_secret || { err "Read-only login: no password secret, so the role ${role} was not set up"; exit 1; }
 
-  if ! cluster_json=$(kubectl -n "$ns" get cluster postgres-cluster -o json 2>/dev/null); then
+  cluster_json=$(read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o json) || exit 1
+  if [[ -z "$cluster_json" ]]; then
     warn "No CNPG cluster postgres-cluster in ${ns} - read-only login skipped"
     return 0
   fi
@@ -3067,14 +3238,15 @@ ensure_pg_readonly_role() {
     sleep 5
   done
   if [[ "$reconciled" != "true" ]]; then
+    # The loop takes a failed read for "not yet".
+    read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o name >/dev/null || exit 1
     warn "CNPG has not reconciled ${role} within 2 minutes (kubectl -n ${ns} get cluster postgres-cluster"
     warn "  -o jsonpath='{.status.managedRolesStatus}'); re-run this script to set its session settings."
     return 0
   fi
 
   local pg_pod
-  pg_pod=$(kubectl -n "$ns" get pod -l cnpg.io/cluster=postgres-cluster,cnpg.io/instanceRole=primary \
-             -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+  pg_pod=$(live_primary_pod) || exit 1
   if [[ -z "$pg_pod" ]]; then
     warn "No primary Postgres pod found - session settings of ${role} not checked"
     return 0
@@ -3102,7 +3274,8 @@ SQL
   then
     info "✓ ${role}: default_transaction_read_only=on, statement_timeout=30s, idle_in_transaction_session_timeout=60s"
   else
-    warn "Could not set the session settings of ${role} on ${ns}/${pg_pod}"
+    err "Could not set the session settings of ${role} on ${ns}/${pg_pod}: it may still write where it has the rights"
+    exit 1
   fi
 }
 
@@ -3111,9 +3284,11 @@ SQL
 # reloaded, not restarted, but a role whose stored password is still an MD5 hash can no
 # longer log in afterwards: check first (docs/POSTGRES-BACKUP.md, "md5 to SCRAM").
 warn_pg_hba_md5() {
-  local hba
-  hba=$(kubectl -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o json 2>/dev/null | \
-          jq -c '.spec.postgresql.pg_hba // []') || return 0
+  local cluster_json hba
+  cluster_json=$(read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
+    -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o json) || exit 1
+  [[ -n "$cluster_json" ]] || return 0
+  hba=$(jq -c '.spec.postgresql.pg_hba // []' <<< "$cluster_json")
   jq -e 'any(.[]; test("\\smd5\\s*$"))' <<< "$hba" >/dev/null || return 0
   local patch
   patch=$(jq -c '{spec: {postgresql: {pg_hba: map(sub("\\smd5\\s*$"; " scram-sha-256"))}}}' <<< "$hba")
@@ -3129,7 +3304,8 @@ warn_pg_hba_md5() {
 # is not patched; the patch is printed, as for image drift.
 ensure_cluster_backup() {
   local ns="$NAMESPACE_POSTGRES" cluster_json
-  cluster_json=$(kubectl -n "$ns" get cluster postgres-cluster -o json 2>/dev/null) || return 0
+  cluster_json=$(read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o json) || exit 1
+  [[ -n "$cluster_json" ]] || return 0
 
   if ! wal_archive_enabled; then
     if jq -e --arg p "$BARMAN_PLUGIN_NAME" '.spec.plugins[]? | select(.name == $p)' <<< "$cluster_json" >/dev/null; then
@@ -3227,8 +3403,12 @@ create_postgres_cluster() {
   # Create namespace
   kubectl get ns "$NAMESPACE_POSTGRES" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_POSTGRES"
 
-  # Check if cluster already exists
-  if kubectl -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster >/dev/null 2>&1; then
+  # Check if cluster already exists. The manifest below on a running cluster would change its image
+  # and sizes and so restart it.
+  local live_cluster
+  live_cluster=$(read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
+    -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o name) || exit 1
+  if [[ -n "$live_cluster" ]]; then
     info "PostgreSQL cluster already exists"
 
     # Check cluster status
@@ -3238,7 +3418,7 @@ create_postgres_cluster() {
 
     # The image is never changed here: a new imageName restarts the instance. Say so.
     local live_image
-    live_image=$(kubectl -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.imageName}' 2>/dev/null || true)
+    live_image=$(read_live "the image of postgres-cluster" -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.imageName}') || exit 1
     if [[ -n "$live_image" && "$live_image" != "$POSTGRES_IMAGE" ]]; then
       warn "postgres-cluster runs ${live_image}; POSTGRES_IMAGE is ${POSTGRES_IMAGE}. Not changing it here."
       warn "  Back up, then (restarts the instance; same major only, a major upgrade needs its own plan):"
@@ -3248,7 +3428,7 @@ create_postgres_cluster() {
     # instance). Compared as written, so "8" and "8000m" count as different: keep the live
     # patch and env.properties in the same notation.
     local live_sizing want_sizing
-    live_sizing=$(kubectl -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.resources.limits.cpu}/{.spec.resources.limits.memory}/{.spec.postgresql.parameters.shared_buffers}' 2>/dev/null || true)
+    live_sizing=$(read_live "the sizes of postgres-cluster" -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.resources.limits.cpu}/{.spec.resources.limits.memory}/{.spec.postgresql.parameters.shared_buffers}') || exit 1
     want_sizing="${POSTGRES_CPU_LIMIT}/${POSTGRES_MEMORY_LIMIT}/${POSTGRES_SHARED_BUFFERS}"
     if [[ -n "$live_sizing" && "$live_sizing" != "$want_sizing" ]]; then
       warn "postgres-cluster limits cpu/memory/shared_buffers are ${live_sizing}; env.properties says ${want_sizing}. Not changing it here."
@@ -3259,21 +3439,9 @@ create_postgres_cluster() {
       warn "PG_RECOVER_FROM=${PG_RECOVER_FROM} ignored: postgres-cluster exists (it only bootstraps a new cluster); remove it from env.properties"
 
     # Ensure required secrets exist (CloudNativePG operator should create them but sometimes doesn't)
-    if ! kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-superuser >/dev/null 2>&1; then
-      warn "PostgreSQL superuser secret missing - creating it manually"
-      kubectl -n "$NAMESPACE_POSTGRES" create secret generic postgres-cluster-superuser \
-        --from-literal=username="postgres" \
-        --from-literal=password="$(openssl rand -base64 24)"
-    fi
-    if ! kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app >/dev/null 2>&1; then
-      warn "PostgreSQL app secret missing - creating it manually"
-      kubectl -n "$NAMESPACE_POSTGRES" create secret generic postgres-cluster-app \
-        --from-literal=username="app" \
-        --from-literal=password="$(openssl rand -base64 24)" \
-        --from-literal=host="postgres-cluster-rw.${NAMESPACE_POSTGRES}.svc.cluster.local" \
-        --from-literal=port="5432" \
-        --from-literal=dbname="app"
-    fi
+    provision::without_xtrace ensure_cluster_login_secret postgres-cluster-superuser postgres || exit 1
+    provision::without_xtrace ensure_cluster_login_secret postgres-cluster-app app \
+      host "postgres-cluster-rw.${NAMESPACE_POSTGRES}.svc.cluster.local" port 5432 dbname app || exit 1
 
     if [[ "$phase" == "Cluster in healthy state" ]]; then
       info "✓ PostgreSQL cluster is healthy"
@@ -3291,7 +3459,7 @@ create_postgres_cluster() {
     # ensure_pg_readonly_role. Unset PG_READONLY_ROLE renders the manifest exactly as before.
     local managed_block=""
     if [[ -n "$PG_READONLY_ROLE" ]]; then
-      ensure_pg_readonly_secret || warn "Read-only login: no password secret yet; CNPG will retry once it exists"
+      ensure_pg_readonly_secret || { err "Read-only login: no password secret, so postgres-cluster was not created"; exit 1; }
       managed_block="
   # Read-only login (PG_READONLY_ROLE); session settings: ensure_pg_readonly_role
   managed:
@@ -3433,6 +3601,11 @@ YAML
   done
 
   if [[ "$ready" != "true" ]]; then
+    # The loop shows a failed read as "Unknown". Not ready yet may go on to pgweb; a cluster that
+    # cannot be read, or is gone, may not.
+    live_cluster=$(read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
+      -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o name) || exit 1
+    [[ -n "$live_cluster" ]] || { err "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster is not there after it was applied"; exit 1; }
     warn "PostgreSQL cluster did not become ready in time (15 minutes)"
     warn "Check status with: kubectl -n $NAMESPACE_POSTGRES get cluster postgres-cluster"
     warn ""
@@ -3471,7 +3644,10 @@ deploy_postgres_exporter() {
   log "=== Phase 3: PostgreSQL Exporter Deployment ==="
 
   # Wait for cluster to be ready and get credentials
-  if ! kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app >/dev/null 2>&1; then
+  local app_secret
+  app_secret=$(read_live "Secret ${NAMESPACE_POSTGRES}/postgres-cluster-app" \
+    -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o name) || exit 1
+  if [[ -z "$app_secret" ]]; then
     warn "PostgreSQL app credentials not found - skipping postgres_exporter deployment"
     warn "Run provisioning again after cluster is ready"
     return 0
@@ -3517,13 +3693,15 @@ spec:
     spec:
       containers:
       - name: postgres-exporter
-        image: quay.io/prometheuscommunity/postgres-exporter:v0.15.0
+        image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1@sha256:a88794758ad461c75f3825b51cde4bde730bdff04b3b24d00efe14217e41f615
+        imagePullPolicy: IfNotPresent
+        args:
+        # DATA_SOURCE_URI is deprecated since v0.21; the user and password stay in the environment.
+        - --datasource.uri=${pg_host}:${pg_port}/${pg_db}?sslmode=disable
         ports:
         - containerPort: 9187
           name: metrics
         env:
-        - name: DATA_SOURCE_URI
-          value: "${pg_host}:${pg_port}/${pg_db}?sslmode=disable"
         - name: DATA_SOURCE_USER
           valueFrom:
             secretKeyRef:

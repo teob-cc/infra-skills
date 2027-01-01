@@ -318,6 +318,18 @@ PROMETHEUS_IMAGE_TAG="${PROMETHEUS_IMAGE_TAG:-v3.17.0}"
 PROMETHEUS_IMAGE_DIGEST="${PROMETHEUS_IMAGE_DIGEST:-sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438}"
 ALERTMANAGER_IMAGE_TAG="${ALERTMANAGER_IMAGE_TAG:-v0.34.2}"
 ALERTMANAGER_IMAGE_DIGEST="${ALERTMANAGER_IMAGE_DIGEST:-sha256:39d8bb3966c694a124428a3a88fbcffd40bd069129ecd47c059f8a3f17c55f3b}"
+# The exporters and the curl image of Grafana's dashboard download, pinned over the same
+# charts for the same reason (charts carry node-exporter v1.12.1, kube-state-metrics v2.20.0,
+# blackbox-exporter v0.28.0 and curl 8.9.1). No metric that the alert rules here read is renamed.
+# Grafana's chart wants its sha without the "sha256:" prefix, the others with it.
+NODE_EXPORTER_IMAGE_TAG="${NODE_EXPORTER_IMAGE_TAG:-v1.13.1}"
+NODE_EXPORTER_IMAGE_DIGEST="${NODE_EXPORTER_IMAGE_DIGEST:-sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7}"
+KUBE_STATE_METRICS_IMAGE_TAG="${KUBE_STATE_METRICS_IMAGE_TAG:-v2.21.0}"
+KUBE_STATE_METRICS_IMAGE_DIGEST="${KUBE_STATE_METRICS_IMAGE_DIGEST:-sha256:f087de8d12aa88c73469aaec9e72371c299bab95ee662144ba7a31ce848b0b47}"
+BLACKBOX_IMAGE_TAG="${BLACKBOX_IMAGE_TAG:-v0.30.0}"
+BLACKBOX_IMAGE_DIGEST="${BLACKBOX_IMAGE_DIGEST:-sha256:d3ba6493692667093eba46635d7ab4ea31bc462825572990faac0bb824bdbd95}"
+CURL_IMAGE_TAG="${CURL_IMAGE_TAG:-8.24.0}"
+CURL_IMAGE_SHA="${CURL_IMAGE_SHA:-7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c}"
 
 # Log shipper. Promtail reached end of life on 2026-03-02; Grafana Alloy replaces it.
 # promtail (default) keeps the current DaemonSet. alloy installs the Alloy DaemonSet
@@ -532,9 +544,16 @@ SQL
     return 0
   fi
 
+  # Here and wherever this script writes a Secret: kubectl's error can hold the value (a refused
+  # update prints the patch), so it is hidden and the script says what failed.
   kubectl -n "$ns" create secret generic "$UCE_GRAFANA_PG_SECRET" \
     --from-literal=password="$pw" \
-    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null 2>&1 || {
+    warn "Could not write Secret ${ns}/${UCE_GRAFANA_PG_SECRET} (kubectl's error is not shown, it can hold the password)."
+    warn "Skipping the Postgres-UCE datasource; the shops dashboard will stay empty."
+    UCE_PG_DATASOURCE_READY="false"
+    return 0
+  }
 
   UCE_GRAFANA_PG_PASSWORD="$pw"
   UCE_PG_DATASOURCE_READY="true"
@@ -622,6 +641,98 @@ ensure_grafana_admin_login() {
     warn "Could not align Grafana's admin password; the mcp-grafana step will fail until it is."
     warn "  kubectl -n ${ns} exec deploy/grafana -c grafana -- sh -c 'grafana cli admin reset-admin-password \"\$GF_SECURITY_ADMIN_PASSWORD\"'"
   fi
+}
+
+# --- Remove dashboard files that are no longer in the values ---
+#
+# The chart downloads the dashboards: entries to /var/lib/grafana/dashboards/<provider>/, on
+# Grafana's volume, and never deletes one. So an entry dropped from the values stayed on disk
+# and Grafana went on loading it: an empty file of a dashboard that is gone upstream logged
+# "failed to load dashboard ... error=EOF" at every start, and a second copy of a dashboard
+# tripped "the same UID is used more than once", which stops updates of the whole provider.
+# Prints an extraInitContainers entry (the chart runs these after its download) that deletes
+# the *.json files of those provider folders that the values file does not list. A listed file
+# that is empty is kept, with a warning in the container log: its download failed this time, and
+# without the file Grafana would also drop the copy in its database. Dashboards saved in the UI
+# and the sidecar's folder (shared) are not touched. A failed delete never blocks Grafana.
+# A provider folder that is a link, or whose name leads elsewhere, is skipped: the script enters
+# each folder, compares where it is with where it should be, and deletes by plain file name there.
+# Returns 1, after a warning, when the list of dashboards cannot be read whole, when it has another
+# number of names than the values have dashboards, when a name has other characters than letters,
+# digits, '.', '_' and '-' (the lists below are split on spaces), or when Helm could read it as
+# something else than a string: for YAML 1.1 the key on is true, and the file is true.json.
+# What it printed must not be used then: a container with part of the list deletes the rest.
+grafana_prune_init_container() {
+  local values_file="$1" json lists dirs keep count
+  json=$(yq eval -o=json -I=0 '.dashboards' "$values_file") || {
+    warn "Could not read the dashboards in the Grafana values"
+    return 1
+  }
+  # One line, "<folders>|<files>|end"; without the end it was cut, maybe inside its last word.
+  # \A and \z: with ^ and $ a name could end in a line break.
+  lists=$(printf '%s\n' "$json" | jq -er '
+    def plain: test("\\A[A-Za-z_][A-Za-z0-9._-]*\\z") and (test("\\A(y|yes|n|no|on|off|true|false|null)\\z"; "i") | not);
+    (. // {}) | to_entries
+    | if all(.[]; (.key | plain) and all(.value | keys[]; plain)) then . else error("a name is not plain") end
+    | (map(.key) | join(" ")) + "|" + (map(.key as $p | .value | keys[] | $p + "/" + . + ".json") | join(" ")) + "|end"') || {
+    warn "A dashboard or provider name in the Grafana values does not start with a letter or '_', has a character other than letters, digits, '.', '_' and '-', or is a YAML word such as on or no; or the list is malformed"
+    return 1
+  }
+  if [[ "$lists" != *'|end' ]]; then
+    warn "The list of dashboards is cut short"
+    return 1
+  fi
+  lists="${lists%|end}" dirs="${lists%%|*}" keep="${lists#*|}"
+  # Counted in the file itself, not in what was read from it above.
+  count=$(yq eval '[.dashboards[] | keys | .[]] | length' "$values_file") || count=unknown
+  if [[ "$(wc -w <<< "$keep" | tr -d ' ')" != "$count" ]]; then
+    warn "The list of dashboards is not complete (the Grafana values have ${count})"
+    return 1
+  fi
+  # No list = nothing to compare with: never render a container that would delete every file.
+  if [[ -z "$dirs" || -z "$keep" ]]; then
+    warn "No dashboards in the Grafana values; old dashboard files are not cleaned up"
+    return 0
+  fi
+  cat <<EOF
+
+extraInitContainers:
+  - name: prune-dashboards
+    image: "docker.io/curlimages/curl:${CURL_IMAGE_TAG}@sha256:${CURL_IMAGE_SHA}"
+    imagePullPolicy: IfNotPresent
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        keep=" ${keep} "
+        base=/var/lib/grafana/dashboards
+        cd -P "\$base" && [ "\$(pwd -P)" = "\$base" ] || exit 0
+        for dir in ${dirs}; do
+          (
+            cd -P "./\$dir" 2>/dev/null || exit 0
+            if [ "\$(pwd -P)" != "\$base/\$dir" ]; then
+              echo "skipping \$dir: a link or a path that leads to \$(pwd -P)"
+              exit 0
+            fi
+            for f in *.json; do
+              [ -e "\$f" ] || continue
+              case "\$keep" in
+                *" \$dir/\$f "*) [ -s "\$f" ] || echo "WARNING: \$dir/\$f is empty, its download failed" ;;
+                *) echo "removing \$dir/\$f: not in the Helm values"; rm -f -- "./\$f" ;;
+              esac
+            done
+          )
+        done
+        exit 0
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+      seccompProfile:
+        type: RuntimeDefault
+    volumeMounts:
+      - name: storage
+        mountPath: /var/lib/grafana
+EOF
 }
 
 # --- Refuse to drop what the live Grafana release has ---
@@ -892,7 +1003,7 @@ prometheus_export_store_secret() { # <apply: true|false>
     yq -p json -o yaml '.' - > "$plain" || exit 1
     [[ "$(yq '.kind' "$plain")" == "Secret" ]] || { err "No Secret object to store"; exit 1; }
     if [[ "$apply" == "true" ]]; then
-      kubectl apply -f "$plain" >/dev/null || { err "Could not apply the Secret ${NAMESPACE_OBSERVABILITY}/${PROMETHEUS_EXPORT_SECRET}"; exit 1; }
+      kubectl apply -f "$plain" >/dev/null 2>&1 || { err "Could not apply the Secret ${NAMESPACE_OBSERVABILITY}/${PROMETHEUS_EXPORT_SECRET} (kubectl's error is not shown, it can hold the password)"; exit 1; }
       info "✓ Secret ${NAMESPACE_OBSERVABILITY}/${PROMETHEUS_EXPORT_SECRET} applied"
     fi
     "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$file" >/dev/null || { err "tools/sops/encrypt.sh failed on ${file}"; exit 1; }
@@ -915,8 +1026,9 @@ prometheus_export_ensure_secret() {
   json=$(kubectl -n "$ns" get secret "$PROMETHEUS_EXPORT_SECRET" -o json 2>/dev/null || true)
   if [[ -z "$json" && -f "$sops_file" ]]; then
     log "Secret ${ns}/${PROMETHEUS_EXPORT_SECRET} missing; restoring it from ${sops_file#"${ENVS_ROOT}/"}"
-    if ! sops -d "$sops_file" | kubectl apply -f - >/dev/null; then
-      err "Could not restore ${ns}/${PROMETHEUS_EXPORT_SECRET} from ${sops_file#"${ENVS_ROOT}/"} (age key?); not generating a new one,"
+    if ! sops -d "$sops_file" 2>/dev/null | kubectl apply -f - >/dev/null 2>&1; then
+      err "Could not restore ${ns}/${PROMETHEUS_EXPORT_SECRET} from ${sops_file#"${ENVS_ROOT}/"} (age key? The errors of sops and"
+      err "kubectl are not shown, they can hold the password); not generating a new one,"
       err "which would cut off every reading cluster. Apply it (tools/sops/apply.sh ${ENV_NAME}) and re-run."
       return 1
     fi
@@ -1656,7 +1768,10 @@ if [[ "$SKIP_PROMETHEUS" != "true" ]]; then
       info "Writing ALERTMANAGER_DEADMAN_URL into Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman"
       kubectl -n "$NAMESPACE_OBSERVABILITY" create secret generic alertmanager-deadman \
         --from-literal=url="$ALERTMANAGER_DEADMAN_URL" --dry-run=client -o yaml \
-        | kubectl apply -f - >/dev/null
+        | kubectl apply -f - >/dev/null 2>&1 || {
+        err "Could not write Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman (kubectl's error is not shown, it can hold the URL)"
+        exit 1
+      }
     fi
     DEADMAN_ENABLED=true
   elif kubectl -n "$NAMESPACE_OBSERVABILITY" get secret alertmanager-deadman >/dev/null 2>&1; then
@@ -3953,6 +4068,9 @@ prometheus-pushgateway:
 
 kube-state-metrics:
   enabled: true
+  image:
+    tag: ${KUBE_STATE_METRICS_IMAGE_TAG}
+    sha: ${KUBE_STATE_METRICS_IMAGE_DIGEST}
   # Node labels are not exported unless listed here. The on-demand marker becomes
   # kube_node_labels{label_infra_skills_on_demand="true"}, which the node:on_demand_parked
   # rule (infra-node group) reads to tell a parked worker from a dead one.
@@ -3961,6 +4079,9 @@ kube-state-metrics:
 
 prometheus-node-exporter:
   enabled: true
+  image:
+    tag: ${NODE_EXPORTER_IMAGE_TAG}
+    digest: ${NODE_EXPORTER_IMAGE_DIGEST}
   # Every node, tenant workers included (INFRA-227): the chart's own NoSchedule wildcard, plus the
   # tenant taint. tenant-admission.sh lets exactly this DaemonSet (observability/
   # prometheus-prometheus-node-exporter, TENANT_NODE_DAEMONSETS) tolerate it; promtail stays off
@@ -3998,7 +4119,10 @@ EOF
       info "Mirroring resend-api-key from default → ${NAMESPACE_OBSERVABILITY} for Alertmanager SMTP"
       kubectl -n default get secret resend-api-key -o yaml \
         | sed -E 's/^(  namespace:).*/\1 '"$NAMESPACE_OBSERVABILITY"'/; /(resourceVersion|uid|creationTimestamp):/d' \
-        | kubectl -n "$NAMESPACE_OBSERVABILITY" apply -f - >/dev/null
+        | kubectl -n "$NAMESPACE_OBSERVABILITY" apply -f - >/dev/null 2>&1 || {
+        err "Could not copy Secret default/resend-api-key to ${NAMESPACE_OBSERVABILITY} (kubectl's error is not shown, it can hold the key)"
+        exit 1
+      }
     fi
   elif ! kubectl -n "$NAMESPACE_OBSERVABILITY" get secret resend-api-key >/dev/null 2>&1; then
     # Alertmanager mounts this Secret unconditionally; without it the pod never starts and
@@ -4070,6 +4194,8 @@ BBEOF
     helm upgrade --install prometheus-blackbox-exporter prometheus-community/prometheus-blackbox-exporter \
       --version "$BLACKBOX_CHART_VERSION" \
       --namespace "$NAMESPACE_OBSERVABILITY" \
+      --set "image.tag=${BLACKBOX_IMAGE_TAG}" \
+      --set "image.digest=${BLACKBOX_IMAGE_DIGEST}" \
       --wait \
       --timeout 5m \
       -f "$blackbox_values"
@@ -4507,6 +4633,10 @@ image:
   tag: "${GRAFANA_IMAGE_TAG}"
   sha: "${GRAFANA_IMAGE_SHA}"
 
+downloadDashboardsImage:
+  tag: "${CURL_IMAGE_TAG}"
+  sha: "${CURL_IMAGE_SHA}"
+
 ${grafana_env_value_from}
 
 # Fix permission issues with local-path storage
@@ -4770,7 +4900,10 @@ EOF
       # Create a secret for the Dex client secret
       kubectl -n "$NAMESPACE_OBSERVABILITY" create secret generic grafana-dex-secret \
         --from-literal=client-secret="${DEX_CLIENT_SECRET_GRAFANA}" \
-        --dry-run=client -o yaml | kubectl apply -f -
+        --dry-run=client -o yaml | kubectl apply -f - 2>/dev/null || {
+        err "Could not write Secret ${NAMESPACE_OBSERVABILITY}/grafana-dex-secret (kubectl's error is not shown, it can hold the client secret)"
+        exit 1
+      }
       
       cat >> "$grafana_values" <<EOF
 
@@ -4876,6 +5009,12 @@ EOF
     warn "  so auth.jwt has no effect (sign-in stays Dex SSO)."
   fi
   
+  grafana_prune_block="$(grafana_prune_init_container "$grafana_values")" || {
+    warn "Old dashboard files are not cleaned up in this run"
+    grafana_prune_block=""
+  }
+  printf '%s\n' "$grafana_prune_block" >> "$grafana_values"
+
   # The values above are rebuilt from scratch on every run, so anything this run could
   # not re-derive would silently vanish from the release (Dex SSO, the Postgres-UCE
   # datasource). Refuse to upgrade when the live release has something the new values

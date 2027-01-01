@@ -314,9 +314,9 @@ tools/k3s/harbor.sh <env-name>
 - Creates `dockerhub-proxy` project for caching
 - Generates robot account for CI/CD pipelines
 - Stores robot credentials in `harbor-robot-runner` secret
-- Version pins `HARBOR_CHART_VERSION` (1.18.4) and `HARBOR_IMAGE_TAG` (v2.14.5, set on every
-  component): goharbor has no chart for 2.14.5 yet. Clear `HARBOR_IMAGE_TAG` once a chart ships
-  the wanted version
+- Version pins `HARBOR_CHART_VERSION` (1.18.6) and `HARBOR_IMAGE_TAG` (v2.14.6, set on every
+  component). Raise both together: a release that was installed with image tags set keeps them in
+  its Helm values, so a new chart alone would leave the old images running
 - TLS: cert-manager issues the ingress certificate into `harbor-ingress` and the chart only reads
   it (`expose.tls.certSource=secret`, `expose.tls.secret.secretName` and `caSecretName` =
   `harbor-ingress`). The chart's default `certSource=auto` renders that same secret with a
