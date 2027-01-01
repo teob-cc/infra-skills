@@ -1223,7 +1223,7 @@ between setup-gpu-controld.sh '^# --- Token' '^# --- Install daemon' > "$WORK/gp
 RUNNERS_SH="$K3S/github-action-runner.sh"
 { echo 'regular_runner_replicas() { echo 2; }'; fn "$RUNNERS_SH" create_runner_deployment; echo create_runner_deployment; } > "$WORK/runner.sh"
 { fn_if "$RUNNERS_SH" runner_image_in_harbor; fn "$RUNNERS_SH" detect_custom_runner_image
-  echo 'detect_custom_runner_image; echo "custom=$CUSTOM_RUNNER_IMAGE"'; } > "$WORK/image.sh"
+  echo 'detect_custom_runner_image; echo "custom=$CUSTOM_RUNNER_IMAGE"; echo "kept=${KEPT_RUNNER_IMAGE:-} ${KEPT_RUNNER_PULL_POLICY:-}"'; } > "$WORK/image.sh"
 { for f in apply_runner_secret github_app_values secret_values copy_nexus_credentials copy_postgres_credentials; do fn_if "$RUNNERS_SH" "$f"; done
   fn "$RUNNERS_SH" apply_github_credentials; echo apply_github_credentials; } > "$WORK/app.sh"
 { fn "$RUNNERS_SH" github_api; fn "$RUNNERS_SH" restrict_runner_group; echo 'RUNNER_GROUP_NAME=Default ALLOW_RUNNER_REPO_REMOVAL=false'
@@ -1529,7 +1529,7 @@ done
 sed 's/^detect_custom_runner_image;/kubectl() { case "$*" in *" crd "*|"get crd "*) answer present crd\/x "$@" ;; *imagePullPolicy*) answer "$RUNNERS" "$RUN_NOW Always" "$@" ;; *runnerdeployment*) answer "$RUNNERS" "$RUN_NOW" "$@" ;; *" -o json "*|*" -o json") echo "$robot_json" ;; *) echo eA== ;; esac; }; &/' "$WORK/image.sh" > "$WORK/image2.sh"
 RUN_NOW=harbor.example.com/library/github-runner:latest
 got="$(RUNNERS=present HARBOR_SAYS='\n503' piece image2.sh)"
-check "no answer from Harbor, the runners use the custom image -> they keep it" went "$got" custom=true
+check "no answer from Harbor, the runners use the custom image -> they keep it" went "$got" "kept=$RUN_NOW Always"
 for RUNNERS in fail forbidden; do
   got="$(RUNNERS="$RUNNERS" HARBOR_SAYS='\n503' piece image2.sh)"
   check "no answer from Harbor or about the runners ($RUNNERS) -> stops" stops "$got" fake-runners
@@ -1540,12 +1540,12 @@ for RUNNERS in fail forbidden; do
 done
 for c in '<html>maintenance</html>' '' '{"errors": []}' '[{"digest"' '[null]' '[{}]' '["x"]'; do
   got="$(RUNNERS=present HARBOR_SAYS="$c\n200" piece image2.sh)"
-  check "HTTP 200 without a list of artifacts (${c:-empty}), the runners use the custom image -> they keep it" went "$got" custom=true
+  check "HTTP 200 without a list of artifacts (${c:-empty}), the runners use the custom image -> they keep it" went "$got" "kept=$RUN_NOW Always"
 done
 got="$(RUNNERS=present HARBOR_SAYS='[]\n200' piece image2.sh)"; check "Harbor does not have the image -> the vanilla image" went "$got" custom=false
 got="$(RUNNERS=absent HARBOR_SAYS='[{"digest": "x"}]\n200' piece image2.sh)"; check "Harbor has the image, no runners yet -> the custom image" went "$got" custom=true
 got="$(RUNNERS=present RUN_NOW=example.com/own:1 HARBOR_SAYS='[{"digest": "x"}]\n200' piece image2.sh)"
-check "Harbor has the image, the runners use another one -> they keep it" went "$got" custom=false
+check "Harbor has the image, the runners use another one -> they keep it" went "$got" "kept=example.com/own:1 Always"
 # The same through the script's own calls, in its own order.
 { for f in apply_runner_secret github_app_values secret_values copy_nexus_credentials copy_postgres_credentials runner_image_in_harbor; do fn_if "$RUNNERS_SH" "$f"; done
   echo 'regular_runner_replicas() { echo 2; }'
@@ -1581,11 +1581,37 @@ check "no answer from Harbor, ARC is not installed -> stops the same way" no_ima
 got="$(CUSTOM_FLAG=true RUNNERS=absent HARBOR_SAYS='\n503' in_order)"
 check "no answer from Harbor, --custom-runner -> the custom image" \
   eval '[[ "$got" == *rc=0 ]] && written_image harbor.example.com/library/github-runner:latest Always'
-for RUN_NOW in 'harbor.example.com/library/github-runner:2026-12-01 IfNotPresent' 'example.com/own@sha256:12 ' 'summerwind/actions-runner:v1 '; do
+for RUN_NOW in 'harbor.example.com/library/github-runner:latest IfNotPresent' 'harbor.example.com/library/github-runner:latest Never' \
+    'harbor.example.com/library/github-runner:2026-12-01 IfNotPresent' 'example.com/own@sha256:12 ' 'summerwind/actions-runner:v1 '; do
   got="$(RUNNERS=present RUN_NOW="$RUN_NOW" HARBOR_SAYS='\n503' in_order)"
   check "no answer from Harbor, the runners have ${RUN_NOW% *} -> they keep it, with its pull policy" \
     eval '[[ "$got" == *rc=0 ]] && written_image $RUN_NOW'
 done
+# Nor does Harbor's answer about the standard image, or the lack of its robot, say anything about another image.
+VANILLA=summerwind/actions-runner:v2.336.0-ubuntu-24.04
+for RUN_NOW in 'harbor.example.com/library/github-runner:2026-12-01 IfNotPresent' 'example.com/own@sha256:12 Never'; do
+  for c in 'has|[{"digest": "x"}]' 'does not have|[]'; do
+    got="$(RUNNERS=present RUN_NOW="$RUN_NOW" HARBOR_SAYS="${c#*|}\n200" in_order)"
+    check "Harbor ${c%%|*} the standard image, the runners have ${RUN_NOW% *} -> they keep it, with its pull policy" \
+      eval '[[ "$got" == *rc=0 ]] && written_image $RUN_NOW'
+  done
+done
+for RUN_NOW in 'harbor.example.com/library/github-runner:latest IfNotPresent' 'example.com/own:1 Never'; do
+  got="$(STATE=absent RUNNERS=present RUN_NOW="$RUN_NOW" HARBOR_SAYS='\n000' in_order)"
+  check "no Harbor robot, the runners have ${RUN_NOW% *} -> they keep it, with its pull policy" \
+    eval '[[ "$got" == *rc=0 ]] && written_image $RUN_NOW'
+done
+got="$(STATE=absent RUNNERS=fail HARBOR_SAYS='\n000' in_order)"
+check "no Harbor robot, no answer about the runners -> stops" stops "$got" fake-runners
+got="$(STATE=absent RUNNERS=present RUN_NOW='summerwind/actions-runner:v1 Always' HARBOR_SAYS='\n000' in_order)"
+check "no Harbor robot, the runners have an older vanilla image -> the current vanilla image" \
+  eval '[[ "$got" == *rc=0 ]] && written_image $VANILLA'
+got="$(CUSTOM_FLAG=true STATE=absent RUNNERS=present RUN_NOW='example.com/own:1 Never' HARBOR_SAYS='\n000' in_order)"
+check "no Harbor robot, --custom-runner -> the standard custom image" \
+  eval '[[ "$got" == *rc=0 ]] && written_image harbor.example.com/library/github-runner:latest Always'
+got="$(RUNNERS=present RUN_NOW='summerwind/actions-runner:v1 ' HARBOR_SAYS='[{"digest": "x"}]\n200' in_order)"
+check "Harbor has the image, the runners have the vanilla one -> the custom image" \
+  eval '[[ "$got" == *rc=0 ]] && written_image harbor.example.com/library/github-runner:latest Always'
 RUN_NOW=''
 got="$(ARC_CRD=absent RUNNERS=fail HARBOR_SAYS='[]\n200' in_order)"
 check "a first installation, Harbor does not have the image -> the vanilla image" \

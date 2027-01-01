@@ -65,7 +65,7 @@ fi
 # Parse optional flags
 BOOTSTRAP_MODE=false
 CUSTOM_RUNNER_IMAGE=false
-KEPT_RUNNER_IMAGE="" KEPT_RUNNER_PULL_POLICY="" # of the runners that are there, when Harbor gives no answer
+KEPT_RUNNER_IMAGE="" KEPT_RUNNER_PULL_POLICY="" # of the runners that are there, when they keep it
 ALLOW_RUNNER_REPO_REMOVAL=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -257,16 +257,6 @@ detect_custom_runner_image() {
 
   info "Checking if custom runner image exists in Harbor..."
 
-  # Check if Harbor credentials are available
-  # (a failed read stops the run: without the detection the vanilla image replaces the custom one)
-  local live_robot
-  live_robot=$(provision::read_live "Secret harbor/harbor-robot-runner" \
-    -n harbor get secret harbor-robot-runner -o name) || exit 1
-  if [[ -z "$live_robot" ]]; then
-    info "  Harbor credentials not found, skipping custom runner image detection"
-    return 0
-  fi
-
   # The image the runners have now and its pull policy, empty without a runner deployment. Before the first
   # installation of ARC (Phase 2) there is no CRD, and the API server does not know the kind.
   local arc_crd live_runners="" current_image="" current_policy="" answer image_state
@@ -277,6 +267,21 @@ detect_custom_runner_image() {
       get runnerdeployment "${ENV_NAME}-runners" -o jsonpath='{.spec.template.spec.image} {.spec.template.spec.imagePullPolicy}') || exit 1
     read -r current_image current_policy <<<"$live_runners"
   fi
+
+  # Check if Harbor credentials are available
+  # (a failed read stops the run: without the detection the vanilla image replaces the custom one)
+  local live_robot
+  live_robot=$(provision::read_live "Secret harbor/harbor-robot-runner" \
+    -n harbor get secret harbor-robot-runner -o name) || exit 1
+  if [[ -z "$live_robot" ]]; then
+    info "  Harbor credentials not found, skipping custom runner image detection"
+    if [[ "$CUSTOM_RUNNER_IMAGE" != "true" && -n "$current_image" && "$current_image" != summerwind/actions-runner* ]]; then
+      warn "  The runners keep the custom image they have: ${current_image}"
+      KEPT_RUNNER_IMAGE=$current_image KEPT_RUNNER_PULL_POLICY=$current_policy
+    fi
+    return 0
+  fi
+
   answer=$(provision::without_xtrace runner_image_in_harbor "$harbor_host") || exit 1
   image_state=${answer%% *}
 
@@ -300,16 +305,14 @@ detect_custom_runner_image() {
       info "  ℹ Runner deployment using image: ${current_image}"
       info "  Custom runner image available but not being used"
       if [[ "$CUSTOM_RUNNER_IMAGE" != "true" ]]; then
-        info "  To switch to custom image, run: $0 ${ENV_NAME} --custom-runner"
+        info "  The runners keep it. To switch to custom image, run: $0 ${ENV_NAME} --custom-runner"
+        KEPT_RUNNER_IMAGE=$current_image KEPT_RUNNER_PULL_POLICY=$current_policy
       fi
     fi
   elif [[ "$image_state" == unknown && "$CUSTOM_RUNNER_IMAGE" != "true" ]]; then
     # No answer about the image. Runners that are there keep the one they have; new ones would get a guess.
     warn "  Harbor did not say whether ${custom_runner_image} exists (${answer#* })"
-    if [[ "$current_image" == "$custom_runner_image" ]]; then
-      warn "  The runners use it already, so they keep it"
-      CUSTOM_RUNNER_IMAGE=true
-    elif [[ -n "$current_image" ]]; then
+    if [[ -n "$current_image" ]]; then
       warn "  The runners keep the image they have: ${current_image}"
       KEPT_RUNNER_IMAGE=$current_image KEPT_RUNNER_PULL_POLICY=$current_policy
     else
@@ -327,6 +330,9 @@ detect_custom_runner_image() {
     if [[ "$CUSTOM_RUNNER_IMAGE" == "true" ]]; then
       warn "  ⚠ --custom-runner flag was set but the custom image was not confirmed in Harbor"
       warn "  Will attempt to use custom image anyway (may fail if image doesn't exist)"
+    elif [[ -n "$current_image" && "$current_image" != "$custom_runner_image" && "$current_image" != summerwind/actions-runner* ]]; then
+      warn "  The runners use another image, and keep it: ${current_image}"
+      KEPT_RUNNER_IMAGE=$current_image KEPT_RUNNER_PULL_POLICY=$current_policy
     else
       info "  Will use vanilla runner image (summerwind/actions-runner:v2.336.0-ubuntu-24.04)"
       info "  To build custom runner image, run:"
@@ -1548,7 +1554,7 @@ fi
 if [[ "$CUSTOM_RUNNER_IMAGE" == "true" ]]; then
   info "  Runner image: ${RUNNER_IMAGE_REF:-harbor.${HOSTNAME}/library/github-runner:latest} (custom)"
 elif [[ -n "$KEPT_RUNNER_IMAGE" ]]; then
-  info "  Runner image: ${KEPT_RUNNER_IMAGE} (kept: Harbor gave no answer about the custom image)"
+  info "  Runner image: ${KEPT_RUNNER_IMAGE} (kept)"
 else
   info "  Runner image: summerwind/actions-runner:v2.336.0-ubuntu-24.04 (vanilla)"
 fi
