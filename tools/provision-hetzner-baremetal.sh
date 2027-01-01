@@ -2037,11 +2037,12 @@ POSTINSTALL_EOF
 # Run a command with a hard wall-clock deadline (seconds). ssh's ConnectTimeout only bounds
 # the TCP connect; a server that accepts the connection and then never finishes authentication
 # (e.g. Tailscale SSH waiting for a browser "check") would otherwise hang a wait loop forever.
-# macOS has no coreutils `timeout`, so fall back to gtimeout or perl's alarm.
+# macOS has no coreutils `timeout`, so fall back to gtimeout or perl's alarm. timeout can outlive a run that
+# is killed, so it does not get the copy of stderr (200) of provision::notice_at_exit: that would hold a pipe open.
 function with_deadline(){
   local secs=$1; shift
-  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$secs" "$@"
+  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@" 200>&-
+  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$secs" "$@" 200>&-
   elif command -v perl >/dev/null 2>&1; then perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
   else "$@"; fi
 }
@@ -2892,6 +2893,7 @@ if $RUN_FOLLOWUP; then
     
     # Set SSH_HOST_AFTER_REBOOT for post-provisioning phase
     SSH_HOST_AFTER_REBOOT="${TAILSCALE_IP_AFTER_REBOOT:-${SSH_IP}}"
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
     if [[ -n "${TAILSCALE_IP_AFTER_REBOOT}" ]]; then
       info "Will use Tailscale IP ${SSH_HOST_AFTER_REBOOT} for post-provisioning"
     else
@@ -3049,6 +3051,7 @@ if $RUN_FOLLOWUP; then
         provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
         ok "Using Tailscale IP for post-reboot SSH"
       else
+        provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${EXTERNAL_IP}"
         info "Tailscale IP not yet available, falling back to public IP ${EXTERNAL_IP}"
       fi
     fi
@@ -3059,10 +3062,10 @@ if $RUN_FOLLOWUP; then
       
       # If we tried Tailscale first, try public IP as fallback
       if [[ "${SSH_HOST_AFTER_REBOOT}" == "${TAILSCALE_IP}" ]]; then
+        provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${EXTERNAL_IP}"
         warn "Attempting public IP fallback ${EXTERNAL_IP}..."
         if wait_for_ssh "${EXTERNAL_IP}" ${SSH_PORT_FINAL} 60; then
           SSH_HOST_AFTER_REBOOT="${EXTERNAL_IP}"
-          provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
           ok "Successfully connected via public IP"
         else
           warn "Could not connect via public IP either. System may still be rebooting."

@@ -3289,17 +3289,22 @@ provision::_finish_first() { # the end of the notice while nobody knows that the
 # From here on the firewall notice is the end of this script, once, however it ends: also when a later step fails, or for
 # Ctrl-C. The exit status stays what it was. An EXIT trap that is there already runs first. A second call, when a better
 # address is known, only changes what the notice asks. Ctrl-C does not stop the notice itself: it has its own time limit.
+# When Ctrl-C stops a function that was called with 2>/dev/null, bash 3.2 runs the trap with that redirection still in
+# place. So the first call, which must not be inside one, keeps stderr as descriptor 200, and the trap takes it back. 200:
+# the scripts use 3 to 9, bash puts its own copies at the lowest free number from 10 on, and macOS allows 256 by default.
 # Usage: provision::notice_at_exit <arguments of provision::firewall_notice>
 provision::notice_at_exit() {
   PROVISION_NOTICE=("$@")
   [[ "$(trap -p EXIT)" != *provision::_notice_on_exit* ]] || return 0
   PROVISION_NOTICE_EXIT=$(trap -p EXIT)
+  if exec 200>&2; then PROVISION_NOTICE_STDERR=true; else PROVISION_NOTICE_STDERR=false; fi
   trap provision::_notice_on_exit EXIT
 }
 provision::_notice_on_exit() {
   local _rc=$?
   trap '' INT
   set +e
+  if $PROVISION_NOTICE_STDERR; then exec 2>&200 200>&-; fi
   if [[ -n "$PROVISION_NOTICE_EXIT" ]]; then
     eval "set -- $PROVISION_NOTICE_EXIT"   # trap -- '<command>' EXIT
     if provision::_return "$_rc"; then eval "$3"; else eval "$3"; fi

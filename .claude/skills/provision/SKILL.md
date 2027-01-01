@@ -331,9 +331,10 @@ switches it on once the postinstall has completed: do that by hand, with the ste
 
 While it is off, a run ends with "NOT FINISHED: the firewall (UFW) ... is OFF" from the moment that it starts the
 postinstall, or finds that an earlier run completed it: also with `--skip-tailscale`, when a later step or the check of
-the NodePort guard fails, and after Ctrl-C. It ends with "NOT CHECKED: ..." when `admin` cannot log in (on a new server
-that user does not exist yet), the server does not answer, or its answer says neither "inactive" nor, without an error,
-"active". A run that did not see that the postinstall is complete says "Do not switch it on by hand now": the rules that
+the NodePort guard fails, and after Ctrl-C. It ends with "NOT CHECKED: ..." when `admin` cannot log in (on a new
+bare-metal server the postinstall creates that user; a cloud server has it from cloud-init), the server does not answer,
+or its answer says neither "inactive" nor, without an error, "active". A run that did not see that the postinstall is
+complete says "Do not switch it on by hand now": the rules that
 let you in may be missing. Run the provisioner again first, without `--wipe` and `--confirm-server-name`; after Ctrl-C the
 postinstall can still be running on the server, so give it some minutes.
 
@@ -346,7 +347,9 @@ again for the steps after the postinstall.
 Until the firewall is on, SSH, the Kubernetes API and whatever else listens on the host can be reached from the
 Internet. Once the postinstall is complete:
 
-1. Log the server in with the `tailscale up` command from the message.
+1. On the server, unless `tailscale status` shows that it is logged in, with the values from `env.properties`:
+   `sudo tailscale up --ssh --hostname <HOSTNAME> --accept-routes --advertise-tags=<TAILSCALE_TAG>`
+   (without `--advertise-tags` when `TAILSCALE_TAG` is not set).
 2. From your computer, check the login over Tailscale: `ssh admin@<Tailscale address>`. Do not go on without it.
 3. On the server: `sudo ufw --force enable && sudo systemctl enable ufw`.
 4. Only on a server with the control plane, not on a worker: `kubectl` now needs the Tailscale address. On the server, add
