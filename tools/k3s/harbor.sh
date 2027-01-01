@@ -1505,6 +1505,10 @@ validate_deployment() {
     warn "  curl -sSI https://${HARBOR_HOST}"
     warn ""
     return 1
+  elif ! provision::deployment_ready "$NAMESPACE_SSO" dex 10s; then
+    # Registering the client can have restarted Dex. Not an error of Harbor; said again in the last lines.
+    DEX_READY=false
+    warn "  ⚠ Harbor passed its validations, but Dex is not ready"
   else
     info "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     info "  ✓ All validations passed"
@@ -1513,6 +1517,7 @@ validate_deployment() {
   fi
 }
 
+DEX_READY=true
 validate_deployment
 
 # ============================================================================
@@ -1575,3 +1580,4 @@ info ""
 info "Harbor Admin Password (API access only):"
 info "  kubectl -n ${NAMESPACE_HARBOR} get secret harbor-core -o jsonpath='{.data.HARBOR_ADMIN_PASSWORD}' | base64 -d"
 info ""
+[[ "$DEX_READY" == true ]] || provision::warn_dex_not_ready "$NAMESPACE_SSO"

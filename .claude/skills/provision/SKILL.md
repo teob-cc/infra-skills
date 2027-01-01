@@ -179,7 +179,21 @@ Every postinstall sets these on a new host:
   written only once `admin` has a key that sshd accepts, and loaded only when `sshd -t` passes and
   `sshd -T` shows the values in effect; otherwise the postinstall prints a WARNING and sshd stays as it was.
 
-`provision-gpu-host.sh` has a firewall of its own and does not touch sshd.
+`provision-gpu-host.sh` (a GPU box, often on a LAN) sets the same sshd defaults, for the user it logs
+in as, and a firewall of its own: SSH over Tailscale only. A new host has 22/tcp open on every
+interface until the script has logged in over Tailscale from your machine; it then deletes that rule.
+Without that login the rule stays, and the script prints how to close it. It also stays when a deny or
+reject rule in front of the `tailscale0` rule can block SSH there (UFW applies the first match): the
+script names that rule. When UFW is off and a saved deny or reject could block the login in use, the
+script changes no rule, leaves UFW off and stops with the name of the rule; delete it, then re-run.
+The rules are all about port 22: when your login reaches the host on another port, or the script cannot
+tell on which one, it stops before any rule is changed (`--skip-ufw` leaves the firewall to you).
+SSH is reported closed only when no other allow or limit rule could admit 22/tcp; the rules that may
+(for another interface, a source, an application profile) are named and stay. `UFW_ALLOW_SSH_FROM` in
+the worker's env.properties keeps SSH open to more networks, e.g. the LAN (`192.0.2.0/24`, several
+separated by spaces or commas). A re-run uses `VLAN_IP` when `EXTERNAL_IP` no longer answers; it never
+removes a network you take out of `UFW_ALLOW_SSH_FROM`: it names that rule, delete it on the host.
+Test without a host: `tests/gpu-host/run.sh`.
 
 #### Kubernetes API audit log
 Off by default. `K3S_AUDIT_LOG=true` in env.properties makes a new server record who changed what

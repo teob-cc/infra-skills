@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl in tests/argocd/run.sh. State in $STUB_STATE, all of it to the byte:
+#   dex-config.yaml  Dex's config.yaml
+#   config-map.json  the rest of that ConfigMap (labels, annotations, another key)
+#   version          its resourceVersion; every write adds one
+#   dex.json         Dex's Deployment
+#   loaded.yaml      the configuration Dex was last started with
+#   secrets/<name>   the value of one key
+# Calls go to $STUB_LOG, applied and replaced objects to $STUB_LOG.applied. As the API server does,
+# `replace` refuses a resourceVersion that is not the current one and takes an object without one.
+#   STUB_ROLLOUT_FAIL  a Deployment whose rollout never finishes
+#   STUB_NO_REPLICAS   a Deployment scaled to zero: its rollout is finished, no pod is available
+#   STUB_READ_FAIL     config | secret | deploy: reading Dex's ConfigMap, a dex-client Secret or
+#                      Dex's Deployment fails; late: the ConfigMap, once the script has waited for Dex;
+#                      argocd: argocd-secret, after it has printed the right answer; end: Dex's ConfigMap,
+#                      once the script has read Argo CD's client secret
+#   STUB_APPLY_FAIL    Secret | ConfigMap: the API server rejects a write of this kind, and its message
+#                      quotes the object, as the real one can; late: the ConfigMap, once the script has
+#                      waited for Dex
+#   STUB_FAIL_TEXT     how that message begins (default: Error from server (Forbidden):)
+#   STUB_APPLY_LOST    Secret | ConfigMap: the write succeeds, but the object keeps its old value;
+#                      uris: the ConfigMap is written without the newest redirect URI of argocd
+#   STUB_SECRET_DROPS  1: with the write of a dex-client Secret, argocd loses its newest redirect URI
+#   STUB_APPLY_HANG    Secret | ConfigMap: the write takes a second ($STUB_STATE/hanging exists then)
+#   STUB_CHANGE        once | always: something else adds a client to Dex's ConfigMap just before
+#                      this script's first write, or before each
+#   STUB_CHANGE_DROP   a client id: that change deletes the Kubernetes Secret of this client as well
+#   STUB_CHANGE_SECRET a client id: that change gives this client's Kubernetes Secret the value "replaced"
+#   STUB_CHANGE_CLIENT a client id: that change adds this client, with the secret "replaced"
+#   STUB_LATE_CHANGE   once | always: something else adds a client to Dex's ConfigMap after Dex has
+#                      started and before its rollout is reported, the first time or each time
+#   STUB_LATE_RESTORE  once | always: at that moment something else puts the configuration from before
+#                      this script's last write back, and Dex loads that one
+#   STUB_LATE_KILL     1: the caller is killed while it waits for Dex, after such a change
+#   STUB_END_DROP      1: Dex loses its client argocd once argocd-secret's clientSecret was asked
+#   STUB_LATE_SECRET   <client id>=<value>: at that moment this client's Kubernetes Secret gets another
+#                      value; without a value it is deleted
+#   STUB_RESTART_FAIL  1: Dex cannot be restarted
+#   STUB_NOTE_FAIL     1: the annotations of Dex's Deployment cannot be changed on their own
+#   STUB_FAIL_AFTER    ConfigMap | restart | note: this change is made, and then kubectl fails all the same
+#   STUB_NO_DEX        1: there is no Deployment of Dex
+#   STUB_ARGOCD_OIDC   the client secret in argocd-secret (default: the one in the Helm values)
+#   STUB_WEBHOOK       the webhook secret in argocd-secret (default: stub-value)
+#   A pod list answers like a Deployment in the middle of a restart: two pods, one not ready.
+set -uo pipefail
+S=${STUB_STATE:?}
+printf 'kubectl %s\n' "$*" >> "${STUB_LOG:?}"
+version() { cat "$S/version" 2>/dev/null || echo 7; }
+bump() { local v; v=$(version); echo $((v + 1)) > "$S/version"; }
+restart_dex() { # as the real one, a new pod reads the configuration that is there now
+  [[ -z "${STUB_RESTART_FAIL:-}" ]] || { echo "error: forbidden" >&2; exit 1; }
+  cp "$S/dex-config.yaml" "$S/loaded.yaml"
+}
+write() { # write <apply|replace> <file>
+  local doc name kind v
+  if [[ "$2" == - ]]; then doc=$(cat); else doc=$(cat "$2"); fi
+  printf -- '---\n%s\n' "$doc" >> "$STUB_LOG.applied"
+  name=$(yq '.metadata.name' <<<"$doc")
+  kind=$(yq '.kind' <<<"$doc")
+  [[ "$name" == dex-c* ]] || return 0
+  if [[ "$kind" == ConfigMap && -n "${STUB_CHANGE:-}" && ! ( "$STUB_CHANGE" == once && -e "$S/changed" ) ]]; then
+    touch "$S/changed"
+    N="other$(version)" yq -i '.staticClients += [{"id": strenv(N), "secret": "of-" + strenv(N)}]' "$S/dex-config.yaml"; bump
+    [[ -z "${STUB_CHANGE_DROP:-}" ]] || rm -f "$S/secrets/dex-client-$STUB_CHANGE_DROP"
+    [[ -z "${STUB_CHANGE_SECRET:-}" ]] || printf replaced > "$S/secrets/dex-client-$STUB_CHANGE_SECRET"
+    [[ -z "${STUB_CHANGE_CLIENT:-}" ]] || yq -i '.staticClients += [{"id": strenv(STUB_CHANGE_CLIENT), "secret": "replaced"}]' "$S/dex-config.yaml"
+  fi
+  if [[ "$kind" == "${STUB_APPLY_FAIL:-}" || ( "${STUB_APPLY_FAIL:-}/$kind" == late/ConfigMap && "$(cat "$STUB_LOG")" == *"rollout status"* ) ]]; then
+    printf '%s error when applying patch:\n%s\nto: "STDIN"\n' "${STUB_FAIL_TEXT-Error from server (Forbidden):}" "$doc" >&2; exit 1
+  fi
+  [[ "$kind" != "${STUB_APPLY_HANG:-}" ]] || { touch "$S/hanging"; exec /bin/sleep 1; }
+  [[ "$kind" != "${STUB_APPLY_LOST:-}" ]] || { echo "$kind/$name configured"; exit 0; }
+  case "$kind/$name" in
+    Secret/dex-client-*)
+      mkdir -p "$S/secrets"
+      yq -o=json . <<<"$doc" | jq -j '.stringData.secret // (.data.secret | @base64d)' > "$S/secrets/$name"
+      [[ -z "${STUB_SECRET_DROPS:-}" ]] || { yq -i 'del(.staticClients[0].redirectURIs[-1])' "$S/dex-config.yaml"; bump; } ;;
+    ConfigMap/dex-config)
+      doc=$(yq -o=json . <<<"$doc")
+      if [[ "$1" == replace ]]; then
+        v=$(jq -r '.metadata.resourceVersion // ""' <<<"$doc")
+        [[ -z "$v" || "$v" == "$(version)" ]] || {
+          echo 'Error from server (Conflict): error when replacing "STDIN": Operation cannot be fulfilled on configmaps "dex-config": the object has been modified; please apply your changes to the latest version and try again' >&2
+          exit 1; }
+        jq 'del(.data."config.yaml", .metadata.resourceVersion)' <<<"$doc" > "$S/config-map.json"
+      fi
+      cp "$S/dex-config.yaml" "$S/previous.yaml"
+      jq -j '.data."config.yaml"' <<<"$doc" > "$S/dex-config.yaml"
+      [[ "${STUB_APPLY_LOST:-}" != uris ]] || yq -i 'del(.staticClients[0].redirectURIs[-1])' "$S/dex-config.yaml"
+      bump; fail_after ConfigMap ;;
+  esac
+}
+fail_after() { [[ "${STUB_FAIL_AFTER:-}" != "$1" ]] || { echo "Unable to connect to the server: EOF" >&2; exit 1; }; }
+[[ "${1:-}" == -n ]] && shift 2
+case "$*" in
+  "config current-context") echo stub-fake ;;
+  "rollout status "*)
+    [[ "$*" == *--timeout=* ]] || { echo "kubectl stub: rollout status without --timeout" >&2; exit 1; }
+    [[ -z "${STUB_ROLLOUT_FAIL:-}" || "$*" != *"/${STUB_ROLLOUT_FAIL} "* ]] || { echo "error: timed out waiting for the condition" >&2; exit 1; }
+    if [[ "$*" == *"/dex "* && -n "${STUB_LATE_CHANGE:-}" && ! ( "$STUB_LATE_CHANGE" == once && -e "$S/changed-late" ) ]]; then
+      touch "$S/changed-late"
+      N="late$(version)" yq -i '.staticClients += [{"id": strenv(N), "secret": "of-" + strenv(N)}]' "$S/dex-config.yaml"; bump
+    fi
+    if [[ "$*" == *"/dex "* && -e "$S/previous.yaml" && -n "${STUB_LATE_RESTORE:-}" && ! ( "$STUB_LATE_RESTORE" == once && -e "$S/restored" ) ]]; then
+      touch "$S/restored"; cp "$S/previous.yaml" "$S/dex-config.yaml"; cp "$S/previous.yaml" "$S/loaded.yaml"; bump
+    fi
+    if [[ "$*" == *"/dex "* && -n "${STUB_LATE_SECRET:-}" ]]; then
+      f="$S/secrets/dex-client-${STUB_LATE_SECRET%%=*}"; rm -f "$f"
+      [[ -z "${STUB_LATE_SECRET#*=}" ]] || printf %s "${STUB_LATE_SECRET#*=}" > "$f"
+    fi
+    [[ -z "${STUB_LATE_KILL:-}" ]] || kill -KILL "$PPID" ;;
+  "rollout restart deployment/dex"|"rollout restart deploy/dex"|"rollout restart deployment dex") restart_dex ;;
+  "rollout restart "*) ;;
+  "patch deployment dex --type=merge -p "*)
+    [[ -z "${STUB_NO_DEX:-}" ]] || { echo 'Error from server (NotFound): deployments.apps "dex" not found' >&2; exit 1; }
+    what=note; ! jq -e '.spec.template' <<<"$6" >/dev/null || { what=restart; restart_dex; } # only a new pod template restarts it
+    [[ "$what" != note || -z "${STUB_NOTE_FAIL:-}" ]] || { echo "error: forbidden" >&2; exit 1; }
+    jq --argjson p "$6" '. * $p | del(.. | nulls)' "$S/dex.json" > "$S/dex.new" && mv "$S/dex.new" "$S/dex.json"
+    fail_after "$what" ;;
+  "get deploy "*availableReplicas*) [[ "$3" == "${STUB_NO_REPLICAS:-}" ]] || printf 1 ;;
+  "get deploy dex --ignore-not-found -o "*)
+    [[ "${STUB_READ_FAIL:-}" != deploy ]] || { echo "Unable to connect to the server" >&2; exit 1; }
+    [[ -z "${STUB_NO_DEX:-}" ]] || exit 0
+    if [[ "$6" == name ]]; then echo deployment.apps/dex; else cat "$S/dex.json"; fi ;;
+  "get pods "*) printf 'True False' ;;
+  "get configmap dex-config"*)
+    [[ "${STUB_READ_FAIL:-}" != config && ! ( "${STUB_READ_FAIL:-}" == late && "$(cat "$STUB_LOG")" == *"rollout status"* ) && ! ( "${STUB_READ_FAIL:-}" == end && "$(cat "$STUB_LOG")" == *"get secret argocd-secret "*clientSecret* ) ]] || { echo "Unable to connect to the server" >&2; exit 1; }
+    [[ -e "$S/dex-config.yaml" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
+    doc=$(jq --rawfile c "$S/dex-config.yaml" --arg v "$(version)" \
+      '.data."config.yaml" = $c | .metadata.resourceVersion = $v' "$S/config-map.json")
+    case "$*" in *"-o json") printf '%s\n' "$doc" ;; *"-o yaml") yq -p=json -o=yaml . <<<"$doc" ;; esac ;;
+  "get secret dex-client-"*)
+    [[ "${STUB_READ_FAIL:-}" != secret ]] || { echo "Unable to connect to the server" >&2; exit 1; }
+    f="$S/secrets/$3"; [[ -f "$f" ]] || { [[ "$*" == *--ignore-not-found* ]]; exit; }
+    [[ "$*" != *jsonpath* ]] || base64 < "$f" | tr -d '\n' ;;
+  "get secret harbor-node-pull "*) exit 1 ;;
+  "get secret argocd-secret "*clientSecret*)
+    v=${STUB_ARGOCD_OIDC-$(yq '.configs.secret.extra."oidc.default.clientSecret"' "$S/values.yaml")}
+    [[ -z "${STUB_END_DROP:-}" ]] || { yq -i 'del(.staticClients[] | select(.id == "argocd"))' "$S/dex-config.yaml"; bump; }
+    printf %s "$v" | base64; [[ "${STUB_READ_FAIL:-}" != argocd ]] || { echo "Unable to connect to the server" >&2; exit 1; } ;;
+  "get secret argocd-secret "*) printf %s "${STUB_WEBHOOK:-stub-value}" | base64 ;;
+  "get certificate "*jsonpath*) printf True ;;
+  get\ *) ;;
+  "create secret generic "*)
+    v=""; for a in "$@"; do [[ "$a" == --from-literal=secret=* ]] && v=${a#--from-literal=secret=}; done
+    N=$4 V=$v yq -n '.kind = "Secret" | .metadata.name = strenv(N) | .stringData.secret = strenv(V)' ;;
+  "apply -f "*) write apply "$3" ;;
+  "replace -f "*) write replace "$3" ;;
+  "delete "*) ;;
+  *) echo "kubectl stub: unexpected: $*" >&2; exit 1 ;;
+esac

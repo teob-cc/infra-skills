@@ -158,13 +158,12 @@ validate_prerequisites() {
     err "Dex deployment not found in ${NAMESPACE_SSO}. Run identity.sh first."
     validation_failed=true
   else
-    local dex_ready
-    dex_ready=$(kubectl -n "$NAMESPACE_SSO" get pods -l app=dex -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "")
-    
-    if [[ "$dex_ready" == "True" ]]; then
+    # The Deployment says when it is ready; that needs no pod label and holds for any replica count
+    # but zero.
+    if provision::deployment_ready "$NAMESPACE_SSO" dex 60s; then
       info "  ✓ Dex is running and ready"
     else
-      warn "  ⚠ Dex pod exists but may not be ready (status: ${dex_ready})"
+      warn "  ⚠ Dex is deployed but not ready (kubectl -n ${NAMESPACE_SSO} get pods -l app.kubernetes.io/name=dex)"
     fi
   fi
   
@@ -239,6 +238,8 @@ register_dex_client() {
   local redirect_uris="https://${ARGOCD_HOST}/api/dex/callback,https://${ARGOCD_HOST}/auth/callback"
   local dex_client_secret
   
+  # bash -x would print the assignments
+  provision::xtrace_off
   dex_client_secret=$(provision::dex_register_client "argocd" "Argo CD" "$redirect_uris" "$NAMESPACE_SSO") || {
     err "Failed to register Dex client for Argo CD"
     exit 1
@@ -246,6 +247,7 @@ register_dex_client() {
   
   # Export for use in Argo CD configuration
   export DEX_CLIENT_SECRET="$dex_client_secret"
+  provision::xtrace_restore
   
   info "✓ Dex client registered for Argo CD"
   info "  Redirect URIs: ${redirect_uris}"
@@ -329,7 +331,7 @@ provision_argocd() {
   local dex_issuer="https://${DEX_HOST}"
   
   # Use Dex client secret from registration phase
-  if [[ -z "${DEX_CLIENT_SECRET:-}" ]]; then
+  if ! provision::is_set DEX_CLIENT_SECRET; then
     err "DEX_CLIENT_SECRET not set. Dex client registration may have failed."
     exit 1
   fi
@@ -383,11 +385,22 @@ provision_argocd() {
   # the one an earlier run stored, and an old image would run under the new chart.
   local image_ref="$ARGOCD_IMAGE_TAG"
   [[ -n "$ARGOCD_IMAGE_TAG" && -n "$ARGOCD_IMAGE_DIGEST" ]] && image_ref+="@${ARGOCD_IMAGE_DIGEST}"
+  # The two secrets as JSON strings, which YAML reads as they are. jq takes them from the environment,
+  # so they are in no argument; bash -x would print the assignments. Not inside the text below: a
+  # substitution that fails there does not stop the run.
+  local webhook_json client_json
+  provision::xtrace_off
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+  webhook_json=$(jq -n 'env.ARGOCD_WEBHOOK_SECRET') && client_json=$(jq -n 'env.DEX_CLIENT_SECRET') || {
+    err "Could not encode the client secret and the webhook secret for the Helm values; Argo CD was not touched"
+    exit 1
+  }
+  provision::xtrace_restore
   {
     # NetworkPolicies (INFRA-214). Chart 10.x turns global.networkPolicy.create on by default,
     # and its argocd-server policy is always `ingress: [{}]`: it admits every source, past the
-    # default deny of network-policies.sh and past Pomerium (a tenant node reached
-    # argocd-server:8080 directly on test, 2026-11-21). Each component's template creates its
+    # default deny of network-policies.sh and past Pomerium, so any pod or node of the cluster
+    # could reach argocd-server:8080 directly. Each component's template creates its
     # policy when its own flag OR the global one is set, so the global flag stays off, every
     # component except the server gets its own policy back (ARGOCD_NETWORK_POLICIES), and
     # argocd-server is left to network-policies.sh (same namespace, Traefik, Pomerium,
@@ -404,9 +417,9 @@ configs:
   params:
     server.insecure: true
   secret:
-    githubSecret: "${ARGOCD_WEBHOOK_SECRET}"
+    githubSecret: ${webhook_json}
     extra:
-      oidc.default.clientSecret: "${DEX_CLIENT_SECRET}"
+      oidc.default.clientSecret: ${client_json}
   cm:
     url: https://${ARGOCD_HOST}
     admin.enabled: "${ARGOCD_ADMIN_ENABLED}"
@@ -472,13 +485,6 @@ repoServer:
     - name: GIT_SSH_COMMAND
       value: "ssh -o IdentityAgent=none -o IdentitiesOnly=yes"
 
-applicationController:
-  env:
-    - name: ARGOCD_GIT_USE_SSH_AGENT
-      value: "false"
-    - name: GIT_SSH_COMMAND
-      value: "ssh -o IdentityAgent=none -o IdentitiesOnly=yes"
-
 # Disable embedded Dex (we use external Dex from identity.sh)
 dex:
   enabled: false
@@ -513,6 +519,11 @@ server:
     enabled: false
 YAML
   } > "$values_file"
+  if ! yq -e '(.configs.secret.githubSecret == strenv(ARGOCD_WEBHOOK_SECRET)) and
+      (.configs.secret.extra."oidc.default.clientSecret" == strenv(DEX_CLIENT_SECRET))' "$values_file" >/dev/null 2>&1; then
+    err "The Helm values do not hold the client secret and the webhook secret as they are; Argo CD was not touched"
+    exit 1
+  fi
 
   local helm_args=(--namespace "$NAMESPACE_ARGOCD" --version "$ARGOCD_CHART_VERSION" --wait --timeout 10m)
   # Helm refuses --force-conflicts for a release it applies client-side, which is what it does by
@@ -746,6 +757,17 @@ configure_argocd_resources
 # Phase 6: Validation
 # ============================================================================
 
+# The client secret Argo CD logs in with is the one the live Dex configuration has, compared in base64
+# to the byte. Returns 1 when it is not, 2 when one of them could not be read. Call it through
+# provision::without_xtrace.
+# shellcheck disable=SC2329  # invoked through provision::without_xtrace
+oidc_secret_matches_dex() {
+  local ours dex
+  ours=$(kubectl -n "$NAMESPACE_ARGOCD" get secret argocd-secret --ignore-not-found -o jsonpath='{.data.oidc\.default\.clientSecret}') || return 2
+  dex=$(provision::dex_client_secret_b64 argocd "$NAMESPACE_SSO") || { [[ $? == 4 ]] && return 1; return 2; }
+  [[ -n "$ours" && "$ours" == "$dex" ]]
+}
+
 validate_deployment() {
   log "=== Phase 6: Validation ==="
   
@@ -754,13 +776,13 @@ validate_deployment() {
   # Validate Argo CD pods
   info "Validating Argo CD deployment..."
   
-  local argocd_server_ready
-  argocd_server_ready=$(kubectl -n "$NAMESPACE_ARGOCD" get pods -l app.kubernetes.io/name=argocd-server -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "")
-  
-  if [[ "$argocd_server_ready" == "True" ]]; then
-    info "  ✓ Argo CD server pod is Ready"
+  # A bounded wait on the rollout, not one look at the pods: the server was restarted above, and
+  # while the old pod terminates (or with more than one replica) the pod list holds several
+  # Ready conditions.
+  if provision::deployment_ready "$NAMESPACE_ARGOCD" argocd-server 120s; then
+    info "  ✓ Argo CD server is ready"
   else
-    warn "  ✗ Argo CD server pod not ready (status: ${argocd_server_ready})"
+    warn "  ✗ Argo CD server not ready: no finished rollout within 120s, or no available replica (kubectl -n ${NAMESPACE_ARGOCD} get pods -l app.kubernetes.io/name=argocd-server)"
     validation_failed=true
   fi
   
@@ -783,15 +805,14 @@ validate_deployment() {
   # Check OIDC configuration
   info "Validating OIDC configuration..."
   
-  local oidc_client_secret
-  oidc_client_secret=$(kubectl -n "$NAMESPACE_ARGOCD" get secret argocd-secret -o jsonpath='{.data.oidc\.default\.clientSecret}' 2>/dev/null | base64 -d 2>/dev/null || echo "")
-  
-  if [[ -n "$oidc_client_secret" ]]; then
-    info "  ✓ OIDC client secret configured"
-  else
-    warn "  ✗ OIDC client secret not found in argocd-secret"
-    validation_failed=true
-  fi
+  local oidc_rc=0
+  provision::without_xtrace oidc_secret_matches_dex || oidc_rc=$?
+  case "$oidc_rc" in
+    0) info "  ✓ OIDC client secret configured, the same as in Dex" ;;
+    1) warn "  ✗ argocd-secret (oidc.default.clientSecret) does not hold the secret of Dex's client 'argocd': SSO login fails" ;;
+    *) warn "  ✗ Could not compare argocd-secret (oidc.default.clientSecret) with the secret of Dex's client 'argocd' (see the message above); re-run" ;;
+  esac
+  [[ "$oidc_rc" == 0 ]] || validation_failed=true
   
   # Test Argo CD endpoint
   if [[ -n "${ARGOCD_HOST:-}" ]]; then
@@ -852,6 +873,10 @@ validate_deployment() {
     warn "  curl -k https://${ARGOCD_HOST}"
     warn ""
     return 1
+  elif ! provision::deployment_ready "$NAMESPACE_SSO" dex 10s; then
+    # Registering the client can have restarted Dex. Not an error of Argo CD; said again in the last lines.
+    DEX_READY=false
+    warn "  ⚠ Argo CD passed its validations, but Dex is not ready"
   else
     info "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     info "  ✓ All validations passed"
@@ -860,6 +885,7 @@ validate_deployment() {
   fi
 }
 
+DEX_READY=true
 validate_deployment
 
 # ============================================================================
@@ -912,3 +938,4 @@ else
   info "  3. Re-run without ARGOCD_ADMIN_ENABLED afterwards to switch it off again."
 fi
 info ""
+[[ "$DEX_READY" == true ]] || provision::warn_dex_not_ready "$NAMESPACE_SSO"

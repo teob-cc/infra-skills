@@ -897,22 +897,130 @@ provision::git_org() {
 
 # --- Dex SSO Client Management ---
 
-# Register or update a Dex static client
+# True when a Deployment has finished its rollout and has a pod that can serve. A rollout alone is
+# not enough: with zero replicas `rollout status` succeeds at once.
+# Usage: provision::deployment_ready NAMESPACE DEPLOYMENT TIMEOUT
+provision::deployment_ready() {
+  local available
+  kubectl -n "$1" rollout status "deploy/$2" --timeout="$3" >/dev/null 2>&1 || return 1
+  available=$(kubectl -n "$1" get deploy "$2" -o jsonpath='{.status.availableReplicas}' 2>/dev/null) || return 1
+  [[ "$available" =~ ^[1-9][0-9]*$ ]]
+}
+
+# Register or update a Dex static client and print its secret (messages go to stderr).
+#
+# A client's secret is in two places: the Dex configuration (ConfigMap dex-config) and the
+# Kubernetes Secret dex-client-<id>. Dex's value wins, because the apps in use log in with it; a
+# client without one gets the Secret's value, or a new one. Both places are read before the first
+# write, a read that fails or a configuration that is not Dex's stops the run with nothing written,
+# and every write is checked. A re-run that finds nothing to change writes nothing.
+#
+# The ConfigMap is replaced with the resourceVersion that was read, so a change that something else
+# made in between is a conflict and not lost: the run starts again from what is there now, with the
+# secret it had chosen; it stops when something else has replaced the Kubernetes Secret meanwhile. A
+# secret that a shell variable cannot hold unchanged (a trailing newline, a NUL byte) is refused, and
+# so is a change that would reach other clients (values shared through YAML anchors).
+#
+# Dex reads its configuration at start only. An annotation of its Deployment has the hash of the
+# configuration it runs; when that is not the hash of the ConfigMap, Dex is restarted, also when this
+# run had nothing to write. The restart takes the hash away; it is written only when Dex is ready and
+# the ConfigMap is still the same. A change of the ConfigMap during the wait counts as a conflict too:
+# Dex can have read either configuration, so then no hash stays. A run that ends in between, for
+# whatever reason, leaves none, and the next one restarts Dex. A Deployment that never had one
+# (installed by Helm, or last restarted by an older version of this script) is restarted once.
+#
+# kubectl's own message about a failed write is not shown: it can quote the object with the secret.
+#
+# The function runs with xtrace off. Secrets travel through pipes and through yq's environment,
+# never in arguments or temporary files, so nothing is left to clean up after a failure or a signal
+# and the caller's traps stay as they are. For the same reason: no here-documents or here-strings
+# with a secret, bash writes those to a temporary file.
 # Usage: provision::dex_register_client CLIENT_ID CLIENT_NAME REDIRECT_URIS [NAMESPACE_SSO]
 # Example: provision::dex_register_client "argocd" "Argo CD" "https://argocd.example.com/callback,https://argocd.example.com/auth/callback"
 provision::dex_register_client() {
-  local client_id="$1"
-  local client_name="$2"
-  local redirect_uris="$3"
-  local namespace_sso="${4:-sso}"
-  
-  if [[ -z "$client_id" || -z "$client_name" || -z "$redirect_uris" ]]; then
+  if [[ -z "${1:-}" || -z "${2:-}" || -z "${3:-}" ]]; then
     provision::error "Usage: provision::dex_register_client CLIENT_ID CLIENT_NAME REDIRECT_URIS [NAMESPACE_SSO]"
     return 1
   fi
-  
-  # Check if Dex ConfigMap exists
-  if ! kubectl -n "$namespace_sso" get configmap dex-config >/dev/null 2>&1; then
+  provision::without_xtrace provision::_dex_register_client "$1" "$2" "$3" "${4:-sso}"
+}
+
+# Print the secret that the live Dex configuration holds for a client, in base64: $( ) would drop a
+# trailing newline of the value itself. Returns 4 when the configuration was read and has none, 1 when
+# it could not be read. The caller keeps xtrace off.
+# Usage: provision::dex_client_secret_b64 CLIENT_ID [NAMESPACE_SSO]
+provision::dex_client_secret_b64() { provision::without_xtrace provision::_dex_client_secret_b64 "$1" "${2:-sso}"; }
+provision::_dex_client_secret_b64() {
+  local doc
+  doc=$(provision::_dex_config "$2") && doc=$(printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_client "$1") || return 1
+  # jq -e: 4 when nothing came out.
+  printf '%s\n' "$doc" | jq -er 'select(length == 1) | .[0].secret // "" | select(. != "") | tostring | @base64'
+}
+
+# stdin: a Dex configuration. True when it is one: a single map with an issuer, and staticClients,
+# if there are any, a list.
+provision::_dex_config_valid() {
+  yq eval -o=json -I=0 '.' - 2>/dev/null | jq -se 'length == 1 and (.[0] | type == "object"
+    and (.issuer | type == "string" and length > 0)
+    and ((.staticClients // []) | type == "array"))' >/dev/null 2>&1
+}
+
+# stdin: a Dex configuration. Counts what it would lose or change unseen when it is read as JSON, as
+# "<merge keys> <maps with a key twice> <client ids and secrets that are not text> <public values that
+# are not true or false> <keys that are not text>": yq leaves out what a merge key (<<) brings in, of a
+# key given twice only the last value counts, and 0123 without quotes becomes 123. Dex and Helm read
+# YAML 1.1, where yes, no, on, off, y and n without quotes are booleans; for yq they are text. A key
+# with a tag (!!binary c2VjcmV0 is "secret") is not seen under its name. An alias (*name) of a value is
+# read as that value.
+provision::_dex_config_lossy() {
+  yq eval '"^([yY]|yes|Yes|YES|on|On|ON|[nN]|no|No|NO|off|Off|OFF)$" as $bool11 | [
+    ([.. | select(kind == "map") | keys | .[] | select(. == "<<")] | length),
+    ([.. | select(kind == "map") | keys | select(length != (unique | length))] | length),
+    ([explode(.) | .staticClients[] | (.id, .secret) | select((tag != "!!str" and tag != "!!null") or (style == "" and (tostring | test($bool11))))] | length),
+    ([explode(.) | .staticClients[] | .public | select(tag != "!!null" and (tag != "!!bool" or (tostring | test("^(true|True|TRUE|false|False|FALSE)$") | not)))] | length),
+    ([.. | select(kind == "map") | keys | .[] | select(tag != "!!str")] | length)
+  ] | join(" ")' - 2>/dev/null
+}
+
+# stdin: a Dex configuration. Prints its clients with this id as a JSON array.
+provision::_dex_client() {
+  yq eval -o=json -I=0 '.' - | jq -c --arg id "$1" '[(.staticClients // [])[] | select(.id == $id)]'
+}
+
+# stdin: a Dex configuration. Prints all of it but the clients with this id, as JSON to compare.
+provision::_dex_config_without() {
+  yq eval -o=json -I=0 '.' - | jq -ceS --arg id "$1" '.staticClients = [(.staticClients // [])[] | select(.id != $id)]'
+}
+
+# stdin: the output of _dex_client. Prints which of these comma-separated redirect URIs the client
+# lacks, as a JSON array.
+provision::_dex_missing_uris() {
+  jq -ce --arg uris "$1" '($uris | split(",") | map(select(length > 0))) - (.[0].redirectURIs // []) | unique'
+}
+
+# stdin: the ConfigMap dex-config as JSON. Prints its config.yaml to the byte; for a pipe, since $( )
+# would drop trailing newlines, which can belong to the last value.
+provision::_dex_config_yaml() { jq -j '.data."config.yaml" // ""'; }
+
+# stdin: the ConfigMap dex-config as JSON. Prints the SHA-256 of its config.yaml.
+provision::_dex_config_hash() {
+  local hash
+  hash=$(provision::_dex_config_yaml | openssl dgst -sha256 -r | cut -d' ' -f1) && [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || {
+    provision::error "Could not compute the hash of the Dex configuration"
+    return 1
+  }
+  printf '%s\n' "$hash"
+}
+
+# Print the ConfigMap dex-config of a namespace as JSON; fails, and prints none, when it cannot be
+# read, does not exist, holds no Dex configuration, or one that cannot be read without a loss.
+provision::_dex_config() {
+  local namespace_sso="$1" doc lossy why=""
+  doc=$(kubectl -n "$namespace_sso" get configmap dex-config --ignore-not-found -o json) || {
+    provision::error "Could not read ConfigMap 'dex-config' in namespace '${namespace_sso}'"
+    return 1
+  }
+  if [[ -z "$doc" ]]; then
     provision::error "Dex ConfigMap 'dex-config' not found in namespace '${namespace_sso}'"
     provision::error ""
     provision::error "This means Dex has not been provisioned yet."
@@ -925,236 +1033,383 @@ provision::dex_register_client() {
     provision::error "  kubectl -n ${namespace_sso} get configmap"
     return 1
   fi
-  
-  # Generate or retrieve client secret
-  local client_secret
-  if kubectl -n "$namespace_sso" get secret "dex-client-${client_id}" >/dev/null 2>&1; then
-    provision::info "Using existing Dex client secret for '${client_id}'"
-    client_secret=$(kubectl -n "$namespace_sso" get secret "dex-client-${client_id}" -o jsonpath='{.data.secret}' 2>/dev/null | base64 -d 2>/dev/null || true)
-  fi
-  
-  if [[ -z "$client_secret" ]]; then
-    provision::info "Generating new Dex client secret for '${client_id}'"
-    client_secret=$(openssl rand -base64 32 | tr -d '\n')
-    
-    # Store client secret
-    kubectl -n "$namespace_sso" create secret generic "dex-client-${client_id}" \
-      --from-literal=secret="$client_secret" \
-      --dry-run=client -o yaml | kubectl apply -f - >&2
-  fi
-  
-  # Get current Dex config using yq (required tool)
-  provision::info "Retrieving Dex configuration from ConfigMap..."
-  local current_config
-  current_config=$(kubectl -n "$namespace_sso" get configmap dex-config -o yaml 2>/dev/null | yq eval '.data."config.yaml"' - 2>/dev/null || true)
-  provision::info "Config retrieved"
-  
-  if [[ -z "$current_config" ]]; then
-    provision::error "Failed to retrieve Dex configuration from ConfigMap 'dex-config'"
-    provision::error "The ConfigMap exists but 'config.yaml' is empty or missing"
-    provision::error ""
-    provision::error "This usually means identity.sh needs to be run first to create the Dex configuration."
-    provision::error ""
-    provision::error "To fix this issue:"
-    provision::error "  1. Run: tools/k3s/identity.sh <env-name>"
-    provision::error "  2. Or manually recreate the dex-config ConfigMap"
-    provision::error ""
-    provision::error "Debug commands:"
-    provision::error "  kubectl -n $namespace_sso get configmap dex-config -o yaml"
-    provision::error "  kubectl -n $namespace_sso describe configmap dex-config"
+  lossy=$(printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_config_lossy) || lossy=""
+  case "$lossy" in
+    [1-9]*) why="a YAML merge key (<<)" ;;
+    "0 "[1-9]*) why="a map with the same key twice" ;;
+    "0 0 "[1-9]*) why="a client whose id or secret is not text, such as a number or yes without quotes" ;;
+    "0 0 0 "[1-9]*) why="a client whose public is not true or false" ;;
+    "0 0 0 0 "[1-9]*) why="a key that is not plain text, such as a number or one with a tag (!!binary)" ;;
+  esac
+  if [[ -n "$why" ]]; then
+    provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' has ${why}: a client secret could get lost, so this stops here"
+    provision::error "  Write the values out where they are used, each key once, an id or a secret in quotes, public as true or false:"
+    provision::error "    kubectl -n ${namespace_sso} edit configmap dex-config"
     return 1
   fi
-  
-  provision::info "Successfully retrieved Dex configuration (${#current_config} bytes)"
-  
-  # Check if client already exists and handle idempotently
-  provision::info "Checking for existing client..."
-  local client_present existing_secret
-  client_present=$(printf '%s' "$current_config" | yq eval ".staticClients[] | select(.id == \"${client_id}\") | .id" - 2>/dev/null || true)
-  if [[ -n "$client_present" && "$client_present" != "null" ]]; then
-    provision::info "Dex client '${client_id}' already defined - ensuring redirect URIs and secret"
-    existing_secret=$(printf '%s' "$current_config" | yq eval -r ".staticClients[] | select(.id == \"${client_id}\") | .secret // empty" - 2>/dev/null || true)
-    if [[ -z "$existing_secret" || "$existing_secret" == "null" ]]; then
-      provision::warn "Existing Dex client '${client_id}' has no secret in config; will reuse/create Kubernetes secret value"
-      # 'client_secret' may already be set from dex-client-<id> secret check above
-      if [[ -z "${client_secret:-}" ]]; then
-        client_secret=$(openssl rand -base64 32 | tr -d '\n')
-        # Ensure K8s secret exists with this generated value
-        kubectl -n "$namespace_sso" create secret generic "dex-client-${client_id}" \
-          --from-literal=secret="$client_secret" \
-          --dry-run=client -o yaml | kubectl apply -f - >&2
-      fi
-    else
-      # Ensure a corresponding Kubernetes Secret exists and matches existing_secret
-      kubectl -n "$namespace_sso" create secret generic "dex-client-${client_id}" \
-        --from-literal=secret="$existing_secret" \
-        --dry-run=client -o yaml | kubectl apply -f - >&2
-      client_secret="$existing_secret"
-    fi
-
-    # Ensure provided redirect URIs are present (idempotent union)
-    local desired_array=""
-    IFS=',' read -ra URIS_IN <<< "$redirect_uris"
-    for uri in "${URIS_IN[@]}"; do
-      [[ -z "$uri" ]] && continue
-      if [[ -n "$desired_array" ]]; then desired_array+=","; fi
-      desired_array+="\"${uri}\""
-    done
-
-    # Compute if any desired URI is missing
-    local missing_count
-    missing_count=$(printf '%s' "$current_config" | yq eval ".staticClients[] | select(.id == \"${client_id}\") | ( [${desired_array}] - ((.redirectURIs // []) | unique) ) | length" - 2>/dev/null || echo 0)
-
-    if [[ "$missing_count" != "0" ]]; then
-      provision::info "Updating Dex client '${client_id}' redirectURIs (adding ${missing_count} missing)"
-      local temp_cfg_file new_config
-      temp_cfg_file=$(mktemp)
-      printf '%s' "$current_config" > "$temp_cfg_file"
-      # Use yq with proper syntax - update the matching client's redirectURIs
-      if ! new_config=$(yq eval \
-        "(.staticClients[] | select(.id == \"${client_id}\") | .redirectURIs) = (((.staticClients[] | select(.id == \"${client_id}\") | .redirectURIs) // []) + [${desired_array}] | unique)" \
-        "$temp_cfg_file" 2>&1); then
-        provision::error "Failed to update redirectURIs using yq"
-        provision::error "yq output: $new_config"
-        rm -f "$temp_cfg_file"
-        return 1
-      fi
-      rm -f "$temp_cfg_file"
-
-      # Apply updated ConfigMap
-      provision::info "Applying updated Dex ConfigMap with augmented redirectURIs..."
-      local cm_file
-      cm_file=$(mktemp)
-      cat > "$cm_file" <<EOF
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: dex-config
-  namespace: ${namespace_sso}
-data:
-  config.yaml: |
-$(echo "$new_config" | sed 's/^/    /')
-EOF
-      kubectl apply -f "$cm_file" >&2
-      rm -f "$cm_file"
-
-      # Restart Dex to apply changes
-      if kubectl -n "$namespace_sso" get deploy dex >/dev/null 2>&1; then
-        provision::info "Restarting Dex to apply updated client configuration..."
-        kubectl -n "$namespace_sso" rollout restart deployment/dex >/dev/null 2>&1 || true
-        kubectl -n "$namespace_sso" rollout status deployment/dex --timeout=120s >/dev/null 2>&1 || true
-      fi
-    else
-      provision::info "✓ Dex client '${client_id}' redirectURIs already include desired entries"
-    fi
-
-    echo "$client_secret"
-    return 0
+  if [[ "$lossy" != "0 0 0 0 0" ]] || ! printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_config_valid; then
+    provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' holds no usable Dex configuration"
+    provision::error "  (config.yaml must be a map with an issuer; staticClients, if set, a list)"
+    provision::error "  Look at it:  kubectl -n ${namespace_sso} get configmap dex-config -o yaml"
+    provision::error "  A new environment gets it from:  tools/k3s/identity.sh <env-name>"
+    return 1
   fi
+  printf '%s\n' "$doc"
+}
 
-  provision::info "Registering new Dex client '${client_id}'"
-  
-  # Build redirect URIs array for yq
-  provision::info "Building client configuration..."
-  local redirect_uris_array=""
-  IFS=',' read -ra URIS <<< "$redirect_uris"
-  for uri in "${URIS[@]}"; do
-    if [[ -n "$redirect_uris_array" ]]; then
-      redirect_uris_array+=","
-    fi
-    redirect_uris_array+="\"${uri}\""
+# Print the value of the Kubernetes Secret dex-client-<id> in base64; nothing when there is no such
+# Secret. A read that fails is an error, not an absent Secret.
+provision::_dex_client_k8s_secret() { # CLIENT_ID NAMESPACE_SSO
+  kubectl -n "$2" get secret "dex-client-$1" --ignore-not-found -o jsonpath='{.data.secret}' || {
+    provision::error "Could not read Secret 'dex-client-$1' in namespace '$2'"
+    return 1
+  }
+}
+
+# Print the hash of the configuration that Dex runs: "unknown" when its Deployment does not say,
+# "no-deployment" when there is none. A read that fails is an error.
+PROVISION_DEX_HASH_ANNOTATION="infra-skills/dex-config-sha256"
+provision::_dex_loaded_hash() { # NAMESPACE_SSO
+  local doc
+  doc=$(kubectl -n "$1" get deploy dex --ignore-not-found -o json) || {
+    provision::error "Could not read Deployment 'dex' in namespace '$1'"
+    return 1
+  }
+  if [[ -z "$doc" ]]; then echo no-deployment; return 0; fi
+  printf '%s\n' "$doc" | jq -er --arg a "$PROVISION_DEX_HASH_ANNOTATION" '.metadata.annotations[$a] // "unknown"' || {
+    provision::error "Could not read the annotations of Deployment 'dex' in namespace '$1'"
+    return 1
+  }
+}
+
+# Note on Dex's Deployment which configuration Dex runs; an empty HASH takes the note back. It is an
+# annotation of the Deployment itself, not of the pod template, so it does not restart Dex.
+provision::_dex_note_hash() { # NAMESPACE_SSO HASH
+  local patch
+  patch=$(jq -nc --arg a "$PROVISION_DEX_HASH_ANNOTATION" --arg h "$2" '{metadata: {annotations: {($a): (if $h == "" then null else $h end)}}}') &&
+    kubectl -n "$1" patch deployment dex --type=merge -p "$patch" >/dev/null
+}
+
+# Say that an object with a secret could not be written, without kubectl's message: that can quote the
+# object. The caller keeps xtrace off.
+provision::_secret_write_error() { # OBJECT NAMESPACE KUBECTL_EXIT_STATUS KUBECTL_MESSAGE
+  local reason="reason not known"
+  case "$4" in
+    *"(Conflict)"*) reason="conflict" ;;
+    *"(Forbidden)"*|*"(Unauthorized)"*) reason="not permitted" ;;
+    *" is invalid:"*|*"(BadRequest)"*) reason="refused as invalid" ;;
+    *"Unable to connect to the server"*|*"The connection to the server"*) reason="cluster not reachable" ;;
+  esac
+  provision::error "Could not write $1 in namespace '$2': kubectl exit status $3, ${reason} (its message is not shown, it can hold the secret)"
+}
+
+provision::_dex_secrets_differ() { # CLIENT_ID
+  provision::error "After the update, the secret of Dex client '$1' is not the same in ConfigMap 'dex-config' and in Secret 'dex-client-$1'; re-run"
+}
+
+# Print the value behind BASE64. Returns 2 when a shell variable or jq would not carry it unchanged,
+# 1 when that could not be found out.
+provision::_dex_decode() { # BASE64 WHERE
+  local value again
+  value=$(printf '%s' "$1" | base64 -d) || { provision::error "The secret in $2 is not valid base64"; return 1; }
+  again=$(printf '%s' "$value" | jq -Rrs '@base64') || { provision::error "Could not check the secret in $2"; return 1; }
+  if [[ "$again" != "$1" ]]; then
+    provision::error "The secret in $2 ends in a newline or holds a NUL byte or other bytes that are not text."
+    provision::error "  This script cannot copy such a value unchanged, so it was left as it is."
+    return 2
+  fi
+  printf '%s' "$value"
+}
+
+# A conflict, or a change while Dex restarted (exit code 75 of an attempt), starts again from a fresh
+# read. client_secret belongs to this function: a secret that one attempt chose is the one of the next.
+provision::_dex_register_client() {
+  local client_secret="" attempt rc
+  for attempt in 1 2 3 4 5; do
+    rc=0; provision::_dex_register_attempt "$@" || rc=$?
+    [[ "$rc" == 75 ]] || return "$rc"
+    provision::warn "Something else changed ConfigMap 'dex-config' in the meantime (attempt ${attempt} of 5)"
   done
-  
-  # Create new client entry using yq
-  provision::info "Adding new client entry..."
-  local temp_config_file
-  temp_config_file=$(mktemp)
-  echo "$current_config" > "$temp_config_file"
-  
-  # Add new client using yq
-  # First ensure staticClients array exists
-  if ! yq eval '.staticClients' "$temp_config_file" >/dev/null 2>&1 || \
-     [[ "$(yq eval '.staticClients' "$temp_config_file" 2>/dev/null)" == "null" ]]; then
-    yq eval -i '.staticClients = []' "$temp_config_file"
-  fi
-  
-  # Then add the new client
-  if ! current_config=$(yq eval "
-    .staticClients += [{
-      \"id\": \"${client_id}\",
-      \"name\": \"${client_name}\",
-      \"redirectURIs\": [${redirect_uris_array}],
-      \"secret\": \"${client_secret}\"
-    }]
-  " "$temp_config_file" 2>&1); then
-    provision::error "Failed to add client using yq"
-    provision::error "yq output: $current_config"
-    rm -f "$temp_config_file"
+  provision::error "ConfigMap 'dex-config' kept changing; Dex client '$1' may not be registered as asked, and Dex may run an older configuration. Find out what writes it, then re-run"
+  return 1
+}
+
+provision::_dex_register_attempt() {
+  local client_id="$1" client_name="$2" redirect_uris="$3" namespace_sso="$4"
+  local chosen_before="$client_secret" # by an earlier attempt, which has written it to the Kubernetes Secret
+
+  # --- Read and check everything first ---
+  local config_map version client client_count no_secret dex_b64 dex_secret stored_b64 stored_secret missing_uris loaded
+  config_map=$(provision::_dex_config "$namespace_sso") || return 1
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+  version=$(printf '%s\n' "$config_map" | jq -er '.metadata.resourceVersion | select(. != "")') &&
+    client=$(printf '%s\n' "$config_map" | provision::_dex_config_yaml | provision::_dex_client "$client_id") &&
+    client_count=$(printf '%s\n' "$client" | jq 'length') && [[ "$client_count" =~ ^[0-9]+$ ]] &&
+    no_secret=$(printf '%s\n' "$client" | jq '.[0] | .public == true or (.secretEnv // "") != ""') &&
+    [[ "$no_secret" == true || "$no_secret" == false ]] &&
+    dex_b64=$(printf '%s\n' "$client" | jq -r '.[0].secret // "" | tostring | @base64') &&
+    missing_uris=$(printf '%s\n' "$client" | provision::_dex_missing_uris "$redirect_uris") || {
+    provision::error "Could not read the clients or the resourceVersion of ConfigMap 'dex-config'"
+    return 1
+  }
+  stored_b64=$(provision::_dex_client_k8s_secret "$client_id" "$namespace_sso") || return 1
+  loaded=$(provision::_dex_loaded_hash "$namespace_sso") || return 1
+  if [[ "$client_count" -gt 1 ]]; then
+    provision::error "The Dex configuration has ${client_count} clients with the id '${client_id}'; keep one and re-run"
     return 1
   fi
-  
-  rm -f "$temp_config_file"
-  provision::info "Client entry added"
-  
-  # Validate that we have a non-empty config
-  if [[ -z "$current_config" ]]; then
-    provision::error "Configuration became empty after adding client!"
-    provision::error "This is a bug in the registration function."
+  local rc=0
+  dex_secret=$(provision::_dex_decode "$dex_b64" "ConfigMap 'dex-config', client '${client_id}',") || rc=$?
+  if [[ "$rc" == 2 ]]; then
+    provision::error "  Write it on one line there (a block scalar, 'secret: |', adds a newline):"
+    provision::error "    kubectl -n ${namespace_sso} edit configmap dex-config"
+    provision::error "  Give the app the same value, delete Secret 'dex-client-${client_id}' if there is one, and re-run."
+  fi
+  [[ "$rc" == 0 ]] || return 1
+  stored_secret=$(provision::_dex_decode "$stored_b64" "Secret 'dex-client-${client_id}', namespace '${namespace_sso}',") || rc=$?
+  if [[ "$rc" == 2 ]]; then
+    if [[ -n "$dex_secret" ]]; then
+      provision::error "  Dex has a usable secret for this client. Delete the Secret and re-run, it is written again with Dex's value:"
+    else
+      provision::error "  Write it again without that (printf instead of echo), or delete it and re-run to get a new secret; the app needs the same one:"
+    fi
+    provision::error "    kubectl -n ${namespace_sso} delete secret dex-client-${client_id}"
+  fi
+  [[ "$rc" == 0 ]] || return 1
+
+  # Dex refuses to start on a client with both secret and secretEnv, and a public client with a secret
+  # no longer admits its users. When nothing has to change, the client stays as it is and passes.
+  if [[ "$no_secret" == true && ( -z "$dex_secret" || "$missing_uris" != "[]" ) ]]; then
+    provision::error "Dex client '${client_id}' is public or takes its secret from secretEnv; this script does not change such a client"
     return 1
   fi
-  
-  # Update ConfigMap using yq to build proper YAML structure
-  provision::info "Updating ConfigMap..."
-  local configmap_file
-  configmap_file=$(mktemp)
-  
-  # Write the Dex config to a temp file
-  local temp_dex_config
-  temp_dex_config=$(mktemp)
-  echo "$current_config" > "$temp_dex_config"
-  
-  # Create ConfigMap with yq by merging the config
-  cat > "$configmap_file" <<EOF
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: dex-config
-  namespace: ${namespace_sso}
-data:
-  config.yaml: |
-$(echo "$current_config" | sed 's/^/    /')
-EOF
-  
-  rm -f "$temp_dex_config"
-  
-  # Apply the ConfigMap
-  kubectl apply -f "$configmap_file" >&2
-  rm -f "$configmap_file"
-  
-  # Restart Dex to pick up changes
-  if kubectl -n "$namespace_sso" get deploy dex >/dev/null 2>&1; then
-    provision::info "Restarting Dex to apply configuration changes..."
-    kubectl -n "$namespace_sso" rollout restart deployment/dex >/dev/null 2>&1 || true
-    kubectl -n "$namespace_sso" rollout status deployment/dex --timeout=120s >/dev/null 2>&1 || true
+
+  # --- One authoritative secret ---
+  if [[ -n "$dex_secret" ]]; then
+    provision::info "Dex client '${client_id}' already defined - keeping its secret"
+    client_secret="$dex_secret"
+  else
+    if [[ "$client_count" == 1 ]]; then
+      provision::warn "Existing Dex client '${client_id}' has no secret in config; it gets the one of the Kubernetes Secret, or a new one"
+    fi
+    if [[ -n "$client_secret" ]]; then
+      provision::info "Keeping the secret chosen before the conflict for '${client_id}'"
+    elif [[ -n "$stored_secret" ]]; then
+      provision::info "Using existing Dex client secret for '${client_id}'"
+      client_secret="$stored_secret"
+    else
+      provision::info "Generating new Dex client secret for '${client_id}'"
+      client_secret=$(openssl rand -base64 32 | tr -d '\n') || client_secret=""
+      [[ ${#client_secret} -ge 40 ]] || { provision::error "Could not generate a client secret"; return 1; }
+    fi
   fi
-  
-  provision::info "✓ Dex client '${client_id}' registered successfully"
-  
-  # Export client secret for use by caller
-  echo "$client_secret"
+
+  if [[ -n "$chosen_before" && -n "$stored_secret" && "$stored_secret" != "$chosen_before" && "$stored_secret" != "$client_secret" ]]; then
+    provision::error "Something else replaced Secret 'dex-client-${client_id}' in namespace '${namespace_sso}' while this ran; it was left as it is"
+    provision::error "  Find out what writes it, then re-run: Dex client '${client_id}' may not be registered as asked"
+    return 1
+  fi
+
+  # --- The new configuration, when it has to change ---
+  local new_config="" change="" # new_config: config.yaml as a JSON string
+  # shellcheck disable=SC2016  # a yq expression
+  if [[ "$client_count" == 0 ]]; then
+    provision::info "Registering new Dex client '${client_id}'"
+    change='.staticClients = ((.staticClients // []) + [{"id": strenv(DEX_REG_ID), "name": strenv(DEX_REG_NAME), "redirectURIs": env(DEX_REG_URIS), "secret": strenv(DEX_REG_SECRET)}])'
+  elif [[ -z "$dex_secret" || "$missing_uris" != "[]" ]]; then
+    provision::info "Updating Dex client '${client_id}' (redirect URIs to add: ${missing_uris})"
+    change='with(.staticClients[] | select(.id == strenv(DEX_REG_ID)); .secret = strenv(DEX_REG_SECRET) | .redirectURIs = ((.redirectURIs // []) + env(DEX_REG_URIS)))'
+  else
+    provision::info "✓ Dex client '${client_id}' already has its secret and redirect URIs"
+  fi
+  if [[ -n "$change" ]]; then
+    new_config=$(printf '%s\n' "$config_map" | provision::_dex_config_yaml | DEX_REG_ID="$client_id" DEX_REG_NAME="$client_name" \
+      DEX_REG_URIS="$missing_uris" DEX_REG_SECRET="$client_secret" yq eval "$change" - | jq -Rsc .) || new_config=""
+    if ! printf '%s\n' "$new_config" | jq -j . | provision::_dex_config_valid; then
+      provision::error "Could not build the new Dex configuration; it was not changed"
+      return 1
+    fi
+    # A value shared through a YAML anchor changes for other clients as well, or not at all.
+    local others others_new still_missing
+    # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+    others=$(printf '%s\n' "$config_map" | provision::_dex_config_yaml | provision::_dex_config_without "$client_id") &&
+      others_new=$(printf '%s\n' "$new_config" | jq -j . | provision::_dex_config_without "$client_id") &&
+      still_missing=$(printf '%s\n' "$new_config" | jq -j . | provision::_dex_client "$client_id" | provision::_dex_missing_uris "$redirect_uris") &&
+      [[ "$others" == "$others_new" && "$still_missing" == "[]" ]] || {
+      provision::error "Could not change Dex client '${client_id}' and nothing else in the Dex configuration; it was not changed"
+      provision::error "  Clients that share values through YAML anchors (&name, *name) cause this. Write the values out for each client:"
+      provision::error "    kubectl -n ${namespace_sso} edit configmap dex-config"
+      return 1
+    }
+  fi
+
+  # --- Write, each object at most once. The Secret goes first: when the next step fails, a re-run
+  # finds a new secret there and uses the same one. ---
+  local doc want_b64 stored_now answer wrote=false
+  want_b64=$(printf '%s' "$client_secret" | jq -Rrs '@base64') && [[ -n "$want_b64" ]] || {
+    provision::error "Could not encode the client secret"
+    return 1
+  }
+  if [[ "$stored_b64" != "$want_b64" ]]; then
+    doc=$(printf '%s' "$client_secret" | jq -Rs --arg name "dex-client-${client_id}" --arg ns "$namespace_sso" \
+      '{apiVersion: "v1", kind: "Secret", metadata: {name: $name, namespace: $ns}, type: "Opaque", data: {secret: @base64}}') || {
+      provision::error "Could not build Secret 'dex-client-${client_id}'"
+      return 1
+    }
+    answer=$(printf '%s\n' "$doc" | kubectl apply -f - 2>&1) || {
+      provision::_secret_write_error "Secret 'dex-client-${client_id}'" "$namespace_sso" "$?" "$answer"
+      provision::error "  The Dex configuration was not changed"
+      return 1
+    }
+    wrote=true
+  fi
+  if [[ -n "$new_config" ]]; then
+    # The object as it was read, with its labels, annotations, other keys and resourceVersion.
+    doc=$(printf '%s\n%s\n' "$config_map" "$new_config" | jq -sc --arg v "$version" \
+      '.[1] as $config | .[0] | .data."config.yaml" = $config | .metadata.resourceVersion = $v') || {
+      provision::error "Could not build ConfigMap 'dex-config'; it was not changed"
+      return 1
+    }
+    answer=$(printf '%s\n' "$doc" | kubectl -n "$namespace_sso" replace -f - 2>&1) || {
+      rc=$?
+      [[ "$answer" != *"(Conflict)"* ]] || return 75
+      provision::_secret_write_error "ConfigMap 'dex-config'" "$namespace_sso" "$rc" "$answer"
+      provision::error "  The change may have been made all the same. Re-run: that checks Dex client '${client_id}' again"
+      return 1
+    }
+    wrote=true
+  fi
+
+  # --- What was written must be there: the same secret on both sides, the redirect URIs, and the
+  # whole configuration when it was written ---
+  if [[ "$wrote" == true ]]; then
+    local final_client final_dex final_b64 final_config final_missing
+    # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+    config_map=$(provision::_dex_config "$namespace_sso") &&
+      final_config=$(printf '%s\n' "$config_map" | jq -c '.data."config.yaml"') &&
+      final_client=$(printf '%s\n' "$config_map" | provision::_dex_config_yaml | provision::_dex_client "$client_id") &&
+      final_dex=$(printf '%s\n' "$final_client" | jq -r 'if length == 1 then .[0].secret // "" | tostring | @base64 else "" end') &&
+      final_missing=$(printf '%s\n' "$final_client" | provision::_dex_missing_uris "$redirect_uris") &&
+      final_b64=$(provision::_dex_client_k8s_secret "$client_id" "$namespace_sso") || {
+      provision::error "Could not check what was written for Dex client '${client_id}'; re-run"
+      return 1
+    }
+    if [[ "$final_dex" != "$want_b64" || "$final_b64" != "$want_b64" ]]; then
+      provision::_dex_secrets_differ "$client_id"
+      return 1
+    fi
+    if [[ "$final_missing" != "[]" ]]; then
+      provision::error "After the update, Dex client '${client_id}' lacks redirect URIs in ConfigMap 'dex-config': ${final_missing}; re-run"
+      return 1
+    fi
+    if [[ -n "$new_config" && "$final_config" != "$new_config" ]]; then
+      provision::error "After the update, ConfigMap 'dex-config' does not hold the configuration that was written for Dex client '${client_id}'; re-run"
+      return 1
+    fi
+  fi
+
+  local hash hash_now dex_started=false # dex_started: set by _dex_load
+  hash=$(printf '%s\n' "$config_map" | provision::_dex_config_hash) || return 1
+  provision::_dex_load "$namespace_sso" "$hash" "$loaded" || return 1
+  # Dex may have read its configuration before a change that was made during the wait.
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+  config_map=$(provision::_dex_config "$namespace_sso") && hash_now=$(printf '%s\n' "$config_map" | provision::_dex_config_hash) || {
+    provision::error "Could not check that Dex runs the configuration that is there now; re-run"
+    return 1
+  }
+  if [[ "$hash_now" != "$hash" ]]; then
+    # A restart took the note back already. Without one it is still there, and proves nothing any more.
+    [[ "$loaded" != "$hash" ]] || provision::_dex_note_hash "$namespace_sso" "" || {
+      provision::error "Could not take back the note on Deployment 'dex' of the configuration it runs. Restart Dex by hand, then re-run:"
+      provision::error "  kubectl -n ${namespace_sso} rollout restart deployment/dex"
+      return 1
+    }
+    return 75
+  fi
+  [[ "$dex_started" == false ]] || provision::_dex_note_hash "$namespace_sso" "$hash" ||
+    provision::warn "Could not confirm the note on Deployment 'dex' of the configuration it runs; the next run may restart Dex once more"
+  stored_now=$(provision::_dex_client_k8s_secret "$client_id" "$namespace_sso") || {
+    provision::error "Could not check the secret of Dex client '${client_id}' after the wait; re-run"
+    return 1
+  }
+  if [[ "$stored_now" != "$want_b64" ]]; then
+    provision::_dex_secrets_differ "$client_id"
+    return 1
+  fi
+  [[ -z "$new_config" ]] || provision::info "✓ Dex client '${client_id}' registered successfully"
+  printf '%s\n' "$client_secret"
+}
+
+# Restart Dex unless it runs this configuration, and wait for it. A new value in the pod template causes
+# the restart; the same patch takes back the note of what Dex runs. Sets the caller's dex_started to
+# true when Dex was restarted and is ready.
+provision::_dex_load() { # NAMESPACE_SSO HASH_OF_THE_CONFIGURATION HASH_DEX_RUNS
+  local wait=120s patch
+  case "$3" in
+    "$2") wait=10s ;;
+    no-deployment)
+      provision::warn "No Deployment 'dex' in namespace '$1' to restart"
+      return 0 ;;
+    unknown) provision::info "Restarting Dex: its Deployment does not say which configuration it runs..." ;;
+    *) provision::info "Restarting Dex to apply configuration changes..." ;;
+  esac
+  if [[ "$3" != "$2" ]]; then
+    # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+    patch=$(jq -nc --arg a "$PROVISION_DEX_HASH_ANNOTATION" '{metadata: {annotations: {($a): null}},
+        spec: {template: {metadata: {annotations: {"infra-skills/dex-restarted-at": (now | tostring)}}}}}') &&
+      kubectl -n "$1" patch deployment dex --type=merge -p "$patch" >/dev/null || {
+      provision::error "Could not confirm the restart of Dex: it may still run its previous configuration. Re-run to check it."
+      provision::error "  By hand:  kubectl -n $1 rollout restart deployment/dex"
+      return 1
+    }
+  fi
+  if ! provision::deployment_ready "$1" dex "$wait"; then
+    provision::warn "Dex is not ready (waited ${wait}), so it may still run an earlier configuration (kubectl -n $1 get pods -l app.kubernetes.io/name=dex)"
+  elif [[ "$3" != "$2" ]]; then
+    dex_started=true
+  fi
+}
+
+# Restart Dex when its note does not say that it runs the configuration that is there now, and note it.
+# The caller keeps xtrace off.
+provision::_dex_catch_up() { # NAMESPACE_SSO
+  local loaded hash dex_started=false # dex_started: set by _dex_load
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends the function
+  loaded=$(provision::_dex_loaded_hash "$1") && hash=$(provision::_dex_config_now_hash "$1") || return 1
+  [[ "$loaded" != "$hash" && "$loaded" != no-deployment ]] || return 0
+  provision::_dex_load "$1" "$hash" "$loaded" || return 1
+  # Without a note, also when something else changed the configuration during the wait, the next run restarts Dex.
+  if ! { [[ "$dex_started" == true && "$(provision::_dex_config_now_hash "$1")" == "$hash" ]] && provision::_dex_note_hash "$1" "$hash"; }; then
+    provision::warn "Not noted on Deployment 'dex' which configuration it runs; the next run restarts Dex once more"
+  fi
+}
+provision::_dex_config_now_hash() { # NAMESPACE_SSO
+  local doc
+  doc=$(provision::_dex_config "$1") && printf '%s\n' "$doc" | provision::_dex_config_hash
+}
+
+# For the last lines of a script that registered a client and found Dex not ready at its end.
+# Usage: provision::warn_dex_not_ready [NAMESPACE_SSO]
+provision::warn_dex_not_ready() {
+  provision::warn "Dex is NOT ready: sign-in can fail, or Dex still runs an earlier configuration."
+  provision::warn "  Look at it:  kubectl -n ${1:-sso} get pods -l app.kubernetes.io/name=dex"
+  provision::warn "               kubectl -n ${1:-sso} logs deployment/dex"
 }
 
 # Make the live Dex GitHub connector admit exactly these orgs (their teams become "<org>:<team>"
 # groups for Pomerium policies): the environment's own org plus DEX_GITHUB_EXTRA_ORGS, e.g. when
 # another org's apps move into this environment and keep their group policies. Adds missing orgs
 # AND removes ones no longer listed, so dropping an org from env.properties takes effect on the
-# next identity.sh run. Restarts Dex only on a change. The ConfigMap is edited in place because
-# identity.sh never reinstalls an existing Dex (the static clients live only there).
+# next identity.sh run. Restarts Dex on a change. Without one, restarts it only when its note does not
+# say that it runs the configuration that is there: a run that ended between the write and the restart
+# leaves that, and so does every change here, because it takes the note back and writes no new one. The
+# ConfigMap is edited in place because identity.sh never reinstalls an existing Dex (the static clients
+# live only there).
 # Usage: provision::dex_set_github_orgs NAMESPACE_SSO ORG [ORG...]   (the first ORG is the own org)
 provision::dex_set_github_orgs() {
   local namespace_sso="$1"; shift
   [[ $# -gt 0 && -n "$1" ]] || { provision::error "dex_set_github_orgs: the environment's own org is required"; return 1; }
-  local cfg want new cm_file
+  local cfg want new cm_file loaded
   cfg=$(kubectl -n "$namespace_sso" get configmap dex-config -o yaml 2>/dev/null | yq eval '.data."config.yaml"' -) || {
     provision::error "Dex ConfigMap 'dex-config' not found in '${namespace_sso}'"; return 1; }
   want=$(printf '%s\n' "$@" | jq -R . | jq -sc 'map(select(length > 0)) | unique')
@@ -1162,7 +1417,16 @@ provision::dex_set_github_orgs() {
   if [[ "$(printf '%s' "$cfg" | yq eval -o=json -I=0 '[.connectors[] | select(.type == "github") | .config.orgs[].name] | sort' -)" == \
         "$(printf '%s' "$new" | yq eval -o=json -I=0 '[.connectors[] | select(.type == "github") | .config.orgs[].name] | sort' -)" ]]; then
     provision::info "Dex GitHub orgs already exactly: $*"
-    return 0
+    provision::without_xtrace provision::_dex_catch_up "$namespace_sso"
+    return
+  fi
+  # Dex is about to run something else, so the note of what it runs goes first.
+  loaded=$(provision::_dex_loaded_hash "$namespace_sso") || { provision::error "  The Dex GitHub orgs were not changed"; return 1; }
+  if [[ "$loaded" != no-deployment && "$loaded" != unknown ]]; then
+    provision::_dex_note_hash "$namespace_sso" "" || {
+      provision::error "Could not take back the note on Deployment 'dex' of the configuration it runs; the Dex GitHub orgs were not changed. Re-run"
+      return 1
+    }
   fi
   cm_file=$(mktemp)
   cat > "$cm_file" <<EOF
@@ -1175,7 +1439,7 @@ data:
   config.yaml: |
 $(printf '%s\n' "$new" | sed 's/^/    /')
 EOF
-  kubectl apply -f "$cm_file" >&2
+  kubectl apply -f "$cm_file" >/dev/null 2>&1 || { provision::error "Could not write ConfigMap 'dex-config' in namespace '${namespace_sso}': kubectl exit status $?"; return 1; }
   rm -f "$cm_file"
   kubectl -n "$namespace_sso" rollout restart deployment/dex >/dev/null 2>&1 || true
   kubectl -n "$namespace_sso" rollout status deployment/dex --timeout=120s >/dev/null 2>&1 || true
