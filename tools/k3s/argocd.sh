@@ -259,6 +259,19 @@ register_dex_client
 # Phase 3: GitHub Credentials
 # ============================================================================
 
+# Apply the Secret on stdin. kubectl's message is not shown: it can quote the Secret.
+# The manifest is read into a variable first, so that a command that failed to make it applies nothing.
+apply_secret() { # NAME
+  provision::without_xtrace _apply_secret "$1"
+}
+_apply_secret() {
+  local manifest answer rc=0
+  manifest=$(cat)
+  [[ -n "$manifest" ]] || { err "No manifest for Secret ${NAMESPACE_ARGOCD}/$1"; return 1; }
+  answer=$(printf '%s\n' "$manifest" | kubectl apply -f - 2>&1) || rc=$?
+  [[ $rc == 0 ]] || { provision::_secret_write_error "Secret '$1'" "$NAMESPACE_ARGOCD" "$rc" "$answer"; return 1; }
+}
+
 apply_github_credentials() {
   log "=== Phase 3: GitHub Credentials ==="
   
@@ -281,16 +294,19 @@ apply_github_credentials() {
   
   # Apply GitHub App credentials (for Argo CD repo access)
   info "Applying GitHub App credentials to ${NAMESPACE_ARGOCD}..."
-  yq eval ".metadata.namespace = \"$NAMESPACE_ARGOCD\" | .metadata.name = \"github-app-credentials\"" "$github_app_file" | kubectl apply -f - || {
+  yq eval ".metadata.namespace = \"$NAMESPACE_ARGOCD\" | .metadata.name = \"github-app-credentials\"" "$github_app_file" | apply_secret github-app-credentials || {
     err "Failed to apply github-app-credentials to namespace $NAMESPACE_ARGOCD"
     exit 1
   }
   
   # Apply GitHub OAuth credentials (for Dex SSO - already in argocd namespace from identity.sh)
   info "Verifying GitHub OAuth credentials in ${NAMESPACE_ARGOCD}..."
-  if ! kubectl -n "$NAMESPACE_ARGOCD" get secret github-oauth-credentials >/dev/null 2>&1; then
+  local live_oauth
+  live_oauth=$(provision::read_live "Secret ${NAMESPACE_ARGOCD}/github-oauth-credentials" \
+    -n "$NAMESPACE_ARGOCD" get secret github-oauth-credentials -o name) || exit 1
+  if [[ -z "$live_oauth" ]]; then
     info "Applying GitHub OAuth credentials to ${NAMESPACE_ARGOCD}..."
-    yq eval ".metadata.namespace = \"$NAMESPACE_ARGOCD\" | .metadata.name = \"github-oauth-credentials\"" "$github_oauth_file" | kubectl apply -f - || {
+    yq eval ".metadata.namespace = \"$NAMESPACE_ARGOCD\" | .metadata.name = \"github-oauth-credentials\"" "$github_oauth_file" | apply_secret github-oauth-credentials || {
       err "Failed to apply github-oauth-credentials to namespace $NAMESPACE_ARGOCD"
       exit 1
     }
@@ -306,6 +322,28 @@ apply_github_credentials
 # ============================================================================
 # Phase 4: Argo CD Provisioning
 # ============================================================================
+
+# Exports ARGOCD_WEBHOOK_SECRET: the one argocd-secret holds, a new one when the API server says that
+# there is none. After a failed read the run stops: GitHub signs with the secret it was given.
+read_webhook_secret() {
+  local encoded
+  encoded=$(provision::read_live "Secret ${NAMESPACE_ARGOCD}/argocd-secret" -n "$NAMESPACE_ARGOCD" \
+    get secret argocd-secret -o jsonpath='{.data.webhook\.github\.secret}') || return 1
+  ARGOCD_WEBHOOK_SECRET=$(printf '%s' "$encoded" | base64 -d) || {
+    err "webhook.github.secret in Secret ${NAMESPACE_ARGOCD}/argocd-secret is not valid base64"
+    return 1
+  }
+  if [[ -n "$ARGOCD_WEBHOOK_SECRET" ]]; then
+    info "Using existing GitHub webhook secret"
+  else
+    ARGOCD_WEBHOOK_SECRET=$(openssl rand -hex 20) && [[ -n "$ARGOCD_WEBHOOK_SECRET" ]] || {
+      err "Could not generate a GitHub webhook secret"
+      return 1
+    }
+    info "Generated new GitHub webhook secret"
+  fi
+  export ARGOCD_WEBHOOK_SECRET
+}
 
 provision_argocd() {
   log "=== Phase 4: Argo CD Provisioning ==="
@@ -337,15 +375,7 @@ provision_argocd() {
   fi
   
   # Generate or retrieve webhook secret for GitHub
-  local webhook_secret
-  if kubectl -n "$NAMESPACE_ARGOCD" get secret argocd-secret -o jsonpath='{.data.webhook\.github\.secret}' 2>/dev/null | base64 -d 2>/dev/null | grep -q .; then
-    webhook_secret=$(kubectl -n "$NAMESPACE_ARGOCD" get secret argocd-secret -o jsonpath='{.data.webhook\.github\.secret}' | base64 -d)
-    info "Using existing GitHub webhook secret"
-  else
-    webhook_secret=$(openssl rand -hex 20)
-    info "Generated new GitHub webhook secret"
-  fi
-  export ARGOCD_WEBHOOK_SECRET="$webhook_secret"
+  provision::without_xtrace read_webhook_secret || exit 1
   
   info "Configuring Argo CD with Dex SSO..."
   info "  Dex issuer: ${dex_issuer}"
@@ -532,7 +562,9 @@ YAML
   info "  Chart argo-cd ${ARGOCD_CHART_VERSION}, image ${image_ref:-<chart appVersion>}, admin account enabled: ${ARGOCD_ADMIN_ENABLED}"
 
   # Check if Argo CD is already installed to avoid updating ingress
-  if helm list -n "$NAMESPACE_ARGOCD" 2>/dev/null | grep -q "^argocd"; then
+  local live_release
+  live_release=$(provision::read_helm_release "$NAMESPACE_ARGOCD" argocd) || exit 1
+  if [[ -n "$live_release" ]]; then
     # --reuse-values also carries the old chart's *defaults*, so an upgrade across chart versions
     # renders the new templates with values the old chart never had and fails (9.4.2 -> 9.4.15:
     # "deepCopy .Values.global.statefulsetLabels ... zero Value"). --reset-then-reuse-values
@@ -665,28 +697,26 @@ YAML
     warn "GitHub App credentials file not found: $app_file"
     warn "Repository credentials not configured - you'll need to add them manually"
   else
-    local gh_app_id gh_app_installation_id gh_app_private_key
-    gh_app_id=$(provision::yaml_get "$app_file" .stringData.githubAppID)
-    gh_app_installation_id=$(provision::yaml_get "$app_file" .stringData.githubAppInstallationID)
-    gh_app_private_key=$(provision::yaml_get "$app_file" .stringData.githubAppPrivateKey)
-    
-    if [[ -n "$gh_app_id" && -n "$gh_app_installation_id" && -n "$gh_app_private_key" ]]; then
-      kubectl apply -f - <<YAML
-apiVersion: v1
-kind: Secret
-metadata:
-  name: repo-argocd-infra
-  namespace: ${NAMESPACE_ARGOCD}
-  labels:
-    argocd.argoproj.io/secret-type: repository
-stringData:
-  type: git
-  url: ${repo_url}
-  githubAppID: "${gh_app_id}"
-  githubAppInstallationID: "${gh_app_installation_id}"
-  githubAppPrivateKey: |
-$(echo "$gh_app_private_key" | sed 's/^/    /')
-YAML
+    # The private key stays in pipes: no variable, no argument, no here-document.
+    local complete
+    complete=$(yq -o=json '.stringData // {}' "$app_file" |
+      jq '[.githubAppID, .githubAppInstallationID, .githubAppPrivateKey] | all((. // "") != "")') || {
+      err "Could not read $app_file"
+      exit 1
+    }
+    if [[ "$complete" == true ]]; then
+      yq -o=json '.stringData' "$app_file" | jq --arg ns "$NAMESPACE_ARGOCD" --arg url "$repo_url" '{
+        apiVersion: "v1", kind: "Secret",
+        metadata: {name: "repo-argocd-infra", namespace: $ns,
+                   labels: {"argocd.argoproj.io/secret-type": "repository"}},
+        stringData: {type: "git", url: $url,
+                     githubAppID: (.githubAppID | tostring),
+                     githubAppInstallationID: (.githubAppInstallationID | tostring),
+                     githubAppPrivateKey: (.githubAppPrivateKey | sub("\n+$"; "") + "\n")}
+      }' | apply_secret repo-argocd-infra || {
+        err "Repository credentials not configured"
+        exit 1
+      }
       info "✓ Repository credentials configured for ${repo_url}"
     else
       warn "GitHub App credentials incomplete in github-app-credentials.yaml"
