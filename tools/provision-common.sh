@@ -895,6 +895,45 @@ provision::git_org() {
   provision::yaml_get "$oauth_file" .stringData.githubOrg
 }
 
+# --- Reading live objects: "not there" only when the server says so ---
+# A provisioner that takes a failed read for "not there" installs over what runs, or writes a new
+# password over the one in use. Each function here returns 1 after an error when the read fails for
+# any other reason (a timeout, no permission, an unknown resource type), so call it as
+#   x=$(provision::read_live ...) || exit 1      (return 1 in a function that runs under || or if;
+# and not in `local x=$(...)`, which loses the status).
+
+# One read as kubectl prints it; empty output means the API server answered that the object is not
+# there. A field that the object does not have is empty too: to ask whether an object is there, read
+# `-o name`. What the helper reads stays out of a trace; the caller's own assignment does not.
+# Usage: provision::read_live WHAT KUBECTL_GET_ARG...
+provision::read_live() { provision::without_xtrace provision::_read_live "$@"; }
+provision::_read_live() {
+  local what="$1" out; shift
+  if ! out=$(kubectl "$@" --ignore-not-found); then
+    provision::error "Could not read ${what} (kubectl's error is above), so this script cannot tell whether it is there."
+    provision::error "Stopping before anything is installed or changed on that guess; re-run when the cluster answers."
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+# The status of a Helm release (deployed, failed, pending-install, ...), empty when Helm answers that
+# there is none. The states are named because `helm list` alone leaves the pending ones out in Helm 3;
+# a release that was uninstalled with its history kept counts as none, as it does for Helm.
+# Usage: provision::read_helm_release NAMESPACE RELEASE
+provision::read_helm_release() {
+  local status
+  if ! status=$(set -o pipefail
+      helm list -n "$1" --deployed --failed --pending --uninstalling --superseded --max 0 -o json </dev/null |
+        jq -rs --arg name "$2" 'if length == 1 and (.[0] | type) == "array" then [.[0][] | select(.name == $name) | .status][0] // ""
+          else error("helm list gave no list") end'); then
+    provision::error "Could not read the Helm releases in ${1} (Helm's error is above), so this script cannot tell whether ${2} is installed."
+    provision::error "Stopping before anything is installed or changed on that guess; re-run when the cluster answers."
+    return 1
+  fi
+  printf '%s' "$status"
+}
+
 # --- Dex SSO Client Management ---
 
 # True when a Deployment has finished its rollout and has a pod that can serve. A rollout alone is

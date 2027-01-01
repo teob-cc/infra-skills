@@ -105,7 +105,11 @@ cnpg_pins() { # [VAR=value...] -> "<chart> <image tag>" for these env.properties
   env -u CNPG_VERSION -u CNPG_IMAGE_TAG "$@" bash --norc -euc 'source "$1"; echo "$CNPG_VERSION $CNPG_IMAGE_TAG"' _ "$WORK/cnpg-settings.sh"
 }
 read -r PIN_CHART PIN_TAG < <(cnpg_pins)
-for f in provision::without_xtrace provision::xtrace_off provision::xtrace_restore; do fn "$COMMON" "$f"; done > "$WORK/xtrace.sh"
+{ for f in provision::error provision::without_xtrace provision::xtrace_off provision::xtrace_restore provision::read_live; do
+    grep -E "^$f\\(\\) \\{.*\\}\$" "$COMMON" || fn_if "$COMMON" "$f"
+  done
+  for f in provision::_read_live provision::read_helm_release; do fn_if "$COMMON" "$f"; done
+} > "$WORK/xtrace.sh"
 
 # --- 1. form of the pins ------------------------------------------------------------------------
 echo "== 1. tag and digest"
@@ -1232,7 +1236,7 @@ set_arg="$(sed -nE 's/^helm upgrade --install cnpg .* --set ([^ ]+).*/\1/p' "$CA
 got="$(render cloudnative-pg "$PIN_CHART" --set "$set_arg" | yq -N 'select(.kind == "Deployment") | .spec.template.spec.containers[0].image')"
 check "the CNPG operator runs the pinned tag and digest" [ "$got" = "ghcr.io/cloudnative-pg/cloudnative-pg:$PIN_TAG" ]
 
-{ fn_if "$PG" read_live; fn "$PG" deploy_postgres_exporter; } > "$WORK/pgexp.sh"
+{ cat "$WORK/xtrace.sh"; fn "$PG" deploy_postgres_exporter; } > "$WORK/pgexp.sh"
 # shellcheck disable=SC2034,SC2329
 ( log() { :; }; info() { :; }; warn() { :; }
   kubectl() { if [[ "$*" == "apply -f -" ]]; then cat > "$WORK/pgexp.yaml"; elif [[ "$*" == *" get "* ]]; then echo found; fi; }
