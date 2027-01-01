@@ -997,6 +997,10 @@ ctrl_c() { # <command or message>
 }
 info() {
   ctrl_c "$1"
+  # $G/silent-at: at that message the Tailscale address in it stops answering.
+  if [[ -e "$G/silent-at" ]] && grep -qE -- "$(cat "$G/silent-at")" <<<"$1"; then
+    local ip; ip="$(grep -oE '100([.][0-9]+){3}' <<<"$1")"; rm "$G/silent-at" "$G/at/$ip"; echo "SILENT $ip" >> "$G/calls"
+  fi
   [[ "$1" == "Waiting for system to reboot"* && -e "$G/dies-waiting" ]] || return 0
   rm "$G/dies-waiting"; echo SIGNAL >> "$G/calls"; kill -TERM $$
 }
@@ -1046,8 +1050,9 @@ ssh() {
   fi
   [[ ! -e "$at/ufw" || -e "$at/ufw-open" || "$ip" == 100.* ]] || { echo "ssh: connect to host $ip port 22: Operation timed out" >&2; return 255; }
   [[ ! -e "$at/locked" ]] || { echo "$user@$ip: Permission denied (publickey)." >&2; return 255; }
-  # admin comes with the postinstall, and root's login goes with it. A setup that broke off late has admin already.
-  if [[ -e "$at/marker" || -e "$at/no-root" ]]; then [[ $user == admin ]]; else [[ $user == root || -e "$at/half" ]]; fi \
+  # On bare metal admin comes with the postinstall, and a setup that broke off late has it already. On a cloud server
+  # (CLOUD_INIT) cloud-init has made it before. root's login goes with the postinstall.
+  if [[ -e "$at/marker" || -e "$at/no-root" ]]; then [[ $user == admin ]]; else [[ $user == root || -e "$at/half" || -n "${CLOUD_INIT:-}" ]]; fi \
     || { echo "$user@$ip: Permission denied (publickey)." >&2; return 255; }
   case "$command" in
     true|"sudo -n true"|*/etc/sudoers.d/*|"cloud-init status --wait"|ping*|timeout*|"ip link show"*|*"kubectl get nodes"*) ;;
@@ -1059,7 +1064,7 @@ ssh() {
     *nodeport-guard-check*) [[ -e "$at/marker" ]] || return 3; [[ ! -e "$at/unguarded" ]] || return 4 ;;
     *infra-postinstall.done*) [[ -e "$at/marker" ]] ;;
     "command -v tailscale"*|*"ufw status") on_host "$at" "$command" ;;
-    "id -u admin"*boot_id*) if [[ -e "$at/marker" || -e "$at/half" ]]; then user=admin; else user=root; fi; echo "$user boot-$(cat "$at/id")" ;;
+    "id -u admin"*boot_id*) if [[ -e "$at/marker" || -e "$at/half" || -n "${CLOUD_INIT:-}" ]]; then user=admin; else user=root; fi; echo "$user boot-$(cat "$at/id")" ;;
     *"cat >"*"/postinstall.sh"*) cat > "$at/postinstall.sh"; [[ ! -e "$G/upload-fails" ]] || return 255 ;;
     *"/bin/bash /"*"/postinstall.sh"*)
       [[ ! -e "$G/comes-in" ]] || { cat "$G/comes-in" >> "$G/devices"; rm "$G/comes-in"; }
@@ -1150,7 +1155,7 @@ own_group() { # <text> <its arguments...>
 rerun() { # <worker mode> [true: with --skip-tailscale]
   rc=0
   # shellcheck disable=SC2034  # read by the text that is sourced
-  out="$(G="$g" WORKER="$1" SKIP="${2:-false}" own_group '
+  out="$(G="$g" WORKER="$1" SKIP="${2:-false}" CLOUD_INIT=1 own_group '
     source "$1"; source "$2"; source "$3"; source "$4"; source "$6"
     sleep() { echo "$1" >> "$G/slept"; ctrl_c "sleep $1"; }; ssh-keygen() { :; }; kubectl() { :; }; dbg() { :; }; STEPS="$7"; gen_postinstall() { cat "$STEPS"; }
     ok() { ctrl_c "$*"; echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
@@ -1159,6 +1164,7 @@ rerun() { # <worker mode> [true: with --skip-tailscale]
     MASTER_HOSTNAME=192.0.2.20 MASTER_PRIVATE_IP=10.0.0.1 K3S_TOKEN="${TOKEN-token}" K3S_AUDIT_LOG="${AUDIT:-false}" DRY_RUN=false ENV_FILE=env.properties
     source "$8"
     ENV_NAME=fake ENV_DIR="$G/envs/fake" REPO_ROOT="$G/repo" HOME="$G/home"
+    [[ -z "${OUTSIDE:-}" ]] || source "$OUTSIDE"
     source "$5"; echo REPORTED-AS-FINISHED' "$REPO/tools/provision-common.sh" "$WORK/tailnet-ssh.sh" "$WORK/cloud-functions.sh" \
     "$WORK/kubeconfig-cloud.sh" "$WORK/cloud-rerun.sh" "$WORK/tailnet-api.sh" "$WORK/steps-cloud.sh" "$WORK/cloud-tag.sh" 2>&1)" || rc=$?
 }
@@ -1366,7 +1372,11 @@ interrupted() { # <what> <command that runs the provisioner> <what is asked whil
   unfinished; echo "1 /bin/bash /[a-z]+/postinstall[.]sh" > "$g/ctrl-c"; $run
   check "$what during the postinstall: exit status 130, the firewall is off, not to be switched on by hand" [ "$(broken "$off" && not_by_hand && echo yes)" = yes ]
   tailnet; server 4711; answers 4711 $PUBLIC; answers 4711 fake.example.com; echo "1 /bin/bash /root/postinstall[.]sh" > "$g/ctrl-c"; $run
-  check "$what during the first postinstall, there is no admin yet: exit status 130, NOT CHECKED, not to be switched on by hand" [ "$(broken "[warn] NOT CHECKED: " && not_by_hand && echo yes)" = yes ]
+  if [[ "$run" == bm* ]]; then
+    check "$what during the first postinstall, there is no admin yet: exit status 130, NOT CHECKED, not to be switched on by hand" [ "$(broken "[warn] NOT CHECKED: " && not_by_hand && echo yes)" = yes ]
+  else
+    check "$what during the first postinstall, admin is there from cloud-init: exit status 130, the firewall is off, not to be switched on by hand" [ "$(broken "$off" && not_by_hand && echo yes)" = yes ]
+  fi
   unfinished; echo "1 nodeport-guard-check" > "$g/ctrl-c"; $run
   check "$what while it asks how the postinstall ended: exit status 130, the firewall is off, not to be switched on by hand" \
     [ "$(broken "$off" && not_by_hand && [[ -e "$g/server/4711/marker" ]] && echo yes)" = yes ]
@@ -1394,9 +1404,22 @@ bm_interrupted() { # <worker mode>
   PHASE=""; unfinished; : > "$g/server/4711/no-root"; echo "1 /bin/bash /tmp/postinstall[.]sh" > "$g/ctrl-c"; NO_DNS=1 bm_rerun "$w"
   check "bare metal, worker $w, admin only and no DNS, Ctrl-C during the postinstall: the line in /etc/hosts goes once, then the notice, by address" \
     [ "$(broken "NOT FINISHED" && not_by_hand && [[ "$(grep -c "^here: sudo sed" "$g/calls")" == 1 && "$(tail -1 "$g/calls")" == "admin@$PUBLIC "*"ufw status" ]] && echo yes)" = yes ]
-  unfinished; echo $NEW > "$g/goes"; echo "1 ^Successfully connected via public IP" > "$g/ctrl-c"; bm_rerun "$w"
-  check "bare metal, worker $w, Ctrl-C once the public address answers in place of the Tailscale one: the firewall is asked about there, with the steps" \
-    [ "$(broken "$off" && by_hand && asked_at $PUBLIC && echo yes)" = yes ]
+  local at
+  for at in "once the public address answers|Successfully connected via public IP" "at the message that it tries the public address|Attempting public IP fallback"; do
+    unfinished; echo $NEW > "$g/goes"; echo "1 ^${at#*|}" > "$g/ctrl-c"; bm_rerun "$w"
+    check "bare metal, worker $w, Ctrl-C ${at%|*} in place of the Tailscale one: the firewall is asked about there, with the steps" \
+      [ "$(broken "$off" && by_hand && asked_at $PUBLIC && echo yes)" = yes ]
+  done
+  # Set up over Tailscale, so the firewall is on; here it leaves the public SSH open. At the silent address: NOT CHECKED.
+  tailnet "d1 $TS"; server 4711 half; answers 4711 $PUBLIC; answers 4711 fake.example.com; answers 4711 $TS; : > "$g/server/4711/ufw-open"
+  echo "^Attempting to use Tailscale IP $TS after reboot" > "$g/silent-at"; echo "1 ^Tailscale IP not yet available, falling back" > "$g/ctrl-c"; bm_rerun "$w"
+  check "bare metal, worker $w, Ctrl-C at the message that it goes back to the public address: the firewall is asked about there, and is on" \
+    [ "$(called "SILENT $TS" && broken "" && asked_at $PUBLIC && [[ "$out" != *"firewall (UFW)"* ]] && echo yes)" = yes ]
+  # Without the API token the run finds a finished server at its public address, and then asks it for the Tailscale one.
+  tailnet "d1 $TS"; server 4711 marker; rm "$g/server/4711/ufw"; answers 4711 $PUBLIC; answers 4711 fake.example.com; answers 4711 $TS
+  : > "$g/no-token"; echo "1 ^Will use Tailscale IP $TS for post-provisioning" > "$g/ctrl-c"; bm_rerun "$w"
+  check "bare metal, worker $w, Ctrl-C at the message that a finished server is used over Tailscale: the firewall is asked about there, with the steps" \
+    [ "$(broken "$off" && by_hand && asked_at $TS && echo yes)" = yes ]
 }
 # The server lost its login after step 11, and logs in anew: nobody has tried that login, so UFW stays off. When that run
 # breaks off, a later run that can log in over Tailscale switches it on; after a run that completed, the operator does.
@@ -1481,7 +1504,7 @@ bm_rerun() { # <worker mode>; PHASE=--run-followup or --run-installimage: with t
   # shellcheck disable=SC2034  # read by the text that is sourced
   out="$(G="$g" WORKER="$1" PHASE="${PHASE:-}" NO_DNS="${NO_DNS:-}" own_group '
     source "$1"; source "$2"; source "$3"; source "$4"; STEPS="$5"; gen_postinstall() { cat "$STEPS"; }
-    sleep() { echo "$1" >> "$G/slept"; ctrl_c "sleep $1"; }; dbg() { :; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
+    sleep() { echo "$1" >> "$G/slept"; ctrl_c "sleep $1"; }; dbg() { :; }; warn() { ctrl_c "$*"; echo "WARN $*"; }; err() { echo "ERR $*"; }
     # $g/goes: the Tailscale address that is silent once the run has chosen it after the reboot.
     ok() { ctrl_c "$*"; [[ ! -e "$G/goes" || "$1" != "Using Tailscale IP for post-reboot SSH" ]] || rm "$G/at/$(cat "$G/goes")"; echo "OK $*"; }
     with_deadline() { shift; "$@"; }; kubectl() { :; }; ssh-keygen() { :; }; show_system_info() { :; }; tailscale::configure_device() { :; }
@@ -1496,6 +1519,7 @@ bm_rerun() { # <worker mode>; PHASE=--run-followup or --run-installimage: with t
     SKIP_DIAGNOSE=false WIPE=false SSH_PORT_RESCUE=22 SSH_PORT_FINAL=22 SSH_OPTS=(-o BatchMode=yes)
     WORKER_MODE="$WORKER" MASTER_HOSTNAME=192.0.2.20 MASTER_VLAN_IP=10.0.0.1 K3S_TOKEN="${TOKEN-token}"
     VLAN_IP=10.0.0.2/24 UFW_ALLOW_MINECRAFT=false UFW_ALLOW_WG1=false K3S_AUDIT_LOG="${AUDIT:-false}" ENV_DIR="$G/envs/fake" REPO_ROOT="$G/repo" HOME="$G/home"
+    [[ -z "${OUTSIDE:-}" ]] || source "$OUTSIDE"
     source "$6"; echo REPORTED-AS-FINISHED' "$REPO/tools/provision-common.sh" "$WORK/tailnet-ssh.sh" "$WORK/bm-functions.sh" \
     "$WORK/tailnet-api.sh" "$WORK/steps-bm.sh" "$WORK/bm-rerun.sh" 2>&1)" || rc=$?
 }
@@ -1651,6 +1675,108 @@ nothing_left() { # <process group>: pgrep could look, and found no process in it
   [[ $status == 0 || $status == 1 ]] || echo "pgrep could not look for processes: exit status $status" >&2
   [[ $status == 1 ]]
 }
+# Ctrl-C while a function runs whose output goes to /dev/null. Here every function of the provisioner is the shipped one, and
+# only the programs that they start are stand-ins, found on PATH: a signal that a stand-in function sends arrives elsewhere.
+OUT="$WORK/outside"; mkdir -p "$OUT/bin" "$OUT/tools" "$OUT/timeout"
+for f in bash cat grep sed awk tr jq yq perl ps pgrep mktemp head tail cut wc ln rm mv cp mkdir touch chmod dirname basename date sort uniq tee env id uname find cksum readlink; do
+  ln -s "$(command -v "$f")" "$OUT/tools/$f"
+done
+# No timeout there, as on macOS: with_deadline takes perl then. $OUT/timeout has the one of this computer, if any.
+f="$(command -v timeout || command -v gtimeout || true)"; [[ -z "$f" ]] || ln -s "$f" "$OUT/timeout/timeout"
+cat > "$OUT/interrupt.sh" <<'INTERRUPT'
+# $G/interrupt: "<n> <program>"; Ctrl-C at the n-th start of it once server 4711 has completed its postinstall. The signal
+# goes to the group of the run ($RUN), and to this program, which timeout puts in another group. $G/falls-silent: nobody can
+# log in there any more from then on.
+interrupt() { # <program>
+  local n what
+  [[ -e "$G/server/4711/marker" && -e "$G/interrupt" ]] && read -r n what < "$G/interrupt" && [[ "$what" == "$1" ]] || return 0
+  [[ "$n" == 1 ]] || { echo "$((n - 1)) $what" > "$G/interrupt"; return 0; }
+  rm "$G/interrupt"; echo SIGNAL >> "$G/calls"; [[ ! -e "$G/falls-silent" ]] || : > "$G/server/4711/locked"
+  kill -INT "-$RUN"; kill -INT $$
+}
+INTERRUPT
+# The question of wait_for_ssh_user, without the options that the other questions have.
+cat > "$OUT/bin/ssh" <<'PROGRAM'
+#!/bin/bash
+source "$OUT/interrupt.sh"; source "$OUT/../tailnet-ssh.sh"
+case "$*" in *" admin@192.0.2.20 "*node-token) echo token; exit ;; esac # the master
+case "$*" in *ConnectTimeout=5*|*PreferredAuthentications*) ;; *" admin@"*" true") interrupt ssh ;; esac
+ssh "$@"
+PROGRAM
+cat > "$OUT/bin/xargs" <<'PROGRAM'
+#!/bin/bash
+source "$OUT/interrupt.sh"; interrupt xargs; cat
+PROGRAM
+cat > "$OUT/bin/curl" <<'PROGRAM'
+#!/bin/bash
+source "$OUT/../tailnet-api.sh"; method=GET path=""
+while [[ $# -gt 0 ]]; do case "$1" in -X) method="$2"; shift ;; https://api.tailscale.com/api/v2/*) path="${1#*/api/v2}" ;; esac; shift; done
+case "$method $path" in
+  "GET /tailnet") echo '{"name":"-"}' ;;
+  "POST "*/keys) echo minted >> "$G/calls"; echo '{"key":"key"}' ;;
+  "GET "*/devices|"DELETE /device/"*) tailscale::api "$method" "$path" || { echo; echo 500; exit; } ;;
+  *) echo '{}' ;;
+esac
+echo 200
+PROGRAM
+# The notice's own limit of 30 seconds stays.
+printf '#!/bin/bash\n[[ "$1" != 30 ]] || exec /bin/sleep 30\n' > "$OUT/bin/sleep"
+printf '#!/bin/bash\n[[ "$1" != tee ]] || cat >/dev/null\n' > "$OUT/bin/sudo"
+for f in kubectl ssh-keygen host getent dig ping; do printf '#!/bin/bash\n' > "$OUT/bin/$f"; done
+chmod +x "$OUT/bin/"*
+for f in bm cloud; do
+  { cat <<'SHIPPED'
+unset -f ssh sleep kubectl ssh-keygen host getent dig ping sudo ctrl_c with_deadline info ok || true
+export G OUT RUN=$$ PATH="$OUT/bin:$OUT/tools${DEADLINE:+:$OUT/$DEADLINE}"
+DEBUG=false RED="" GREEN="" YELLOW="" BLUE="" NC="" ENV_ROOT="$G/envs"
+[[ ! -e "$G/to-a-file" ]] || exec 2> "$G/stderr"
+SHIPPED
+    functions "$([[ $f == bm ]] && echo "$BM" || echo "$CLOUD")" \
+      "(tailscale::(api|read_api_token|validate_api_key|get_tailnet|create_authkey|server_authkey)(__impl)?|info|ok|warn|err|dbg|with_deadline)"
+  } > "$OUT/$f.sh"
+done
+check "the shipped functions are cut out (sanity)" bash -c 'for f in "$1" "$2"; do bash -n "$f" && grep -q "xargs)$" "$f" && grep -q "curl -sS" "$f" || exit 1; done
+  grep -q "^function with_deadline" "$1" && grep -q "perl -e .alarm shift" "$1" && ! PATH="$3/bin:$3/tools" command -v timeout gtimeout' _ "$OUT/bm.sh" "$OUT/cloud.sh" "$OUT"
+redirected() { # <bm|cloud> <worker mode>
+  local TS=100.64.0.1 NEW=100.64.0.2 PUBLIC=192.0.2.10 run=rerun what="cloud" off="[warn] NOT FINISHED: the firewall (UFW) of fake.example.com is OFF."
+  local silent n deadline deadlines=perl reads=1
+  [[ "$1" == cloud ]] || { run=bm_rerun what="bare metal"; [[ ! -e "$OUT/timeout/timeout" ]] || deadlines="perl timeout"; }
+  [[ "$1" == cloud ]] || reads=2
+  ! $2 || reads=$((reads + 1))
+  what="$what, worker $2, Ctrl-C"
+  # shellcheck disable=SC2097,SC2098  # OUT is the same in the run
+  outside() { # <"n program"> [silent] [with: perl|timeout] [file]: a server that logs in anew, so its firewall stays off
+    unfinished; mkdir -p "$g/envs/shared/secrets.plain"; echo dummy > "$g/envs/shared/secrets.plain/tailscale-api-key.txt"
+    echo "$1" > "$g/interrupt"; [[ "${2:-}" != silent ]] || : > "$g/falls-silent"; [[ -z "${4:-}" ]] || : > "$g/to-a-file"
+    OUT="$OUT" DEADLINE="$([[ "${3:-}" != timeout ]] || echo timeout)" OUTSIDE="$OUT/$platform.sh" TOKEN="" $run "$worker"
+  }
+  look() { notice_ends && contains "$out" "Look on the server: sudo ufw status." && lacks "$out" "Do not switch it on"; }
+  ended() { # [silent]: the notice, once and last, with the exit status of Ctrl-C
+    called SIGNAL && [[ "$rc" == 130 && "$out" != *REPORTED* ]] || return 1
+    if [[ "${1:-}" == silent ]]; then contains "$out" "[warn] NOT CHECKED: " && look; else contains "$out" "$off" && by_hand; fi
+  }
+  local platform="$1" worker="$2"
+  outside "0 nothing"
+  check "${what%, Ctrl-C}, every function the shipped one and no Ctrl-C: the run goes to its end, with the notice (sanity)" \
+    [ "$([[ "$rc" == 0 && "$out" == *REPORTED-AS-FINISHED* ]] && notice_ends && contains "$out" "$off" && echo yes)" = yes ]
+  for silent in "" silent; do
+    for deadline in $deadlines; do
+      outside "1 ssh" "$silent" "$deadline"
+      check "$what while it waits for the login of admin ($deadline), the firewall is ${silent:-off}: exit status 130, the notice once" \
+        [ "$(ended "$silent" && { [[ -n "$silent" ]] || asked_at $NEW; } && echo yes)" = yes ]
+    done
+    # Every reading of the API token after the postinstall. A worker reads it once more, for the address of its master.
+    for n in 1 2 3 4 5; do
+      outside "$n xargs" "$silent"; called SIGNAL || break
+      check "$what while it reads the API token, time $n after the postinstall, the firewall is ${silent:-off}: exit status 130, the notice once" \
+        [ "$(ended "$silent" && echo yes)" = yes ]
+    done
+    check "$what while it reads the API token: there are $reads such times (sanity)" [ "$((n - 1))" = "$reads" ]
+  done
+  outside "1 xargs" "" perl file
+  check "$what while it reads the API token, stderr goes to a file: the notice is in the file, once" \
+    [ "$([[ "$out" != *"NOT FINISHED"* ]] && out="$(cat "$g/stderr")" && ended && echo yes)" = yes ]
+}
 # provision::notice_at_exit alone: how a script can end.
 endings() {
   local how want what
@@ -1673,7 +1799,32 @@ endings() {
 0|if (exit 4); then :; fi; x="$(echo; exit 0)"|subshells that end before it
 130|kill -INT $$; echo WENT-ON|Ctrl-C
 7|provision::notice_at_exit fake.example.com '' true far admin@192.0.2.11; exit 7|asked for twice
+130|f() { /bin/sh -c 'kill -INT 0'; }; f 2>/dev/null; echo WENT-ON|Ctrl-C in a function without stderr
+130|f() { provision::notice_at_exit fake.example.com '' false far admin@192.0.2.11; /bin/sh -c 'kill -INT 0'; }; f 2>/dev/null; echo WENT-ON|Ctrl-C in a function without stderr that asks for it again
 ENDINGS
+  # Ctrl-C in a function without output, and what else holds or needs the stderr of the run.
+  local cut="f() { /bin/sh -c 'kill -INT 0'; }; f >/dev/null 2>&1; echo WENT-ON"
+  ending "$cut" "trap 'echo EARLIER \$? >&2' EXIT"
+  check "the notice at the end, Ctrl-C in a function without output: the EXIT trap from before has its stderr back" \
+    [ "$(notice_ends && contains "$out" "EARLIER 130" && echo "$rc")" = 130 ]
+  ending "$cut" "exec 2>'$WORK/ending.stderr'"
+  check "the notice at the end, Ctrl-C in a function without output, stderr is a file: it is there, once" \
+    [ "$([[ -z "$out" ]] && out="$(cat "$WORK/ending.stderr")" && notice_ends && echo "$rc")" = 130 ]
+  ending "exit 7" "ulimit -n 100"
+  check "the notice at the end, stderr cannot be kept: the run goes on, and the notice comes" [ "$(notice_ends && echo "$rc")" = 7 ]
+  SECONDS=0; ending "exit 7" "" "(exec /bin/sleep 8 >/dev/null 2>&1 </dev/null) & echo Status: inactive"
+  check "the notice at the end, a program that it started stays: whoever reads the output does not wait for it" \
+    [ "$(notice_ends && [[ $SECONDS -lt 6 ]] && echo "$rc")" = 7 ]
+  if [[ -e "$OUT/timeout/timeout" ]]; then
+    functions "$BM" with_deadline > "$WORK/with-deadline.sh"; SECONDS=0
+    ending "(/bin/sleep 1; kill -TERM \$\$) >/dev/null 2>&1 & with_deadline 30 /bin/sleep 8 >/dev/null 2>&1" "PATH='$OUT/tools:$OUT/timeout'; source '$WORK/with-deadline.sh'"
+    check "a run that is killed while timeout runs: whoever reads the output does not wait for timeout" [ "$([[ $SECONDS -lt 6 ]] && echo "$rc")" = 143 ]
+  else
+    echo "skip  no timeout here: what it holds open after a run that is killed"
+  fi
+  ending "exit 7" "PROVISION_POSTINSTALL_STATE=complete"; what="$(sed -n 's/^.warn.  *\(sudo tailscale up .*\)$/\1/p' <<<"$out")"
+  check "\"Firewall off\" in the skill has the tailscale up command of the notice" bash -c '[[ -n "$1" ]] && grep -qF -- "\`$1 --advertise-tags=<TAILSCALE_TAG>\`" "$2"' _ \
+    "${what/fake.example.com/<HOSTNAME>}" "$REPO/.claude/skills/provision/SKILL.md"
   ending "exit 7" "trap 'echo EARLIER \$?' EXIT"; check "the notice at the end: the EXIT trap from before sees the exit status" contains "$out" "EARLIER 7"
   ending "exit 7" "" "echo Status: active"; check "the notice at the end, the firewall is on: no word, exit status 7" [ "$rc:$out" = "7:" ]
   ending "exit 7" "" "echo Status: active; return 255"
@@ -1719,7 +1870,7 @@ ENDINGS
   SECONDS=0; ending "exit 7" "" "exec /bin/sleep 20"
   check "the notice at the end, the server never answers: NOT CHECKED, and it does not wait for it" [ "$(notice_ends && contains "$out" "NOT CHECKED" && [[ $SECONDS -lt 15 ]] && echo "$rc")" = 7 ]
 }
-parts states "reports bm" "reports cloud" "reports tenant" rest kubeconfigs "reruns false" "reruns true" "bm_reruns false" "bm_reruns true" "bm_namesakes false" "bm_namesakes true" "cloud_interrupted false" "cloud_interrupted true" "bm_interrupted false" "bm_interrupted true" bm_lookup free_name endings
+parts states "reports bm" "reports cloud" "reports tenant" rest kubeconfigs "reruns false" "reruns true" "bm_reruns false" "bm_reruns true" "bm_namesakes false" "bm_namesakes true" "cloud_interrupted false" "cloud_interrupted true" "bm_interrupted false" "bm_interrupted true" "redirected bm false" "redirected bm true" "redirected cloud false" "redirected cloud true" bm_lookup free_name endings
 
 # Bare metal: SSH answers, but nobody can log in. That says nothing about the server.
 awk '/^    if \[\[ -z "\$\{ACTIVE_SSH_PORT\}" \]\]; then$/ { held = $0; next }
