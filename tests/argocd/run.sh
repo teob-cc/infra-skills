@@ -459,10 +459,20 @@ same() { github "$1"; yq -i '.connectors[0].config.orgs += {"name": "b"}' "$STUB
 for c in READ_FAIL=deploy RESTART_FAIL=1; do
   same "orgs-behind-$c"; check "dex_set_github_orgs, nothing to change, $c: an error" bash -c '[[ "$1" == yes ]]' _ "$(export "STUB_$c"; norgs && echo yes)"
 done
-for c in NO_REPLICAS=dex NOTE_FAIL=1 LATE_CHANGE=once; do
+for c in NO_REPLICAS=dex NOTE_FAIL=1; do
   same "orgs-behind-$c"; check "dex_set_github_orgs, nothing to change, $c: one restart, no note, a warning" bash -c \
     '[[ "$1" == "yes 1 none" ]] && grep -q "Not noted on Deployment" "$2"' _ "$(export "STUB_$c"; orgs && echo yes) $(restarts) $(note)" "$WORK/reg.err"
 done
+same orgs-behind-LATE_CHANGE=once
+check "dex_set_github_orgs, nothing to change, something else changes the configuration during the restart: Dex runs that one, with a note" bash -c \
+  '[[ "$1" == "yes 2 yes" ]] && ! grep -q "Not noted" "$2"' _ "$(STUB_LATE_CHANGE=once orgs && loaded && echo yes) $(restarts) $([[ "$(note)" != none ]] && echo yes)" "$WORK/reg.err"
+live_orgs() { yq '[.connectors[0].config.orgs[].name] | join(" ")' "$STUB_STATE/$1.yaml"; }
+github orgs-cut-back; check "dex_set_github_orgs, ended early: an error" bash -c '[[ "$1" == yes ]]' _ "$(export STUB_FAIL_AFTER=ConfigMap; norgs && echo yes)"
+check "dex_set_github_orgs, ended early, then the old orgs are put back during the restart of the re-run: written again, and Dex runs them" test \
+  "$(STUB_LATE_RESTORE=once orgs && echo yes) $(live_orgs dex-config), $(live_orgs loaded)" = "yes a b, a b"
+: >"$STUB_LOG"; rc=0; orgs || rc=$?; : >"$STUB_LOG"; orgs || rc=$?
+check "dex_set_github_orgs, a healthy re-run: one read of the configuration, no restart" test \
+  "$rc $(grep -c "^kubectl .*get .*dex-config" "$STUB_LOG") $(restarts)" = "0 1 0"
 same orgs-behind-nodex; STUB_NO_DEX=1 check "dex_set_github_orgs, nothing to change, no Deployment of Dex: runs" orgs
 check "dex_set_github_orgs, nothing to change, no Deployment of Dex: no warning about its note" bash -c '! grep -q "Not noted" "$1"' _ "$WORK/reg.err"
 github orgs-nodex; STUB_NO_DEX=1 check "dex_set_github_orgs, no Deployment of Dex: runs" orgs
@@ -978,6 +988,11 @@ fresh i-reject; STUB_APPLY_FAIL=github-oauth-credentials STUB_THERE="${ALL% *}" 
 check "identity.sh, GitHub's OAuth Secret is rejected: stops, names it, without the client secret that kubectl quotes" bash -c \
   '[[ "$1" != 0 && "$3" == yes ]] && grep -q "Could not write .*github-oauth-credentials" "$2" && ! grep -q "All validations passed" "$2"' _ \
   "$(rc i-reject)" "$WORK/i-reject.out" "$(none "$WORK/i-reject.out" github-marker && echo yes)"
+fresh i-reject-x; newtmp; X=1 STUB_APPLY_FAIL=github-oauth-credentials STUB_THERE="${ALL% *}" STUB_READ="deploy dex -o name" STUB_READ_IS=absent \
+  TMPDIR=$T PATH="$WORK/argv:$PATH" identity i-reject-x
+check "identity.sh, bash -x, GitHub's OAuth Secret is rejected: stops, names it, without the client secret in the trace" bash -c \
+  '[[ "$1" != 0 && "$3" == yes ]] && grep -q "^+ " "$2" && grep -q "Could not write .*github-oauth-credentials" "$2"' _ \
+  "$(rc i-reject-x)" "$WORK/i-reject-x.out" "$(none "$WORK/i-reject-x.out" github-marker not-a-key && none "$STUB_LOG" github-marker not-a-key && echo yes)"
 fresh i-helmfail; STUB_HELM_FAIL=1 STUB_THERE="${ALL% *}" STUB_READ="deploy dex -o name" STUB_READ_IS=absent identity i-helmfail
 check "identity.sh, Dex cannot be installed: stops with Helm's exit code, without the client secret that Helm quotes" bash -c \
   '[[ "$1" != 0 && "$3" == yes ]] && grep -q "Helm failed (exit 1)" "$2" && ! grep -q "All validations passed" "$2"' _ \
@@ -988,11 +1003,6 @@ check "identity.sh, the rollout of Dex does not finish while the old pods answer
 orgs() { yq '[.connectors[].config.orgs[].name] | join(" ")' "$STUB_STATE/$1.yaml"; }
 fresh i-orgs; STUB_THERE=$ALL STUB_HELM_LIST=$(release dex sso) identity i-orgs
 check "identity.sh, a change of the orgs: Dex runs them, and the run says so" bash -c '[[ "$1" == "0 fake-org fake-org" ]] && grep -q "connector orgs now: fake-org" "$2"' _ \
-fresh i-reject-x; newtmp; X=1 STUB_APPLY_FAIL=github-oauth-credentials STUB_THERE="${ALL% *}" STUB_READ="deploy dex -o name" STUB_READ_IS=absent \
-  TMPDIR=$T PATH="$WORK/argv:$PATH" identity i-reject-x
-check "identity.sh, bash -x, GitHub's OAuth Secret is rejected: stops, names it, without the client secret in the trace" bash -c \
-  '[[ "$1" != 0 && "$3" == yes ]] && grep -q "^+ " "$2" && grep -q "Could not write .*github-oauth-credentials" "$2"' _ \
-  "$(rc i-reject-x)" "$WORK/i-reject-x.out" "$(none "$WORK/i-reject-x.out" github-marker not-a-key && none "$STUB_LOG" github-marker not-a-key && echo yes)"
   "$(rc i-orgs) $(orgs dex-config) $(orgs loaded)" "$WORK/i-orgs.out"
 fresh i-back; STUB_LATE_RESTORE=once STUB_THERE=$ALL STUB_HELM_LIST=$(release dex sso) identity i-back
 check "identity.sh, something puts the old orgs back during the restart: written again, and Dex runs the new ones" test \

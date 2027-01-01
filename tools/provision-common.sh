@@ -1462,16 +1462,17 @@ provision::_dex_load() { # NAMESPACE_SSO HASH_OF_THE_CONFIGURATION HASH_DEX_RUNS
   fi
 }
 
-# Restart Dex when its note does not say that it runs the configuration that is there now, and note it.
+# Restart Dex when its note does not say that it runs the configuration with this hash, the one just read,
+# and note it. Returns 75 when another configuration is there after the restart: start again from that one.
 # The caller keeps xtrace off.
-provision::_dex_catch_up() { # NAMESPACE_SSO
-  local loaded hash dex_started=false # dex_started: set by _dex_load
-  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends the function
-  loaded=$(provision::_dex_loaded_hash "$1") && hash=$(provision::_dex_config_now_hash "$1") || return 1
-  [[ "$loaded" != "$hash" && "$loaded" != no-deployment ]] || return 0
-  provision::_dex_load "$1" "$hash" "$loaded" || return 1
-  # Without a note, also when something else changed the configuration during the wait, the next run restarts Dex.
-  if ! { [[ "$dex_started" == true && "$(provision::_dex_config_now_hash "$1")" == "$hash" ]] && provision::_dex_note_hash "$1" "$hash"; }; then
+provision::_dex_catch_up() { # NAMESPACE_SSO HASH
+  local loaded dex_started=false # dex_started: set by _dex_load
+  loaded=$(provision::_dex_loaded_hash "$1") || return 1
+  [[ "$loaded" != "$2" && "$loaded" != no-deployment ]] || return 0
+  provision::_dex_load "$1" "$2" "$loaded" || return 1
+  provision::_dex_orgs_written "$1" "$2" || return
+  # Without a note the next run restarts Dex.
+  if ! { [[ "$dex_started" == true ]] && provision::_dex_note_hash "$1" "$2"; }; then
     provision::warn "Not noted on Deployment 'dex' which configuration it runs; the next run restarts Dex once more"
   fi
 }
@@ -1538,7 +1539,8 @@ provision::_dex_orgs_attempt() { # NAMESPACE_SSO ORG...
   }
   if [[ "$have" == "$want" ]]; then
     provision::info "Dex GitHub orgs already exactly: $*"
-    provision::_dex_catch_up "$namespace_sso"
+    hash=$(printf '%s\n' "$config_map" | provision::_dex_config_hash) || return 1
+    provision::_dex_catch_up "$namespace_sso" "$hash"
     return
   fi
   # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
@@ -1593,7 +1595,7 @@ provision::_dex_orgs_attempt() { # NAMESPACE_SSO ORG...
 provision::_dex_orgs_written() { # NAMESPACE_SSO HASH
   local now
   now=$(provision::_dex_config_now_hash "$1") || {
-    provision::error "Could not check that the Dex GitHub orgs were written; re-run"
+    provision::error "Could not check that the live Dex configuration has the GitHub orgs; re-run"
     return 1
   }
   [[ "$now" == "$2" ]] || return 75
