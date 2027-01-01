@@ -836,7 +836,7 @@ provisioner() { # <flow> <exit code of the ssh that runs the postinstall> <state
     tenant::lookup_server() { :; }; tenant::verify() { :; }; tenant::ssh() { shift; ssh admin@tenant "$@"; }
     HOSTNAME=fake.example.com EXTERNAL_IP=192.0.2.10 SSH_IP=192.0.2.10 PROVISION_HOST=192.0.2.10 PROVISION_USER=root POSTINSTALL_CONTENT=x
     ACTIVE_SSH_PORT=22 SSH_PORT_FINAL=22 SSH_PORT=22 SSH_OPTS=(-o BatchMode=yes) TAILSCALE_IP="" SKIP_TAILSCALE=true WORKER_MODE="${WORKER:-false}"
-    PROVISION_NEEDS_AUTHKEY=true PROVISION_TAILSCALE_LOGIN=""
+    PROVISION_NEEDS_AUTHKEY=true PROVISION_TAILSCALE_NAME_FREE=true PROVISION_TAILSCALE_LOGIN=""
     MASTER_HOSTNAME=master.example.com MASTER_VLAN_IP=192.168.100.1 ENV_NAME=fake ENV_DIR="$G/envs/fake" REPO_ROOT="$G/repo" HOME="$G/home"
     DRY_RUN=false NODE_NAME=acme-1 NODE_ROLE=tenant-worker TAILSCALE_TAG=tag:tenant-acme SCOPE_UFW_RANGE=""
     source "$4"; source "$2"; echo REPORTED-AS-FINISHED' _ "$REPO/tools/provision-common.sh" "$WORK/flow-$PART.sh" "$WORK/far-ssh.sh" \
@@ -960,7 +960,12 @@ kubeconfigs() { # the real fetch_kubeconfig of both provisioners
 # 13) and of UFW (step 15), so what a rerun does again is decided there. A server's own state: steps/ (markers), etc/, ts
 # (its address, while it is logged in), ts-down (its daemon does not answer), ufw (the firewall is on: only Tailscale
 # addresses answer, or all with ufw-open), rescue (the rescue system runs, until installimage and its reboot; with locks,
-# the fresh system then lets nobody in), no-k3s (k3s.yaml cannot be read).
+# the fresh system then lets nobody in), no-k3s (k3s.yaml cannot be read), unguarded (the check of the NodePort guard
+# fails), locks-after (after the postinstall nobody can log in), cuts-off (the connection ends before the postinstall has
+# done anything, and comes back later).
+# $g/comes-in: devices that are in the tailnet from the start of the postinstall on. $g/dies-at: "<n> <pattern>"; the run
+# gets a signal at the n-th command over SSH that matches, once server 4711 is finished. $g/dies-waiting: it gets one when
+# it starts to wait for the reboot.
 # A login adds the line $g/joins to the devices, seen only after $g/late
 # questions; without that file it fails.
 functions "$CLOUD" "tailscale::[a-z_]+|wait_for_ssh|wait_for_ssh_user|cleanup_known_hosts" > "$WORK/cloud-functions.sh"
@@ -976,6 +981,10 @@ for f in cloud bm; do
   check "$f: the steps of Tailscale, the k3s config and UFW are cut out (sanity)" bash -c 'bash -n "$1" && [[ "$(sed -nE "s/^ *mark_step \"([0-9]+b?)-.*/\1/p" "$1" | tr "\n" " ")" == "11 12 12b 13 15 " ]]' _ "$WORK/steps-$f.sh"
 done
 cat > "$WORK/tailnet-ssh.sh" <<'FAR'
+info() {
+  [[ "$1" == "Waiting for system to reboot"* && -e "$G/dies-waiting" ]] || return 0
+  rm "$G/dies-waiting"; echo SIGNAL >> "$G/calls"; kill -TERM $$
+}
 on_host() ( # <the server's folder> <command>: runs it with the server's Tailscale and UFW, and none of this computer
   AT="$1"; PATH=/usr/bin:/bin
   tailscale() {
@@ -1010,6 +1019,10 @@ ssh() {
   for word in "$@"; do case "$word" in root@*|admin@*) user="${word%%@*}" ip="${word#*@}"; break ;; esac; done
   [[ "$command" != *" -s" && "$command" != -s ]] || command=agent
   echo "$user@$ip $(head -1 <<<"$command")" >> "$G/calls"
+  if [[ -e "$G/dies-at" && -e "$G/server/4711/marker" ]] && grep -qE -- "$(cut -d' ' -f2- "$G/dies-at")" <<<"$command"; then
+    word="$(cat "$G/dies-at")"; echo "$((${word%% *} - 1)) ${word#* }" > "$G/dies-at"
+    [[ "$word" != "1 "* ]] || { rm "$G/dies-at"; echo SIGNAL >> "$G/calls"; kill -TERM $$; return 255; }
+  fi
   at="$G/at/$ip"; [[ -d "$at" ]] || { echo "ssh: connect to host $ip port 22: Operation timed out" >&2; return 255; }
   if [[ -e "$at.shut" ]]; then
     shut="$(cat "$at.shut")"; [[ "$shut" == 1 ]] && rm "$at.shut" || echo $((shut - 1)) > "$at.shut"
@@ -1027,15 +1040,17 @@ ssh() {
     *"/installimage-bootstrap.sh"|*./run-installimage.sh) [[ -e "$at/rescue" ]] ;;
     reboot) rm "$at/rescue"; [[ ! -e "$at/locks" ]] || mv "$at/locks" "$at/locked"; return 255 ;;
     *instance-id*) cat "$at/id" ;;
-    *nodeport-guard-check*) [[ -e "$at/marker" ]] || return 3 ;;
+    *nodeport-guard-check*) [[ -e "$at/marker" ]] || return 3; [[ ! -e "$at/unguarded" ]] || return 4 ;;
     *infra-postinstall.done*) [[ -e "$at/marker" ]] ;;
     "command -v tailscale"*|*"ufw status") on_host "$at" "$command" ;;
     "id -u admin"*boot_id*) if [[ -e "$at/marker" || -e "$at/half" ]]; then user=admin; else user=root; fi; echo "$user boot-$(cat "$at/id")" ;;
     *"cat >"*"/postinstall.sh"*) cat > "$at/postinstall.sh" ;;
     *"/bin/bash /"*"/postinstall.sh"*)
+      [[ ! -e "$G/comes-in" ]] || { cat "$G/comes-in" >> "$G/devices"; rm "$G/comes-in"; }
+      [[ ! -e "$at/cuts-off" ]] || { echo 2 > "$G/at/$ip.shut"; return 255; }
       at="$(cd -P "$at" && pwd)"; mkdir -p "$at/steps"
       postinstall_on "$at" || return 1
-      touch "$at/marker"
+      touch "$at/marker"; [[ ! -e "$at/locks-after" ]] || touch "$at/locked"
       return 255 ;;
     *k3s.yaml*) [[ ! -e "$at/no-k3s" ]] || return 1; printf '%s\n' "server: https://127.0.0.1:6443" "# from $(cat "$at/id")" ;;
     *node-token*) echo token ;;
@@ -1061,20 +1076,45 @@ k3s_names() { # <address>: the k3s config of server 4711 has it as a whole tls-s
 k3s_kept() { grep -qxF "# earlier" "$g/server/4711/etc/rancher/k3s/config.yaml"; } # not written again
 answers() { ln -s "$g/server/$1" "$g/at/$2"; [[ "$2" != 100.* ]] || echo "$2" > "$g/server/$1/ts"; } # <id> <address>
 tailnet() { host "rerun-$PART"; rm -rf "${g:?}"; mkdir -p "$g/at" "$g/home/.ssh" "$g/envs/fake"; : > "$g/calls"; printf '%s\n' "$@" | sed '/^$/d' > "$g/devices"; }
+# The Tailscale API. $g/devices has a line "<id> <address> [<name>]" per device. A device counts as connected while a server
+# answers on its address; $g/state has lines "<id> <connectedToControl as JSON, or missing>" for others, and with a number
+# in $g/lingers they are no longer connected after that many questions. $g/no-list, no-token, no-key: the list cannot be
+# read, there is no API token, no key can be created; "until-setup" in such a file: until the postinstall is uploaded;
+# a number: that many times.
+# $g/list: the answer, whatever it is.
 cat > "$WORK/tailnet-api.sh" <<'API'
-tailscale::read_api_token() { TS_API_TOKEN=x; }; tailscale::get_tailnet() { echo -; }
-tailscale::server_authkey() { echo minted >> "$G/calls"; echo key; }
+fails() {
+  local how; [[ -e "$G/$1" ]] || return 1
+  how="$(cat "$G/$1")"
+  case "$how" in
+    until-setup) [[ ! -e "$G/server/4711/postinstall.sh" ]] ;;
+    0) return 1 ;;
+    [0-9]*) echo $((how - 1)) > "$G/$1" ;;
+  esac
+}
+tailscale::read_api_token() { ! fails no-token || return 1; TS_API_TOKEN=x; }; tailscale::get_tailnet() { echo -; }
+tailscale::server_authkey() { ! fails no-key || return 0; echo minted >> "$G/calls"; echo key; }
 tailscale::api() {
   local address="" d
   echo "api $1" >> "$G/calls"
   case "$1" in
     GET)
-      [[ ! -e "$G/no-list" ]] || return 1
+      ! fails no-list && ! fails no-token || return 1
+      [[ ! -e "$G/list" ]] || { cat "$G/list"; return; }
       if [[ -e "$G/joining" ]]; then
         echo $(($(cat "$G/late" 2>/dev/null || echo 1) - 1)) > "$G/late"
         [[ "$(cat "$G/late")" != 0 ]] || { cat "$G/joining" >> "$G/devices"; rm "$G/joining" "$G/late"; }
       fi
-      jq -Rn '{devices: [inputs | split(" ") | {id: .[0], hostname: "fake.example.com", addresses: ["fd7a::1", .[1]]}]}' < "$G/devices" ;;
+      if [[ -e "$G/lingers" ]]; then
+        if [[ "$(cat "$G/lingers")" == 0 ]]; then sed -i.old 's/ .*/ false/' "$G/state"; rm "$G/lingers"
+        else echo $(($(cat "$G/lingers") - 1)) > "$G/lingers"; fi
+      fi
+      while read -r d address name; do
+        state="$(sed -n "s/^$d //p" "$G/state" 2>/dev/null)"
+        [[ -n "$state" ]] || { [[ -e "$G/at/$address" ]] && state=true || state=false; }
+        jq -cn --arg id "$d" --arg a "$address" --arg n "${name:-fake.example.com}" --arg s "$state" \
+          '{id: $id, hostname: $n, addresses: ["fd7a::1", $a]} + if $s == "missing" then {} else {connectedToControl: ($s | fromjson)} end'
+      done < "$G/devices" | jq -s '{devices: .}' ;;
     DELETE)
       echo "deleted ${2##*/}" >> "$G/calls"; [[ ! -e "$G/keeps-devices" ]] || return 1
       # The server of that device is logged out, and does not answer on that address any more.
@@ -1089,8 +1129,8 @@ rerun() { # <worker mode> [true: with --skip-tailscale]
   # shellcheck disable=SC2034  # read by the text that is sourced
   out="$(G="$g" WORKER="$1" SKIP="${2:-false}" bash -euo pipefail -c '
     source "$1"; source "$2"; source "$3"; source "$4"; source "$6"
-    sleep() { :; }; ssh-keygen() { :; }; kubectl() { :; }; dbg() { :; }; STEPS="$7"; gen_postinstall() { cat "$STEPS"; }
-    info() { :; }; ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
+    sleep() { echo "$1" >> "$G/slept"; }; ssh-keygen() { :; }; kubectl() { :; }; dbg() { :; }; STEPS="$7"; gen_postinstall() { cat "$STEPS"; }
+    ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
     PROVISION_SERVER=true HCLOUD_SERVER_NAME=fake HOSTNAME=fake.example.com EXTERNAL_IP=192.0.2.10 HCLOUD_PUBLIC_IP=192.0.2.10 HCLOUD_SERVER_ID="${SERVER_ID-4711}" PRIVATE_IP_ADDR=10.0.0.2
     SSH_PORT=22 SSH_OPTS=(-o BatchMode=yes) SKIP_TAILSCALE="$SKIP" TAILSCALE_TAG="${TAG-tag:env-fake}" WORKER_MODE="$WORKER" NODE_ROLE=server
     MASTER_HOSTNAME=192.0.2.20 MASTER_PRIVATE_IP=10.0.0.1 K3S_TOKEN="${TOKEN-token}" K3S_AUDIT_LOG="${AUDIT:-false}" DRY_RUN=false ENV_FILE=env.properties
@@ -1152,15 +1192,15 @@ reruns() { # <worker mode>
   : > "$g/server/1000/id"; SERVER_ID="" rerun "$w"; check "$what, neither id is known: not taken for this server" [ "$(stops "SSH did not become available" && nothing_else_at $OLD && echo yes)" = yes ]
   tailnet "d1 $TS"; server 4711 marker; answers 4711 $TS; rerun "$w" true
   check "$what, --skip-tailscale: Tailscale is not asked" [ "$(stops "SSH did not become available" && ! grep -q "@$TS" "$g/calls" && echo yes)" = yes ]
-  # A new server, still booting. The device of the one before it cannot be deleted, and still answers.
-  tailnet "d0 $OLD"; : > "$g/keeps-devices"; echo "d1 $TS" > "$g/joins"
+  # A new server, still booting. Another one with its name comes into the tailnet during the setup, and answers.
+  tailnet; echo "d0 $OLD" > "$g/comes-in"; echo "d1 $TS" > "$g/joins"
   server 4711; server 1000 marker; answers 4711 $PUBLIC; answers 1000 $OLD; echo 20 > "$g/at/$PUBLIC.shut"
   echo 30 > "$g/at/$TS.shut"; rerun "$w"
   check "$what, a new server: set up over its public address" ran root@$PUBLIC
   check "$what, a new server: the later steps go over its own Tailscale address" [ "$(done_at "$w" $TS $TS && nothing_else_at $OLD && echo yes)" = yes ]
   check "$what, a new server: reports its own device, not the earlier one" [ "$(grep -o "Device registered.*" <<<"$out")" = "Device registered in Tailscale: d1" ]
   check "$what, a new server: ends with the firewall on, and no word about it" walled
-  rm "${g:?}/joins" "${g:?}/server/4711/marker" "${g:?}/at/$TS" "${g:?}/server/4711/ts" "${g:?}/server/4711/ufw" "${g:?}/server/4711/steps/"*; echo "d0 $OLD" > "$g/devices"; rm -f "$g/envs/fake/kubeconfig.yaml" "$g/agent"; : > "$g/calls"; rerun "$w"
+  rm "${g:?}/joins" "${g:?}/server/4711/marker" "${g:?}/at/$TS" "${g:?}/server/4711/ts" "${g:?}/server/4711/ufw" "${g:?}/server/4711/steps/"*; : > "$g/devices"; echo "d0 $OLD" > "$g/comes-in"; rm -f "$g/envs/fake/kubeconfig.yaml" "$g/agent"; : > "$g/calls"; rerun "$w"
   check "$what, a new server that did not join the tailnet: goes on over its public address, not on the earlier server" [ "$(ran root@$PUBLIC && done_at "$w" $PUBLIC fake.example.com && nothing_else_at $OLD && echo yes)" = yes ]
   check "$what, a new server that did not join the tailnet: no device is reported as its own" lacks "$out" "Device registered"
   check "$what, a new server that did not join the tailnet: the last lines say that the firewall is off" warned "NOT FINISHED: the firewall (UFW) of fake.example.com is OFF."
@@ -1202,6 +1242,11 @@ reruns() { # <worker mode>
   unfinished "d0 $OLD"; rerun "$w"
   check "$what, unfinished, its device was deleted and it is logged out: logs in anew, though step 11 is marked" [ "$(called minted && called "deleted d0" && done_at "$w" $NEW $NEW && open && echo yes)" = yes ]
   lost_login "$what" "rerun $w"
+  namesakes "$what, unfinished" "rerun $w"
+  unguarded "$what" "rerun $w"
+  unfinished; : > "$g/server/4711/locks-after"; echo "3 nodeport-guard-check" > "$g/dies-at"; rerun "$w"
+  check "$what, admin cannot log in after the postinstall, and the run is broken off while it asks why: NOT CHECKED" \
+    [ "$(called SIGNAL && contains "$out" "admin SSH not available" && stops "NOT CHECKED" && notice_ends && echo yes)" = yes ]
   configs "$what" "rerun $w" "$w"
   later_failure "$what" "rerun $w" "$w"
   if $w; then
@@ -1231,6 +1276,44 @@ reruns() { # <worker mode>
   tailnet "d1 $TS"; server 4711 marker; answers 4711 $TS; rm "$g/server/4711/ufw"; rerun "$w"
   check "$what, finished in an earlier run with the firewall off: the last lines say so" warned "NOT FINISHED: the firewall (UFW) of fake.example.com is OFF."
 }
+# Another device has the name of a server that is not logged in. The callers define unfinished() and the addresses.
+there() { grep -q "^$1 " "$g/devices" && ! called "deleted $1"; } # <device>: still in the tailnet, and no attempt to delete it
+slept() { awk '{ n += $1 } END { print n + 0 }' "$g/slept" 2>/dev/null || echo 0; }
+refused() { [[ "$rc" == 1 ]] && stops "$1" && contains "$out" "The postinstall did not start" && left_alone && [[ ! -e "$g/server/4711/postinstall.sh" && "$out" == *"run the provisioner again, without --wipe and --confirm-server-name"* ]]; }
+namesakes() { # <what> <command that runs the provisioner>
+  local what="$1, its name is taken" run="$2" taken="connected device with the name fake.example.com already"
+  unfinished "d3 100.64.0.8" "d0 $OLD"; server 1000 marker; answers 1000 $OLD; $run
+  check "$what by a running server: stops, both devices are still there, and the server is as it was" [ "$(refused "$taken" && there d0 && there d3 && echo yes)" = yes ]
+  check "$what by a running server: names that one only, and says what to do in both cases" \
+    [ "$([[ "$out" == *"d0 (fd7a::1, $OLD)"*"sudo tailscale set --hostname=<another name>"*"another HOSTNAME in its env.properties"*"remove the device in the"*"Tailscale admin console"* ]] && lacks "$out" "d3 (" && echo yes)" = yes ]
+  check "$what by a running server: asked for about 2 minutes" [ "$([[ "$(slept)" -ge 100 && "$(slept)" -le 150 ]] && echo yes)" = yes ]
+  echo "d0 $OLD other.example.com" > "$g/devices"; $run
+  check "$what, the running server gets another name: the next run sets this one up, and that one stays" [ "$(called minted && there d0 && ran root@$PUBLIC && nothing_else_at $OLD && [[ "$rc" == 0 ]] && echo yes)" = yes ]
+  unfinished "d0 $OLD"; echo "d0 true" > "$g/state"; $run
+  check "$what, its server does not answer but is connected: stops" [ "$(refused "$taken" && there d0 && echo yes)" = yes ]
+  : > "$g/devices"; $run
+  check "$what, that device is removed by hand: the next run goes on" [ "$(called minted && ran root@$PUBLIC && [[ "$rc" == 0 ]] && echo yes)" = yes ]
+  unfinished "d0 $OLD"; echo "d0 true" > "$g/state"; echo 5 > "$g/lingers"; $run
+  check "$what by a server that was wiped just now: waits until it is not connected, then deletes it" [ "$(called "deleted d0" && called minted && ran root@$PUBLIC && [[ "$rc" == 0 && "$(slept)" -ge 30 ]] && echo yes)" = yes ]
+  unfinished "d0 $OLD"; server 1000 marker; answers 1000 $OLD; : > "$g/no-list"; $run
+  check "$what, but the devices cannot be listed: stops, says so" [ "$(refused "The list of tailnet devices cannot be read" && there d0 && echo yes)" = yes ]
+  unfinished "d0 $OLD"; : > "$g/keeps-devices"; $run
+  check "$what by a server that is gone, whose device cannot be deleted: stops, names it" \
+    [ "$([[ "$rc" == 1 && "$out" == *"d0 (fd7a::1, $OLD)"*"Remove the device in the Tailscale"*"admin console"* ]] && stops "could not be deleted" && ! called minted && [[ ! -e "$g/server/4711/postinstall.sh" ]] && echo yes)" = yes ]
+}
+# The firewall is off, and the run ends at, or before, the check of the postinstall and the NodePort guard.
+unguarded() { # <what> <command that runs the provisioner>
+  local what="$1, the firewall is off" run="$2"
+  unfinished; : > "$g/server/4711/unguarded"; $run
+  check "$what, then the guard does not hold: fails, and the last lines say once that the firewall is off" fails_open "The NodePort guard does not hold"
+  : > "$g/calls"; $run
+  check "$what, then the guard does not hold, rerun: the same" fails_open "The NodePort guard does not hold"
+  unfinished; : > "$g/dies-waiting"; $run
+  check "$what, the run is broken off while it waits for the reboot: the last lines say so" [ "$(called SIGNAL && [[ "$rc" != 0 ]] && notice_ends && contains "$out" "[warn] NOT FINISHED" && echo yes)" = yes ]
+  unfinished; : > "$g/server/4711/cuts-off"; $run
+  check "$what, the postinstall turns out to be incomplete after the wait: says so, and does not advise to switch it on by hand" \
+    [ "$(fails_open "The postinstall did not complete" && contains "$out" "Do not switch it on by hand now" && lacks "$out" "ufw --force enable" && echo yes)" = yes ]
+}
 # The server lost its login after step 11, and logs in anew: nobody has tried that login, so UFW stays off. When that run
 # breaks off, a later run that can log in over Tailscale switches it on; after a run that completed, the operator does.
 # The callers define unfinished().
@@ -1255,10 +1338,10 @@ lost_login() { # <what> <command that runs the provisioner>
   unfinished "d0 $OLD"; touch "$g/server/4711/ufw" "$g/server/4711/ufw-open"; $run
   check "$what, the firewall is on already: it stays on" [ "$(called minted && walled && lacks "$out" "NOT enabling UFW" && echo yes)" = yes ]
 }
-# The server says it is logged in, but its device is gone: the logout that the message advises lets the next run delete
-# every device with its name.
+# The server says it is logged in, but its device is gone: after the logout that the message advises, the next run deletes
+# the devices with its name that are not connected.
 deleted_device() { # <what> <command that runs the provisioner>
-  local what="$1, its device was deleted" run="$2" next="first deletes every other tailnet device named fake.example.com"
+  local what="$1, its device was deleted" run="$2" next="first deletes the other tailnet devices named fake.example.com that are not connected, and stops while one is"
   unfinished "d0 $OLD" "d3 100.64.0.8"; echo "$TS" > "$g/server/4711/ts"; $run
   check "$what, others have its name: they are listed, with what to do first when one is alive" \
     [ "$(stops "$next" && [[ "$out" == *"d0 (fd7a::1, $OLD)"*"d3 (fd7a::1, 100.64.0.8)"*"server that is alive"*"on that server: sudo tailscale set --hostname="* ]] && left_alone && echo yes)" = yes ]
@@ -1313,11 +1396,11 @@ bm_rerun() { # <worker mode>; PHASE=--run-followup or --run-installimage: with t
   # shellcheck disable=SC2034  # read by the text that is sourced
   out="$(G="$g" WORKER="$1" PHASE="${PHASE:-}" NO_DNS="${NO_DNS:-}" bash -euo pipefail -c '
     source "$1"; source "$2"; source "$3"; source "$4"; STEPS="$5"; gen_postinstall() { cat "$STEPS"; }
-    sleep() { :; }; dbg() { :; }; info() { :; }; ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
+    sleep() { echo "$1" >> "$G/slept"; }; dbg() { :; }; ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
     with_deadline() { shift; "$@"; }; kubectl() { :; }; ssh-keygen() { :; }; show_system_info() { :; }; tailscale::configure_device() { :; }
     host() { [[ -z "$NO_DNS" ]]; }; getent() { host; }; dig() { :; }; ping() { :; }
     sudo() { [[ "$1" != tee ]] || cat > /dev/null; echo "here: sudo $*" >> "$G/calls"; }
-    HOSTNAME=fake.example.com EXTERNAL_IP=192.0.2.10 TAILSCALE_TAG=tag:env-fake ENV_NAME=fake
+    HOSTNAME=fake.example.com EXTERNAL_IP=192.0.2.10 TAILSCALE_TAG="${TAG-tag:env-fake}" ENV_NAME=fake
     DEFAULT_RUN_ALL=true RUN_INSTALLIMAGE=true RUN_FOLLOWUP=true
     case "$PHASE" in
       --run-followup) DEFAULT_RUN_ALL=false RUN_INSTALLIMAGE=false ;;
@@ -1355,11 +1438,13 @@ bm_reruns() { # <worker mode>
   check "$what, unfinished, another server answers on its address: the firewall stays off" [ "$(bm_done fake.example.com && open && echo yes)" = yes ]
   unfinished "d1 $TS"; echo $TS > "$g/server/4711/ts"; touch "$g/server/4711/ufw" "$g/server/4711/ufw-open"; bm_rerun "$w"
   check "$what, unfinished, no login over Tailscale from here, the firewall is on already: it stays on" [ "$(walled && lacks "$out" "NOT enabling UFW" && echo yes)" = yes ]
-  unfinished "d0 $OLD"; bm_rerun "$w"
+  unfinished "d0 $OLD"; bm_rerun "$w"; cp "$g/server/4711/postinstall.sh" "$WORK/postinstall-$PART"
   check "$what, unfinished, only an earlier server's device has the name: the server logs in anew" [ "$(bm_done $NEW && open && called "deleted d0" && called minted && echo yes)" = yes ]
   unfinished; bm_rerun "$w"
   check "$what, unfinished, no device: the server logs in anew, though step 11 is marked" [ "$(bm_done $NEW && open && called minted && echo yes)" = yes ]
+  check "$what, unfinished, only an earlier server's device has the name: its address is not in the setup" bash -c '[[ -s "$1" ]] && ! grep -qF "$2" "$1"' _ "$WORK/postinstall-$PART" "$OLD"
   lost_login "$what" "bm_rerun $w"
+  unguarded "$what" "bm_rerun $w"
   unfinished "d0 $OLD"; echo $TS > "$g/server/4711/ts"; bm_rerun "$w"
   check "$what, unfinished, its device was deleted and it still says it is logged in: stops, says what to do, touches nothing" [ "$(stops "sudo tailscale logout" && left_alone && echo yes)" = yes ]
   deleted_device "$what" "bm_rerun $w"
@@ -1389,11 +1474,18 @@ bm_namesakes() { # <worker mode>: another server that is alive and finished has 
   for PHASE in "" --run-followup --run-installimage; do
     what="bare metal, worker $w, ${PHASE:-automatic}"
     unfinished "d0 $OLD"; namesake; bm_rerun "$w"
-    check "$what, unfinished, a finished server has its name: the intended one gets its postinstall" [ "$(ran root@$PUBLIC && reached $NEW && open && echo yes)" = yes ]
-    check "$what, unfinished, a finished server has its name: that one is not asked" [ "$([[ ! -e "$g/at/$OLD.shut" ]] && not_asked && echo yes)" = yes ]
-    unfinished "d0 $OLD"; namesake; : > "$g/keeps-devices"; rm "$g/joins"; bm_rerun "$w"
-    check "$what, the same, no new login: goes on over the public address, not on the other server" \
-      [ "$(ran root@$PUBLIC && reached $PUBLIC && open && not_asked && contains "$out" "was there before this server logged in" && echo yes)" = yes ]
+    check "$what, unfinished, a finished server has its name: stops, that one keeps its device and is not asked" [ "$(refused "connected device with the name" && there d0 && not_asked && echo yes)" = yes ]
+    sed -i.old 's/$/ other.example.com/' "$g/devices"; bm_rerun "$w"
+    check "$what, the same, once that server has another name: the intended one gets its postinstall, the other is not asked" \
+      [ "$(ran root@$PUBLIC && reached $NEW && open && there d0 && not_asked && echo yes)" = yes ]
+    namesakes "$what, unfinished" "bm_rerun $w"
+    # The API is out of order until the postinstall runs: the list and the key. Without a tag a missing key is no error.
+    unfinished "d0 $OLD"; namesake; rm "$g/joins"; echo until-setup | tee "$g/no-list" > "$g/no-key"; TAG="" bm_rerun "$w"
+    check "$what, the API does not answer, and another server has the name: stops, the other server is not asked" \
+      [ "$(refused "The list of tailnet devices cannot be read" && there d0 && not_asked && echo yes)" = yes ]
+    unfinished "d0 $OLD"; namesake; rm "$g/joins"; echo until-setup | tee "$g/no-token" > "$g/no-key"; TAG="" bm_rerun "$w"
+    check "$what, no API token until the postinstall, and another server has the name: goes on over the public address, the other is not asked" \
+      [ "$(ran root@$PUBLIC && reached $PUBLIC && open && there d0 && not_asked && echo yes)" = yes ]
     tailnet "d0 $OLD"; server 4711 marker; rm "$g/server/4711/ufw"; answers 4711 $PUBLIC; answers 4711 $TS; namesake; bm_rerun "$w"
     check "$what, finished with the firewall off, a finished server has its name: goes on at its own Tailscale address" [ "$(reached $TS && left_alone && not_asked && open && echo yes)" = yes ]
     rm "${g:?}/at/$TS"; : > "$g/calls"; [[ -n "$PHASE" ]] || echo 2 > "$g/at/$OLD.shut"; bm_rerun "$w"
@@ -1403,7 +1495,9 @@ bm_namesakes() { # <worker mode>: another server that is alive and finished has 
   done
   PHASE=--run-installimage what="bare metal, worker $w, installimage"
   tailnet "d0 $OLD"; echo "d2 $NEW" > "$g/joins"; server 4711; : > "$g/server/4711/rescue"; answers 4711 $PUBLIC; answers 4711 fake.example.com; namesake; bm_rerun "$w"
-  check "$what, a finished server has its name: the fresh system gets its postinstall" [ "$([[ ! -e "$g/server/4711/rescue" ]] && ran root@$PUBLIC && reached $NEW && walled && not_asked && echo yes)" = yes ]
+  check "$what, a finished server has its name: stops after the installation, that one keeps its device" [ "$([[ ! -e "$g/server/4711/rescue" ]] && refused "connected device with the name" && there d0 && not_asked && echo yes)" = yes ]
+  sed -i.old 's/$/ other.example.com/' "$g/devices"; PHASE="" bm_rerun "$w"
+  check "$what, once that server has another name: the run that the message advises gives the fresh system its postinstall" [ "$([[ ! -e "$g/server/4711/rescue" ]] && ran root@$PUBLIC && reached $NEW && walled && not_asked && echo yes)" = yes ]
   tailnet "d0 $OLD"; server 4711; : > "$g/server/4711/rescue"; : > "$g/server/4711/locks"; answers 4711 $PUBLIC; answers 4711 fake.example.com; namesake; bm_rerun "$w"
   check "$what, a finished server has its name, the fresh system lets nobody in: stops, and does not ask that one" [ "$(stops "Cannot SSH as admin@fake.example.com" && not_asked && echo yes)" = yes ]
 }
@@ -1414,12 +1508,37 @@ bm_lookup() { # a server is looked up by its name only while one device has it
   tailnet "d0 100.64.0.9" "d1 100.64.0.1"; look
   check "bare metal, two devices have the name: neither is taken, both are named" [ "$(contains "$out" "(100.64.0.9, 100.64.0.1): none is taken" && contains "$out" "none:" && [[ "$out" == *$'\n'"found:" ]] && echo yes)" = yes ]
 }
+free_name() { # provision::tailscale_free_name alone: what the tailnet can answer
+  local OLD=100.64.0.9 state list
+  free() { rc=0; : > "$g/calls"; rm -f "$g/slept"; out="$(G="$g" bash -euo pipefail -c 'source "$1"; source "$2"; source "$3"; ok() { :; }; info() { :; }; warn() { echo "WARN $*"; }
+    sleep() { echo "$1" >> "$G/slept"; }
+    provision::tailscale_free_name fake.example.com || exit 1; echo "free:$PROVISION_TAILSCALE_NAME_FREE"' _ "$REPO/tools/provision-common.sh" "$WORK/bm-functions.sh" "$WORK/tailnet-api.sh" 2>&1)" || rc=$?; }
+  held() { [[ "$rc" == 1 ]] && contains "$out" "$1" && ! grep -q "^deleted" "$g/calls"; }
+  tailnet "d0 $OLD" "d3 100.64.0.8" "d4 100.64.0.7 other.example.com"; free
+  check "a name to make free, two devices not connected: both are deleted, the one with another name is not, and nothing waits" \
+    [ "$([[ "$out" == *"free:true" && "$(slept)" == 0 && "$(grep -c "^api GET" "$g/calls")" == 1 && "$(grep "^deleted" "$g/calls" | tr '\n' ' ')" == "deleted d0 deleted d3 " ]] && echo yes)" = yes ]
+  tailnet "d4 100.64.0.7 other.example.com"; echo "d4 true" > "$g/state"; free
+  check "a name to make free, no device has it: nothing is deleted, nothing waits" [ "$([[ "$out" == "free:true" && "$(slept)" == 0 ]] && ! grep -q "^deleted" "$g/calls" && echo yes)" = yes ]
+  for state in true missing null '"false"' 0; do
+    tailnet "d3 100.64.0.8" "d0 $OLD"; echo "d0 $state" > "$g/state"; free
+    check "a name to make free, connectedToControl is $state: nothing is deleted, after 2 minutes" [ "$(held "d0 (fd7a::1, $OLD)" && [[ "$(slept)" == 120 ]] && echo yes)" = yes ]
+  done
+  for list in "" "no JSON" "{}" "[]" '{"devices":null}' '{"devices":{}}' '{"devices":["d0"]}' '{"message":"no access"}' \
+    '{"devices":[{"hostname":"fake.example.com","connectedToControl":false}]}'; do
+    tailnet "d0 $OLD"; printf '%s' "$list" > "$g/list"; free
+    check "a name to make free, the answer is '$list': not taken for an empty list" [ "$(held "The list of tailnet devices cannot be read" && echo yes)" = yes ]
+  done
+  tailnet "d0 $OLD"; echo 2 > "$g/no-list"; free
+  check "a name to make free, the list cannot be read twice, then it can: goes on" [ "$([[ "$out" == *"free:true" ]] && called "deleted d0" && echo yes)" = yes ]
+  tailnet "d0 $OLD"; : > "$g/no-token"; free
+  check "a name to make free, no API token: goes on without a question, and the name does not count as free" [ "$rc:$out:$(cat "$g/calls")" = "0:free:false:" ]
+}
 # provision::notice_at_exit alone: how a script can end.
 endings() {
   local how want what
   mkdir -p "$WORK/quick"; printf '#!/bin/sh\n[ "$1" != 30 ] || exec /bin/sleep 1\nexec /bin/sleep "$1"\n' > "$WORK/quick/sleep"; chmod +x "$WORK/quick/sleep"
   ending() { # <text of the script after the notice was asked for> [text before it] [what the server answers]
-    rc=0; out="$(PATH="$WORK/quick:$PATH" perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' bash -euo pipefail -c "source \"\$1\"; far() { ${3:-echo Status: inactive}; }
+    rc=0; out="$(PATH="$WORK/quick:$PATH" perl -e 'setpgrp(0, 0); $SIG{INT} = "DEFAULT"; exec @ARGV' bash -euo pipefail -c "source \"\$1\"; far() { ${3:-echo Status: inactive}; }
       ${2:-}
       provision::notice_at_exit fake.example.com '' false far admin@192.0.2.10
       $1" _ "$REPO/tools/provision-common.sh" 2>&1)" || rc=$?
@@ -1435,13 +1554,27 @@ endings() {
 3|(exit 3); echo WENT-ON|set -e
 0|if (exit 4); then :; fi; x="$(echo; exit 0)"|subshells that end before it
 130|kill -INT $$; echo WENT-ON|Ctrl-C
+7|provision::notice_at_exit fake.example.com '' true far admin@192.0.2.11; exit 7|asked for twice
 ENDINGS
   ending "exit 7" "trap 'echo EARLIER \$?' EXIT"; check "the notice at the end: the EXIT trap from before sees the exit status" contains "$out" "EARLIER 7"
   ending "exit 7" "" "echo Status: active"; check "the notice at the end, the firewall is on: no word, exit status 7" [ "$rc:$out" = "7:" ]
+  ending "exit 7" "" "echo Status: active; return 255"
+  check "the notice at the end, 'active' from a login that ended with an error: NOT CHECKED" [ "$(notice_ends && contains "$out" "NOT CHECKED" && echo "$rc")" = 7 ]
+  ending "exit 7" "" "echo Status: inactive; return 255"
+  check "the notice at the end, 'inactive' from a login that ended with an error: NOT FINISHED" [ "$(notice_ends && contains "$out" "NOT FINISHED" && echo "$rc")" = 7 ]
+  ending "provision::notice_at_exit fake.example.com '' false far admin@192.0.2.11; exit 7" "" '[[ "$1" != admin@192.0.2.11 ]] || echo Status: active'
+  check "the notice at the end, asked for twice: the later address is asked" [ "$rc:$out" = "7:" ]
+  for how in "exit 7" "kill -INT \$\$; echo WENT-ON"; do
+    # Ctrl-C goes to every process of the group; here the script has one of its own.
+    ending "echo GROUP \$\$; $how" "" "kill -INT 0; /bin/sleep 0.3; echo Status: inactive"
+    what="$(pgrep -g "$(sed -n 's/^GROUP //p' <<<"$out")" || true)"
+    check "the notice at the end, Ctrl-C while it asks ($how): it comes all the same, and no process is left" \
+      [ "$(notice_ends && contains "$out" "NOT FINISHED" && [[ -z "$what" ]] && echo "$rc")" = "$([[ "$how" == exit* ]] && echo 7 || echo 130)" ]
+  done
   SECONDS=0; ending "exit 7" "" "exec /bin/sleep 20"
   check "the notice at the end, the server never answers: NOT CHECKED, and it does not wait for it" [ "$(notice_ends && contains "$out" "NOT CHECKED" && [[ $SECONDS -lt 15 ]] && echo "$rc")" = 7 ]
 }
-parts states "reports bm" "reports cloud" "reports tenant" rest kubeconfigs "reruns false" "reruns true" "bm_reruns false" "bm_reruns true" "bm_namesakes false" "bm_namesakes true" bm_lookup endings
+parts states "reports bm" "reports cloud" "reports tenant" rest kubeconfigs "reruns false" "reruns true" "bm_reruns false" "bm_reruns true" "bm_namesakes false" "bm_namesakes true" bm_lookup free_name endings
 
 # Bare metal: SSH answers, but nobody can log in. That says nothing about the server.
 awk '/^    if \[\[ -z "\$\{ACTIVE_SSH_PORT\}" \]\]; then$/ { held = $0; next }

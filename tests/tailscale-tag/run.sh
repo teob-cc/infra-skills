@@ -441,13 +441,16 @@ mainblock() { # <script> -> its auth-key and substitution block, as it stands in
   [[ "$1" == *baremetal* ]] && start='# Create Tailscale auth key via API for this host'
   awk -v s="$start" 'index($0, s) { on = 1 } on { print } on && $0 == "    provision::xtrace_restore" { exit }' "$REPO/tools/$1"
 }
+# The server's earlier device (1) is not connected; for a running one the field is missing, as in the fixture itself.
+GONE="$WORK/gone.json"; jq '.devices |= map(if .id == "1" then .connectedToControl = false else . end)' "$HERE/devices/all-tagged.json" > "$GONE"
 serverkey() { # <script> <tag> <mint: ok|deny> <xtrace: true|false> [notoken] -> rc in $rc, output in $WORK/sk.out
   local script="$1"
   rm -f "$WORK"/sk.log*
   rc=0
-  BLOCK="$(mainblock "$script")" STUB_LOG="$WORK/sk.log" STUB_MINT="$3" STUB_DEVICES="$HERE/devices/all-tagged.json" bash -c '
+  BLOCK="$(mainblock "$script")" STUB_LOG="$WORK/sk.log" STUB_MINT="$3" STUB_DEVICES="${DEVICES:-$GONE}" bash -c '
     set -euo pipefail
     source "$1/tools/provision-common.sh"
+    sleep(){ :; }
     info(){ echo "info $*" >&2; }; ok(){ echo "ok $*" >&2; }; warn(){ echo "warn $*" >&2; }
     err(){ echo "err $*" >&2; }; dbg(){ :; }; plan(){ echo "plan $*" >&2; }
     DEBUG=false; DRY_RUN=false; TS_LAST_HTTP=""; TS_LAST_BODY=""; TS_API_TOKEN=""
@@ -468,8 +471,8 @@ serverkey() { # <script> <tag> <mint: ok|deny> <xtrace: true|false> [notoken] ->
     echo "continued: ${POSTINSTALL_CONTENT//$STUB_AUTHKEY/<the-auth-key>}"' _ "$REPO" "$2" "$4" "${5:-}" \
     < <(fns "$REPO/tools/$script" tailscale::read_api_token__impl tailscale::read_api_token \
           tailscale::create_authkey__impl tailscale::create_authkey tailscale::server_authkey \
-          tailscale::api__impl tailscale::api tailscale::delete_device tailscale::cleanup_stale_devices
-        if [[ "$script" == *cloud* ]]; then fns "$REPO/tools/$script" '?tailscale::cleanup_stale_devices__impl' tailscale::devices; fi) >"$WORK/sk.out" 2>&1 || rc=$?
+          tailscale::api__impl tailscale::api tailscale::delete_device
+        if [[ "$script" == *cloud* ]]; then fns "$REPO/tools/$script" tailscale::devices; fi) >"$WORK/sk.out" 2>&1 || rc=$?
 }
 for script in provision-hetzner-baremetal.sh provision-hetzner-cloud.sh; do
   check "$script: the block is found (sanity)" bash -c '[[ "$1" == *server_authkey* && "$1" == *xtrace_restore* ]]' _ "$(mainblock "$script")"
@@ -485,9 +488,13 @@ for script in provision-hetzner-baremetal.sh provision-hetzner-cloud.sh; do
   check "$script: tagged, minted: goes on with the key and the tag" grep -q "^continued: authkey=<the-auth-key> tag=tag:env-fake$" "$WORK/sk.out"
   serverkey "$script" tag:env-fake ok true
   check "$script: tagged, minted, set -x: the trace is on (sanity)" grep -q '^+' "$WORK/sk.out"
-  check "$script: tagged, minted, set -x: the real cleanup_stale_devices ran (sanity)" grep -q "DELETE https://api.tailscale.com/api/v2/device/1" "$WORK/sk.log.writes"
+  check "$script: tagged, minted, set -x: the real cleanup ran, the earlier device is deleted (sanity)" grep -q "DELETE https://api.tailscale.com/api/v2/device/1" "$WORK/sk.log.writes"
   check "$script: tagged, minted, set -x: no API key or auth key in the output" no_secret_in "$WORK/sk.out"
   check "$script: xtrace is back on after the block" grep -q '^+ set +x' "$WORK/sk.out"
+  DEVICES="$HERE/devices/all-tagged.json" serverkey "$script" tag:env-fake ok true
+  check "$script: a device with the server's name may be a running server: stops (rc $rc), names it, writes nothing to the API" \
+    bash -c '[ "$2" = 1 ] && grep -qF "  1 (100.100.0.1, fd7a::1)" "$1" && ! grep -q "^continued" "$1" && ! grep -q "^\(DELETE\|POST\) " "$3" 2>/dev/null' _ "$WORK/sk.out" "$rc" "$WORK/sk.log.writes"
+  check "$script: a device with the server's name may be a running server, set -x: no API key in the output" no_secret_in "$WORK/sk.out"
 done
 serverkey provision-hetzner-cloud.sh tag:env-fake ok false notoken
 check "provision-hetzner-cloud.sh: tagged, no API key readable: stops (rc $rc)" \
