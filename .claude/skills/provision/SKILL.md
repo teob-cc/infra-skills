@@ -311,8 +311,9 @@ not start the postinstall. It names each such device (id and addresses). Then:
 - Then run the provisioner again, without `--wipe` and `--confirm-server-name`.
 
 The run stops in the same way when the list of devices cannot be read, or when a device of an earlier server cannot be
-deleted. Without a readable Tailscale API token it can neither list nor delete devices: it goes on, and takes no device
-with that name for this server.
+deleted. Without a readable Tailscale API token a bare-metal run stops before it starts, and so does the setup of a cloud
+server with a `TAILSCALE_TAG`. Only a cloud setup without a tag, or one with `--skip-tailscale`, goes on without the
+token: it neither lists nor deletes devices, and takes no device with that name for this server.
 
 Tests: `tests/host-hardening/run.sh` (no server needed) and `tests/host-hardening/live.sh` (the guard with a real nft and
 systemd, in a Docker container without network).
@@ -326,12 +327,16 @@ UFW lets SSH in only over Tailscale and the private network, so the postinstall 
 the tailnet, on one that was in it before the run when your computer cannot log in there, and on one that had lost its
 login and was logged in anew. The server remembers such a new login: the postinstall switches the firewall on only in a
 later run of the provisioner that could log in over Tailscale, not when you start `/root/postinstall.sh` by hand. No run
-switches it on once the postinstall has completed: do that by hand, with the steps below. From then on every run ends with
-"NOT FINISHED: the firewall (UFW) ... is OFF", also with `--skip-tailscale`, when a step after the postinstall fails, when
-the check of the NodePort guard does, and after Ctrl-C (or with "NOT CHECKED: ..." when the server does not answer, or its
-answer ends with an error). A run whose postinstall stopped on the way says that instead, and does not advise to switch
-the firewall on: the rules that let you in may be missing, and the run that finishes the postinstall decides. Until it
-is on, SSH, the Kubernetes API and whatever else listens on the host can be reached from the Internet:
+switches it on once the postinstall has completed: do that by hand, with the steps below.
+
+While it is off, a run ends with "NOT FINISHED: the firewall (UFW) ... is OFF" from the moment that it starts the
+postinstall, or finds that an earlier run completed it: also with `--skip-tailscale`, when a later step or the check of
+the NodePort guard fails, and after Ctrl-C. It ends with "NOT CHECKED: ..." when `admin` cannot log in (on a new server
+that user does not exist yet), the server does not answer, or its answer ends with an error. A run that did not see that
+the postinstall is complete says "Do not switch it on by hand now": the rules that let you in may be missing. Run the
+provisioner again first, without `--wipe` and `--confirm-server-name`; after Ctrl-C the postinstall can still be running
+on the server, so give it some minutes. Until the firewall is on, SSH, the Kubernetes API and whatever else listens on
+the host can be reached from the Internet. Once the postinstall is complete:
 
 1. Log the server in with the `tailscale up` command from the message.
 2. From your computer, check the login over Tailscale: `ssh admin@<Tailscale address>`. Do not go on without it.

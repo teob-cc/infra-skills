@@ -3706,19 +3706,18 @@ if $PROVISION_SERVER; then
     provision::xtrace_restore
 
     # Upload and execute
+    # From here on the run ends with the firewall notice, also after Ctrl-C and when the postinstall stops on the way. The
+    # address may change below.
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${PROVISION_TAILSCALE_LOGIN:-${EXTERNAL_IP}}"
     info "Uploading and running postinstall script..."
     ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "cat >/root/postinstall.sh && chmod +x /root/postinstall.sh" <<< "$POSTINSTALL_CONTENT"
     # No final marker: it stopped on the way, and there is no reboot to wait for. Anything else is judged after it.
-    # No firewall notice in that case: the next run goes on with the postinstall, which decides about the firewall.
     if ! ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" "export TERM=xterm; /bin/bash /root/postinstall.sh"; then
-      POSTINSTALL_STATE=$(provision::postinstall_state "${EXTERNAL_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}")
-      if [[ "$POSTINSTALL_STATE" == incomplete ]]; then
+      PROVISION_POSTINSTALL_STATE=$(provision::postinstall_state "${EXTERNAL_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}")
+      if [[ "$PROVISION_POSTINSTALL_STATE" == incomplete ]]; then
         provision::require_postinstall "${EXTERNAL_IP}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
       fi
     fi
-
-    # The address may change below; this one is for a run that ends before that.
-    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${PROVISION_TAILSCALE_LOGIN:-${EXTERNAL_IP}}"
 
     # Wait for reboot
     info "Waiting for system to reboot after postinstall..."
@@ -3734,6 +3733,11 @@ if $PROVISION_SERVER; then
       TAILSCALE_IP="$PROVISION_TAILSCALE_LOGIN"
       SSH_HOST="$PROVISION_TAILSCALE_LOGIN"
     fi
+  else
+    # Finished in an earlier run: from here on the run ends with the firewall notice, also after Ctrl-C. The address may
+    # change below.
+    PROVISION_POSTINSTALL_STATE=complete
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
   fi
 
   # After reboot, detect Tailscale IP
@@ -3752,8 +3756,7 @@ if $PROVISION_SERVER; then
     [[ -n "$TAILSCALE_IP" ]] || warn "No Tailscale device named ${HOSTNAME} answers as this server; going on with ${SSH_HOST}"
   fi
 
-  # The address is final. From here on every end of the run has the firewall notice, also when admin cannot log in or
-  # the check of the postinstall and the NodePort guard fails.
+  # The address is final.
   provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
 
   # Wait for admin SSH

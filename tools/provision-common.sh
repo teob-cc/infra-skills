@@ -3011,7 +3011,7 @@ provision::postinstall_state() {
 # holds. Every path of the provisioners passes here before it counts a server as provisioned, also when the
 # postinstall ran in an earlier run; so a finished server that does not answer over SSH now fails the run too.
 # A server from before the guard gets a warning only: nothing on it changed.
-# Sets PROVISION_POSTINSTALL_STATE to the answer, for provision::firewall_notice.
+# Sets PROVISION_POSTINSTALL_STATE to the answer, for provision::firewall_notice. No answer changes nothing that is known.
 # Usage: provision::require_postinstall <host> <ssh command and options...>
 provision::require_postinstall() {
   local host="$1" state tries=0 pause; shift
@@ -3031,7 +3031,7 @@ provision::require_postinstall() {
     esac
     sleep "$pause"
   done
-  PROVISION_POSTINSTALL_STATE="$state"
+  [[ "$state" == unknown && -n "${PROVISION_POSTINSTALL_STATE:-}" ]] || PROVISION_POSTINSTALL_STATE="$state"
   case "$state" in
     complete) return 0 ;;
     older)
@@ -3085,7 +3085,7 @@ provision::tailscale_state() {
 # Usage: provision::tailscale_free_name <hostname>
 # shellcheck disable=SC2034  # PROVISION_TAILSCALE_NAME_FREE is read by the caller
 provision::tailscale_free_name() {
-  local hostname="$1" tailnet devices same running="" id addresses line kept="" asked=0 unread=0
+  local hostname="$1" tailnet devices list running="" gone="" connected line kept="" asked=0 unread=0
   local again="run the provisioner again, without --wipe and --confirm-server-name."
   PROVISION_TAILSCALE_NAME_FREE=false
   tailscale::read_api_token 2>/dev/null || return 0
@@ -3094,33 +3094,42 @@ provision::tailscale_free_name() {
   while :; do
     asked=$((asked + 1))
     devices="$(tailscale::api GET "/tailnet/${tailnet}/devices" 2>/dev/null)" || devices=""
-    # The devices with this name; nothing when the answer is not a list of devices.
-    same="$(jq -c --arg h "$hostname" 'if (.devices | type) == "array" and all(.devices[]; type == "object")
-        then [.devices[] | select(.hostname == $h)] else error("no list") end
-      | if all(.[]; .id | type == "string" and length > 0) then . else error("no id") end' 2>/dev/null <<<"$devices")" || same=""
-    if [[ -z "$same" ]]; then
+    # "list", then a line "<true|false: can be connected> <id> (<addresses>)" per device with this name. Nothing when this
+    # is no list of devices, or a record has neither another name nor an id to delete it by. A record with an id and
+    # without a hostname counts as another device: the API does not promise a hostname for devices that are shared in.
+    list="$(jq -r --arg h "$hostname" 'if (.devices | type) == "array" and all(.devices[]; type == "object"
+          and ((.hostname | type == "string" and . != $h) or (.id | type == "string" and test("^[^/\\s]+$"))))
+        then "list", (.devices[] | select(.hostname == $h)
+          | "\(.connectedToControl != false) \(.id) (\([.addresses[]? | strings] | join(", ")))")
+        else error("no list") end' 2>/dev/null <<<"$devices")" || list=""
+    if [[ -z "$list" ]]; then
       unread=$((unread + 1))
       [[ $unread -lt 3 ]] || break
     else
       unread=0
-      running="$(jq -r '.[] | select(.connectedToControl != false)
-        | "\(.id) (\((.addresses // []) | if type == "array" then join(", ") else tostring end))"' <<<"$same")" || running="unknown"
+      running="" gone=""
+      while read -r connected line; do
+        case "$connected" in
+          true) running+="${running:+$'\n'}$line" ;;
+          false) gone+="${gone:+$'\n'}$line" ;;
+        esac
+      done <<<"$list"
       [[ -n "$running" ]] || break
       [[ $asked -lt 13 ]] || break
       [[ $asked -gt 1 ]] || provision::info "A tailnet device named $hostname is connected; asking again for up to 2 minutes, in case its server has just gone."
     fi
     sleep 10
   done
-  if [[ -z "$same" ]]; then
+  if [[ -z "$list" ]]; then
     provision::error "The list of tailnet devices cannot be read, so nobody can tell whether another server that is running has the name $hostname."
-    provision::error "The postinstall did not start: no device was deleted, and nothing was changed on the installed system."
+    provision::error "The postinstall did not start, and no device was deleted."
     provision::error "Check the API token (envs/shared/secrets.plain/tailscale-api-key.txt) and https://status.tailscale.com. Then $again"
     return 1
   fi
   if [[ -n "$running" ]]; then
     provision::error "The tailnet has a connected device with the name $hostname already, and it can be a server that is running:"
     while IFS= read -r line; do provision::error "  $line"; done <<<"$running"
-    provision::error "The postinstall did not start: no device was deleted, and nothing was changed on the installed system."
+    provision::error "The postinstall did not start, and no device was deleted."
     provision::error "When it is a running server, give one of the two another name. The running one, on that server:"
     provision::error "  sudo tailscale set --hostname=<another name>"
     provision::error "Or the new one: another HOSTNAME in its env.properties."
@@ -3128,16 +3137,16 @@ provision::tailscale_free_name() {
     provision::error "Tailscale admin console. Then $again"
     return 1
   fi
-  while IFS=$'\t' read -r id addresses; do
-    [[ -n "$id" ]] || continue
-    tailscale::delete_device "$id" </dev/null || kept+="${kept:+$'\n'}$id ($addresses)"
-  done <<<"$(jq -r '.[] | "\(.id)\t\((.addresses // []) | if type == "array" then join(", ") else tostring end)"' <<<"$same")"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    tailscale::delete_device "${line%% *}" </dev/null || kept+="${kept:+$'\n'}$line"
+  done <<<"$gone"
   if [[ -n "$kept" ]]; then
     # Going on would leave two devices with this name, and later lookups by name would find the old one, or neither.
     provision::error "The tailnet still has a device named $hostname, which an earlier server left and which could not be deleted:"
     while IFS= read -r line; do provision::error "  $line"; done <<<"$kept"
-    provision::error "The postinstall did not start, and nothing was changed on the installed system. Remove the device in the Tailscale"
-    provision::error "admin console, or check that the API token may delete devices. Then $again"
+    provision::error "The postinstall did not start. Remove the device in the Tailscale admin console, or check that the API token may"
+    provision::error "delete devices. Then $again"
     return 1
   fi
   PROVISION_TAILSCALE_NAME_FREE=true
@@ -3228,9 +3237,12 @@ provision::tailscale_login() {
 # the postinstall leaves it off when the server is not in the tailnet, when this computer cannot log in there, or when a
 # rerun logged the server in anew. An answer that takes longer than 30 seconds does not count, nor does "active" from a
 # login that ended with an error.
+# It tells how to switch UFW on by hand only when PROVISION_POSTINSTALL_STATE says that the postinstall is complete
+# (complete, unguarded, older). When it is incomplete, unknown or not asked yet, the rules that let SSH in may be missing.
 # Usage: provision::firewall_notice <hostname> <tailscale tag or ""> <worker mode: true|false> <ssh command, options and admin@host...>
 provision::firewall_notice() {
-  local hostname="$1" tag="$2" worker="$3" out asked late rc=0; shift 3
+  local hostname="$1" tag="$2" worker="$3" out asked late rc=0 complete=false; shift 3
+  case "${PROVISION_POSTINSTALL_STATE:-}" in complete|unguarded|older) complete=true ;; esac
   # A login that waits for a browser must not hold up the end of the run; macOS has no timeout(1).
   out="$({ "$@" 'sudo env LC_ALL=C ufw status' </dev/null & asked=$!
     { trap 'kill $!; exit' TERM; command sleep 30 & wait; kill "$asked"; } >/dev/null & late=$!
@@ -3238,14 +3250,12 @@ provision::firewall_notice() {
   case "$rc $out" in
     "0 "*"Status: active"*) return 0 ;;
     *"Status: inactive"*)
-      if [[ "${PROVISION_POSTINSTALL_STATE:-}" == incomplete ]]; then
-        provision::warn "NOT FINISHED: the firewall (UFW) of $hostname is OFF. SSH, the Kubernetes API and whatever else listens there"
-        provision::warn "can be reached from the Internet. Do not switch it on by hand now: the postinstall did not complete, so the rules"
-        provision::warn "that let you in may be missing. Finish the setup first, as the messages about the postinstall above say. That run"
-        provision::warn "decides about the firewall: see \"Firewall off\" in .claude/skills/provision/SKILL.md."
+      provision::warn "NOT FINISHED: the firewall (UFW) of $hostname is OFF. SSH, the Kubernetes API and whatever else listens there"
+      if ! $complete; then
+        provision::warn "can be reached from the Internet."
+        provision::_finish_first
         return 0
       fi
-      provision::warn "NOT FINISHED: the firewall (UFW) of $hostname is OFF. SSH, the Kubernetes API and whatever else listens there"
       provision::warn "can be reached from the Internet. It stays off until you can log in over Tailscale, because it would lock you out. Next:"
       provision::warn "  1. On the server, unless 'tailscale status' shows that it is logged in:"
       provision::warn "     sudo tailscale up --ssh --hostname $hostname --accept-routes${tag:+ --advertise-tags=$tag}"
@@ -3259,8 +3269,15 @@ provision::firewall_notice() {
       provision::warn "(envs/shared/secrets.plain/tailscale-api-key.txt): see \"Firewall off\" in .claude/skills/provision/SKILL.md." ;;
     *)
       provision::warn "NOT CHECKED: nobody can tell whether the firewall (UFW) of $hostname is on."
+      if ! $complete; then provision::_finish_first; return 0; fi
       provision::warn "Look on the server: sudo ufw status. When it is inactive, see \"Firewall off\" in .claude/skills/provision/SKILL.md." ;;
   esac
+}
+provision::_finish_first() { # the end of the notice while nobody knows that the postinstall is complete
+  provision::warn "Do not switch it on by hand now: this run did not see that the postinstall is complete, so the rules that let you in"
+  provision::warn "may be missing. Fix what the messages above name, if any, then run the provisioner again, without --wipe and"
+  provision::warn "--confirm-server-name. It finishes the postinstall where that is needed, and its last lines say so when the firewall"
+  provision::warn "is still off: see \"Firewall off\" in .claude/skills/provision/SKILL.md."
 }
 
 # From here on the firewall notice is the end of this script, once, however it ends: also when a later step fails, or for

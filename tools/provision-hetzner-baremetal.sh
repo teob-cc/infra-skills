@@ -2873,6 +2873,9 @@ if $RUN_FOLLOWUP; then
   done
   
   if $POSTINSTALL_DONE; then
+    # From here on the run ends with the firewall notice, also after Ctrl-C. The address may change below.
+    PROVISION_POSTINSTALL_STATE=complete
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_IP}"
     info "Postinstall already applied; skipping postinstall execution."
     # Don't exit - continue to post-provisioning phase to fetch kubeconfig, etc.
     
@@ -2981,7 +2984,9 @@ if $RUN_FOLLOWUP; then
     unset TAILSCALE_AUTHKEY
     provision::xtrace_restore
 
-    # Upload and execute postinstall script
+    # Upload and execute postinstall script. From here on the run ends with the firewall notice, also after Ctrl-C and
+    # when the postinstall stops on the way. The address may change below. Not by name: the line in /etc/hosts goes first.
+    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${PROVISION_TAILSCALE_LOGIN:-${SSH_IP}}"
     POSTINSTALL_RC=0
     if [[ "$PROVISION_USER" == "root" ]]; then
       ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" root@"${SSH_IP}" "cat >/root/postinstall.sh && chmod +x /root/postinstall.sh" <<< "$POSTINSTALL_CONTENT"
@@ -2992,16 +2997,12 @@ if $RUN_FOLLOWUP; then
       ssh -p ${ACTIVE_SSH_PORT} "${SSH_OPTS[@]}" admin@"${HOSTNAME}" "export TERM=xterm; sudo /bin/bash /tmp/postinstall.sh" || POSTINSTALL_RC=$?
     fi
     # No final marker: it stopped on the way, and there is no reboot to wait for. Anything else is judged after it.
-    # No firewall notice in that case: the next run goes on with the postinstall, which decides about the firewall.
     if [[ $POSTINSTALL_RC -ne 0 ]]; then
-      POSTINSTALL_STATE=$(provision::postinstall_state "${PROVISION_HOST}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}")
-      if [[ "$POSTINSTALL_STATE" == incomplete ]]; then
+      PROVISION_POSTINSTALL_STATE=$(provision::postinstall_state "${PROVISION_HOST}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}")
+      if [[ "$PROVISION_POSTINSTALL_STATE" == incomplete ]]; then
         provision::require_postinstall "${PROVISION_HOST}" ssh -p "${ACTIVE_SSH_PORT}" "${SSH_OPTS[@]}" || exit 1
       fi
     fi
-
-    # The address may change below; this one is for a run that ends before that.
-    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${PROVISION_TAILSCALE_LOGIN:-${EXTERNAL_IP}}"
 
     info "Waiting for system to reboot after follow-up..."
     # Wait for current SSH to go down
@@ -3068,8 +3069,8 @@ if $RUN_FOLLOWUP; then
     fi
   fi
 
-  # Nothing below may count the server as provisioned before its own marker and the NodePort guard say so. The notice
-  # first: a run that ends at this check can leave the firewall off too.
+  # The address is final. Nothing below may count the server as provisioned before its own marker and the NodePort guard
+  # say so.
   provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
   provision::require_postinstall "${SSH_HOST_AFTER_REBOOT}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" || exit 1
 fi
