@@ -3626,6 +3626,9 @@ if $PROVISION_SERVER; then
       POSTINSTALL_DONE=true
       TAILSCALE_IP="${TS_FOUND}"
       SSH_HOST="${TS_FOUND}"
+      # Finished in an earlier run: from here on the run ends with the firewall notice, also after Ctrl-C.
+      PROVISION_POSTINSTALL_STATE=complete
+      provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
       ok "Postinstall already applied; skipping. Using Tailscale IP for SSH: ${TAILSCALE_IP}"
       break
     fi
@@ -3656,6 +3659,9 @@ if $PROVISION_SERVER; then
     if ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" root@"${EXTERNAL_IP}" 'test -f /etc/infra-postinstall.done' 2>/dev/null \
       || ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${EXTERNAL_IP}" 'sudo test -f /etc/infra-postinstall.done' 2>/dev/null; then
       POSTINSTALL_DONE=true
+      # As above. The address may change below.
+      PROVISION_POSTINSTALL_STATE=complete
+      provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
       info "Postinstall already applied; skipping."
     fi
   fi
@@ -3733,11 +3739,6 @@ if $PROVISION_SERVER; then
       TAILSCALE_IP="$PROVISION_TAILSCALE_LOGIN"
       SSH_HOST="$PROVISION_TAILSCALE_LOGIN"
     fi
-  else
-    # Finished in an earlier run: from here on the run ends with the firewall notice, also after Ctrl-C. The address may
-    # change below.
-    PROVISION_POSTINSTALL_STATE=complete
-    provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
   fi
 
   # After reboot, detect Tailscale IP
@@ -3746,6 +3747,7 @@ if $PROVISION_SERVER; then
     for i in {1..72}; do
       if TAILSCALE_IP=$(tailscale::this_server); then
         SSH_HOST="${TAILSCALE_IP}"
+        provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT}" "${SSH_OPTS[@]}" admin@"${SSH_HOST}"
         ok "Using Tailscale IP for SSH: ${TAILSCALE_IP}"
         break
       fi

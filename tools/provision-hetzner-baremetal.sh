@@ -3046,6 +3046,7 @@ if $RUN_FOLLOWUP; then
       info "Attempting to use Tailscale IP ${TAILSCALE_IP_AFTER_REBOOT} after reboot..."
       if wait_for_ssh "${TAILSCALE_IP_AFTER_REBOOT}" ${SSH_PORT_FINAL} 60; then
         SSH_HOST_AFTER_REBOOT="${TAILSCALE_IP_AFTER_REBOOT}"
+        provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
         ok "Using Tailscale IP for post-reboot SSH"
       else
         info "Tailscale IP not yet available, falling back to public IP ${EXTERNAL_IP}"
@@ -3061,6 +3062,7 @@ if $RUN_FOLLOWUP; then
         warn "Attempting public IP fallback ${EXTERNAL_IP}..."
         if wait_for_ssh "${EXTERNAL_IP}" ${SSH_PORT_FINAL} 60; then
           SSH_HOST_AFTER_REBOOT="${EXTERNAL_IP}"
+          provision::notice_at_exit "${HOSTNAME}" "${TAILSCALE_TAG}" "${WORKER_MODE}" ssh -p "${SSH_PORT_FINAL}" "${SSH_OPTS[@]}" admin@"${SSH_HOST_AFTER_REBOOT}"
           ok "Successfully connected via public IP"
         else
           warn "Could not connect via public IP either. System may still be rebooting."

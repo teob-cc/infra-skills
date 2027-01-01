@@ -3011,14 +3011,17 @@ provision::postinstall_state() {
 # holds. Every path of the provisioners passes here before it counts a server as provisioned, also when the
 # postinstall ran in an earlier run; so a finished server that does not answer over SSH now fails the run too.
 # A server from before the guard gets a warning only: nothing on it changed.
-# Sets PROVISION_POSTINSTALL_STATE to the answer, for provision::firewall_notice. No answer changes nothing that is known.
+# Sets PROVISION_POSTINSTALL_STATE to every answer at once, for provision::firewall_notice: the run can end while this
+# waits. No answer changes nothing that is known.
 # Usage: provision::require_postinstall <host> <ssh command and options...>
+PROVISION_POSTINSTALL_STATE="" # only what this run sees counts, not the operator's environment
 provision::require_postinstall() {
   local host="$1" state tries=0 pause; shift
   # Not "this command": with --wipe it would reinstall the server, and --confirm-server-name answers the question.
   local again="run the provisioner again, without --wipe and --confirm-server-name."
   while :; do
     state="$(provision::postinstall_state "$host" "$@")"
+    [[ "$state" == unknown && -n "$PROVISION_POSTINSTALL_STATE" ]] || PROVISION_POSTINSTALL_STATE="$state"
     tries=$((tries + 1)) pause=5
     case "$state" in
       unknown) [[ $tries -lt 3 ]] || break ;;
@@ -3031,7 +3034,6 @@ provision::require_postinstall() {
     esac
     sleep "$pause"
   done
-  [[ "$state" == unknown && -n "${PROVISION_POSTINSTALL_STATE:-}" ]] || PROVISION_POSTINSTALL_STATE="$state"
   case "$state" in
     complete) return 0 ;;
     older)
@@ -3096,11 +3098,13 @@ provision::tailscale_free_name() {
     devices="$(tailscale::api GET "/tailnet/${tailnet}/devices" 2>/dev/null)" || devices=""
     # "list", then a line "<true|false: can be connected> <id> (<addresses>)" per device with this name. Nothing when this
     # is no list of devices, or a record has neither another name nor an id to delete it by. A record with an id and
-    # without a hostname counts as another device: the API does not promise a hostname for devices that are shared in.
+    # without a hostname, or with an empty one, counts as another device: the API does not promise a hostname for devices
+    # that are shared in. The ids to delete are read from these lines, so nothing else may get into them: an id is letters,
+    # digits, "_" and "-", and whatever does not look like an address is left out.
     list="$(jq -r --arg h "$hostname" 'if (.devices | type) == "array" and all(.devices[]; type == "object"
-          and ((.hostname | type == "string" and . != $h) or (.id | type == "string" and test("^[^/\\s]+$"))))
+          and ((.hostname | type == "string" and . != "" and . != $h) or (.id | type == "string" and test("\\A[A-Za-z0-9_-]+\\z"))))
         then "list", (.devices[] | select(.hostname == $h)
-          | "\(.connectedToControl != false) \(.id) (\([.addresses[]? | strings] | join(", ")))")
+          | "\(.connectedToControl != false) \(.id) (\([.addresses[]? | strings | select(test("\\A[0-9A-Fa-f.:]+\\z"))] | join(", ")))")
         else error("no list") end' 2>/dev/null <<<"$devices")" || list=""
     if [[ -z "$list" ]]; then
       unread=$((unread + 1))
@@ -3276,8 +3280,10 @@ provision::firewall_notice() {
 provision::_finish_first() { # the end of the notice while nobody knows that the postinstall is complete
   provision::warn "Do not switch it on by hand now: this run did not see that the postinstall is complete, so the rules that let you in"
   provision::warn "may be missing. Fix what the messages above name, if any, then run the provisioner again, without --wipe and"
-  provision::warn "--confirm-server-name. It finishes the postinstall where that is needed, and its last lines say so when the firewall"
-  provision::warn "is still off: see \"Firewall off\" in .claude/skills/provision/SKILL.md."
+  provision::warn "--confirm-server-name. It continues a postinstall that is not complete. When it stops because it cannot log in as root"
+  provision::warn "any more, log in as admin and run on the server: sudo bash /root/postinstall.sh (bare metal set up as admin:"
+  provision::warn "/tmp/postinstall.sh), then run the provisioner again. Its last lines say so when the firewall is still off:"
+  provision::warn "see \"Firewall off\" in .claude/skills/provision/SKILL.md."
 }
 
 # From here on the firewall notice is the end of this script, once, however it ends: also when a later step fails, or for

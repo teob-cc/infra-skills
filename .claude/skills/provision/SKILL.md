@@ -332,11 +332,19 @@ switches it on once the postinstall has completed: do that by hand, with the ste
 While it is off, a run ends with "NOT FINISHED: the firewall (UFW) ... is OFF" from the moment that it starts the
 postinstall, or finds that an earlier run completed it: also with `--skip-tailscale`, when a later step or the check of
 the NodePort guard fails, and after Ctrl-C. It ends with "NOT CHECKED: ..." when `admin` cannot log in (on a new server
-that user does not exist yet), the server does not answer, or its answer ends with an error. A run that did not see that
-the postinstall is complete says "Do not switch it on by hand now": the rules that let you in may be missing. Run the
-provisioner again first, without `--wipe` and `--confirm-server-name`; after Ctrl-C the postinstall can still be running
-on the server, so give it some minutes. Until the firewall is on, SSH, the Kubernetes API and whatever else listens on
-the host can be reached from the Internet. Once the postinstall is complete:
+that user does not exist yet), the server does not answer, or its answer says neither "inactive" nor, without an error,
+"active". A run that did not see that the postinstall is complete says "Do not switch it on by hand now": the rules that
+let you in may be missing. Run the provisioner again first, without `--wipe` and `--confirm-server-name`; after Ctrl-C the
+postinstall can still be running on the server, so give it some minutes.
+
+Near its end the postinstall switches root login off. A cloud server whose postinstall stopped after that cannot be
+continued by the provisioner, which logs in as root there. Log in as `admin` and run on the server:
+`sudo bash /root/postinstall.sh` (bare metal set up as `admin`: `/tmp/postinstall.sh`). It continues at the step that
+failed and reboots the server when it completes. It can switch the firewall on, or leave it off. Then run the provisioner
+again for the steps after the postinstall.
+
+Until the firewall is on, SSH, the Kubernetes API and whatever else listens on the host can be reached from the
+Internet. Once the postinstall is complete:
 
 1. Log the server in with the `tailscale up` command from the message.
 2. From your computer, check the login over Tailscale: `ssh admin@<Tailscale address>`. Do not go on without it.
