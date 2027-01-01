@@ -321,6 +321,8 @@ public is not true or false|public: *p|p: &p yes\n
 key that is not plain text|!!binary c2VjcmV0: of-argocd|
 key that is not plain text|!foo secret: of-argocd|
 key that is not plain text|secret: of-argocd\n    1: x|
+alias as a key|*k : of-argocd|k: &k secret\n
+alias as a key|secret: of-argocd|k: &k type\nconnectors: [{*k : github}]\n
 T
 for v in '"<<"' "'<<: {secret: x}'" '"0123"' 'a<<b'; do
   n=$((n+1)); fresh "lossy$n"; printf 'issuer: https://x\n# <<: *s\nstaticClients:\n  - id: argocd\n    name: "<<"\n    secret: %s\n' "$v" >"$STUB_STATE/dex-config.yaml"
@@ -457,6 +459,27 @@ same orgs-behind-nodex; STUB_NO_DEX=1 check "dex_set_github_orgs, nothing to cha
 check "dex_set_github_orgs, nothing to change, no Deployment of Dex: no warning about its note" bash -c '! grep -q "Not noted" "$1"' _ "$WORK/reg.err"
 github orgs-nodex; STUB_NO_DEX=1 check "dex_set_github_orgs, no Deployment of Dex: runs" orgs
 check "dex_set_github_orgs, no Deployment of Dex: the org is there" test "$(yq '.connectors[0].config.orgs[].name' "$STUB_STATE/dex-config.yaml" | xargs)" = "a b"
+for c in "another org" "the same orgs"; do # the configuration holds every client secret: none of it is for a log
+  github "orgs-trace-${c// /-}"; [[ "$c" != "the same"* ]] || yq -i '.connectors[0].config.orgs += {"name": "b"}' "$STUB_STATE/dex-config.yaml"
+  mkdir -p "$WORK/orgs-tmp"
+  check "dex_set_github_orgs under set -x, $c: runs" bash -c 'TMPDIR=$2 bash -xeuo pipefail -c '"'"'source "$1/tools/provision-common.sh"; provision::dex_set_github_orgs sso a b; : after'"'"' _ "$1" >"$3" 2>&1' \
+    _ "$REPO" "$WORK/orgs-tmp" "$WORK/reg.err"
+  check "dex_set_github_orgs under set -x, $c: traced, no secret in the trace, the messages or an argument" bash -c \
+    'grep -q "^+ : after" "$1" && ! grep -qe secret-in-dex -e "$(printf secret-in-dex | base64)" "$1" "$2"' _ "$WORK/reg.err" "$STUB_LOG"
+  check "dex_set_github_orgs under set -x, $c: no file left" test -z "$(ls -A "$WORK/orgs-tmp")"
+done
+github orgs-rejected-tmp; mkdir -p "$WORK/orgs-tmp2"
+check "dex_set_github_orgs, ConfigMap rejected: an error, no file left" bash -c '[[ "$1" == yes && -z "$(ls -A "$2")" ]]' _ "$(export STUB_APPLY_FAIL=ConfigMap TMPDIR="$WORK/orgs-tmp2"; norgs && echo yes)" "$WORK/orgs-tmp2"
+github orgs-keep; check "dex_set_github_orgs, a new org: labels, annotations and other keys of the ConfigMap stay" bash -c '[[ "$1" == "yes dex keep keep" ]]' _ \
+  "$(orgs && echo yes) $(jq -r '.metadata.labels.app + " " + .metadata.annotations.note + " " + (.data["other.yaml"] | rtrimstr("\n"))' "$STUB_STATE/config-map.json")"
+github orgs-conflict; check "dex_set_github_orgs, something else adds a client before the write: that client and the orgs are there" bash -c '[[ "$1" == "yes of-other7 a b" ]]' _ \
+  "$(export STUB_CHANGE=once; orgs && loaded && echo yes) $(dex other7 .secret) $(yq '.connectors[0].config.orgs[].name' "$STUB_STATE/dex-config.yaml" | xargs)"
+github orgs-conflicts; check "dex_set_github_orgs, that before each write: an error, the orgs as they were" bash -c '[[ "$1" == "yes a" ]] && grep -q "keeps changing" "$2"' _ \
+  "$(export STUB_CHANGE=always; norgs && echo yes) $(yq '.connectors[0].config.orgs[].name' "$STUB_STATE/dex-config.yaml" | xargs)" "$WORK/reg.err"
+github orgs-restart; check "dex_set_github_orgs, a new org, Dex cannot be restarted: an error that says so" bash -c '[[ "$1" == yes ]] && grep -q "Could not confirm the restart of Dex" "$2"' _ \
+  "$(export STUB_RESTART_FAIL=1; norgs && echo yes)" "$WORK/reg.err"
+github orgs-noread; check "dex_set_github_orgs, the configuration cannot be read: an error that does not call it missing, nothing changed" bash -c \
+  '[[ "$1" == yesyes ]] && grep -q "Could not read ConfigMap" "$2" && ! grep -q "not found" "$2"' _ "$(export STUB_READ_FAIL=config; norgs && echo yes)$(untouched && echo yes)" "$WORK/reg.err"
 fresh nodeploy; STUB_NO_DEX=1 check "no Deployment of Dex: runs" register app "$NEW"
 check "no Deployment of Dex: a warning, no restart" bash -c '[[ "$1" == 0 ]] && grep -q "No Deployment" "$2"' _ "$(restarts)" "$WORK/reg.err"
 fresh slow; annotated; printf secret-in-dex >"$STUB_STATE/secrets/dex-client-argocd"

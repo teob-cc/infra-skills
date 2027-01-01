@@ -1005,16 +1005,19 @@ provision::_dex_config_valid() {
 }
 
 # stdin: a Dex configuration. Counts what it would lose or change unseen when it is read as JSON, as
-# "<merge keys> <maps with a key twice> <client ids and secrets that are not text> <public values that
-# are not true or false> <keys that are not text>": yq leaves out what a merge key (<<) brings in, of a
-# key given twice only the last value counts, and 0123 without quotes becomes 123. Dex and Helm read
-# YAML 1.1, where yes, no, on, off, y and n without quotes are booleans; for yq they are text. A key
-# with a tag (!!binary c2VjcmV0 is "secret") is not seen under its name. An alias (*name) of a value is
-# read as that value.
+# "<merge keys> <maps with a key twice> <keys that are an alias> <client ids and secrets that are not
+# text> <public values that are not true or false> <keys that are not text>": yq leaves out what a
+# merge key (<<) brings in, of a key given twice only the last value counts, and 0123 without quotes
+# becomes 123. Dex and Helm read YAML 1.1, where yes, no, on, off, y and n without quotes are
+# booleans; for yq they are text. A key with a tag (!!binary c2VjcmV0 is "secret") is not seen under
+# its name, and neither is an alias used as a key (*name : value): a change would add the real key
+# beside it. An alias of a value is read as that value. The aliases are counted before the first
+# explode(.), which replaces them in the whole document.
 provision::_dex_config_lossy() {
   yq eval '"^([yY]|yes|Yes|YES|on|On|ON|[nN]|no|No|NO|off|Off|OFF)$" as $bool11 | [
     ([.. | select(kind == "map") | keys | .[] | select(. == "<<")] | length),
     ([.. | select(kind == "map") | keys | select(length != (unique | length))] | length),
+    ([.. | select(kind == "map") | keys | .[] | select(kind == "alias")] | length),
     ([explode(.) | .staticClients[] | (.id, .secret) | select((tag != "!!str" and tag != "!!null") or (style == "" and (tostring | test($bool11))))] | length),
     ([explode(.) | .staticClients[] | .public | select(tag != "!!null" and (tag != "!!bool" or (tostring | test("^(true|True|TRUE|false|False|FALSE)$") | not)))] | length),
     ([.. | select(kind == "map") | keys | .[] | select(tag != "!!str")] | length)
@@ -1076,9 +1079,10 @@ provision::_dex_config() {
   case "$lossy" in
     [1-9]*) why="a YAML merge key (<<)" ;;
     "0 "[1-9]*) why="a map with the same key twice" ;;
-    "0 0 "[1-9]*) why="a client whose id or secret is not text, such as a number or yes without quotes" ;;
-    "0 0 0 "[1-9]*) why="a client whose public is not true or false" ;;
-    "0 0 0 0 "[1-9]*) why="a key that is not plain text, such as a number or one with a tag (!!binary)" ;;
+    "0 0 "[1-9]*) why="an alias as a key (*name : value)" ;;
+    "0 0 0 "[1-9]*) why="a client whose id or secret is not text, such as a number or yes without quotes" ;;
+    "0 0 0 0 "[1-9]*) why="a client whose public is not true or false" ;;
+    "0 0 0 0 0 "[1-9]*) why="a key that is not plain text, such as a number or one with a tag (!!binary)" ;;
   esac
   if [[ -n "$why" ]]; then
     provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' has ${why}: a client secret could get lost, so this stops here"
@@ -1086,7 +1090,7 @@ provision::_dex_config() {
     provision::error "    kubectl -n ${namespace_sso} edit configmap dex-config"
     return 1
   fi
-  if [[ "$lossy" != "0 0 0 0 0" ]] || ! printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_config_valid; then
+  if [[ "$lossy" != "0 0 0 0 0 0" ]] || ! printf '%s\n' "$doc" | provision::_dex_config_yaml | provision::_dex_config_valid; then
     provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' holds no usable Dex configuration"
     provision::error "  (config.yaml must be a map with an issuer; staticClients, if set, a list)"
     provision::error "  Look at it:  kubectl -n ${namespace_sso} get configmap dex-config -o yaml"
@@ -1445,20 +1449,62 @@ provision::warn_dex_not_ready() {
 # ConfigMap is edited in place because identity.sh never reinstalls an existing Dex (the static clients
 # live only there).
 # Usage: provision::dex_set_github_orgs NAMESPACE_SSO ORG [ORG...]   (the first ORG is the own org)
-provision::dex_set_github_orgs() {
-  local namespace_sso="$1"; shift
+provision::dex_set_github_orgs() { provision::without_xtrace provision::_dex_set_github_orgs "$@"; }
+provision::_dex_set_github_orgs() {
+  local namespace_sso="$1" rc try; shift
   [[ $# -gt 0 && -n "$1" ]] || { provision::error "dex_set_github_orgs: the environment's own org is required"; return 1; }
-  local cfg want new cm_file loaded
-  cfg=$(kubectl -n "$namespace_sso" get configmap dex-config -o yaml 2>/dev/null | yq eval '.data."config.yaml"' -) || {
-    provision::error "Dex ConfigMap 'dex-config' not found in '${namespace_sso}'"; return 1; }
-  want=$(printf '%s\n' "$@" | jq -R . | jq -sc 'map(select(length > 0)) | unique')
-  new=$(printf '%s' "$cfg" | WANT_ORGS="$want" yq eval '(.connectors[] | select(.type == "github") | .config.orgs) = (env(WANT_ORGS) | map({"name": .}))' -) || return 1
-  if [[ "$(printf '%s' "$cfg" | yq eval -o=json -I=0 '[.connectors[] | select(.type == "github") | .config.orgs[].name] | sort' -)" == \
-        "$(printf '%s' "$new" | yq eval -o=json -I=0 '[.connectors[] | select(.type == "github") | .config.orgs[].name] | sort' -)" ]]; then
+  for try in 1 2 3 4 5; do
+    rc=0; provision::_dex_orgs_attempt "$namespace_sso" "$@" || rc=$?
+    [[ "$rc" == 75 ]] || return "$rc"
+    provision::info "ConfigMap 'dex-config' changed in the meantime; reading it again (attempt ${try} of 5)"
+  done
+  provision::error "ConfigMap 'dex-config' in namespace '${namespace_sso}' keeps changing; the Dex GitHub orgs were not changed. Re-run"
+  return 1
+}
+
+# stdin: a Dex configuration. Prints the sorted org names of each GitHub connector, as JSON.
+provision::_dex_github_orgs() {
+  yq eval -o=json -I=0 '.' - | jq -ce '[(.connectors // [])[] | select(.type == "github") | [(.config.orgs // [])[].name] | sort]'
+}
+# stdin: a Dex configuration. Prints all of it but those orgs, as JSON to compare.
+provision::_dex_config_without_orgs() {
+  yq eval -o=json -I=0 '.' - | jq -ceS '(.connectors // [] | .[] | select(.type == "github") | .config.orgs) = null'
+}
+
+# One attempt of provision::dex_set_github_orgs. Returns 75 when something else changed the ConfigMap
+# between the read and the write. The configuration holds every client secret, so it stays in variables
+# and pipes, and kubectl's message about a failed write is not shown.
+provision::_dex_orgs_attempt() { # NAMESPACE_SSO ORG...
+  local namespace_sso="$1" config_map version want have new_config others others_new have_new loaded doc answer hash rc
+  local dex_started=false # set by _dex_load
+  shift
+  config_map=$(provision::_dex_config "$namespace_sso") || return 1
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+  version=$(printf '%s\n' "$config_map" | jq -er '.metadata.resourceVersion | select(. != "")') &&
+    want=$(printf '%s\n' "$@" | jq -R . | jq -sc 'map(select(length > 0)) | unique') &&
+    have=$(printf '%s\n' "$config_map" | provision::_dex_config_yaml | provision::_dex_github_orgs) &&
+    want=$(printf '%s\n%s\n' "$have" "$want" | jq -sc '.[1] as $want | .[0] | map($want)') || {
+    provision::error "Could not read the GitHub orgs or the resourceVersion of ConfigMap 'dex-config'; the Dex GitHub orgs were not changed"
+    return 1
+  }
+  if [[ "$have" == "$want" ]]; then
     provision::info "Dex GitHub orgs already exactly: $*"
-    provision::without_xtrace provision::_dex_catch_up "$namespace_sso"
+    provision::_dex_catch_up "$namespace_sso"
     return
   fi
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+  new_config=$(printf '%s\n' "$config_map" | provision::_dex_config_yaml | WANT_ORGS="$(printf '%s\n' "$want" | jq -c '.[0]')" \
+      yq eval '(.connectors[] | select(.type == "github") | .config.orgs) = (env(WANT_ORGS) | map({"name": .}))' - | jq -Rsc .) &&
+    printf '%s\n' "$new_config" | jq -j . | provision::_dex_config_valid &&
+    others=$(printf '%s\n' "$config_map" | provision::_dex_config_yaml | provision::_dex_config_without_orgs) &&
+    others_new=$(printf '%s\n' "$new_config" | jq -j . | provision::_dex_config_without_orgs) &&
+    have_new=$(printf '%s\n' "$new_config" | jq -j . | provision::_dex_github_orgs) &&
+    [[ "$others" == "$others_new" && "$have_new" == "$want" ]] || {
+    provision::error "Could not change the GitHub orgs and nothing else in the Dex configuration; the Dex GitHub orgs were not changed"
+    provision::error "  Connectors that share values through YAML anchors (&name, *name) cause this. Write the values out:"
+    provision::error "    kubectl -n ${namespace_sso} edit configmap dex-config"
+    return 1
+  }
   # Dex is about to run something else, so the note of what it runs goes first.
   loaded=$(provision::_dex_loaded_hash "$namespace_sso") || { provision::error "  The Dex GitHub orgs were not changed"; return 1; }
   if [[ "$loaded" != no-deployment && "$loaded" != unknown ]]; then
@@ -1466,23 +1512,23 @@ provision::dex_set_github_orgs() {
       provision::error "Could not take back the note on Deployment 'dex' of the configuration it runs; the Dex GitHub orgs were not changed. Re-run"
       return 1
     }
+    loaded=unknown
   fi
-  cm_file=$(mktemp)
-  cat > "$cm_file" <<EOF
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: dex-config
-  namespace: ${namespace_sso}
-data:
-  config.yaml: |
-$(printf '%s\n' "$new" | sed 's/^/    /')
-EOF
-  kubectl apply -f "$cm_file" >/dev/null 2>&1 || { provision::error "Could not write ConfigMap 'dex-config' in namespace '${namespace_sso}': kubectl exit status $?"; return 1; }
-  rm -f "$cm_file"
-  kubectl -n "$namespace_sso" rollout restart deployment/dex >/dev/null 2>&1 || true
-  kubectl -n "$namespace_sso" rollout status deployment/dex --timeout=120s >/dev/null 2>&1 || true
-  provision::info "✓ Dex GitHub connector orgs now: $(printf '%s' "$new" | yq eval '[.connectors[] | select(.type == "github") | .config.orgs[].name] | join(", ")' -)"
+  # The object as it was read, with its labels, annotations, other keys and resourceVersion.
+  doc=$(printf '%s\n%s\n' "$config_map" "$new_config" | jq -sc --arg v "$version" \
+    '.[1] as $config | .[0] | .data."config.yaml" = $config | .metadata.resourceVersion = $v') || {
+    provision::error "Could not build ConfigMap 'dex-config'; the Dex GitHub orgs were not changed"
+    return 1
+  }
+  answer=$(printf '%s\n' "$doc" | kubectl -n "$namespace_sso" replace -f - 2>&1) || {
+    rc=$?
+    [[ "$answer" != *"(Conflict)"* ]] || return 75
+    provision::_secret_write_error "ConfigMap 'dex-config'" "$namespace_sso" "$rc" "$answer"
+    provision::error "  The change may have been made all the same. Re-run: that checks the orgs and restarts Dex when it has to"
+    return 1
+  }
+  hash=$(printf '%s\n' "$doc" | provision::_dex_config_hash) && provision::_dex_load "$namespace_sso" "$hash" "$loaded" || return 1
+  provision::info "✓ Dex GitHub connector orgs now: $*"
 }
 
 # --- ArgoCD credential for the Helm charts in Harbor ---------------------------
