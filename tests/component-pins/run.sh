@@ -1225,8 +1225,9 @@ echo 'prometheus_export_ensure_secret' > "$WORK/export.sh"
 { fn_if "$K3S/scylla.sh" cqlsh_stdin; fn "$K3S/scylla.sh" ensure_superuser_secret; echo 'ensure_superuser_secret'; } > "$WORK/scylla.sh"
 { fn "$K3S/grafana-mcp-token.sh" cluster_token_valid; sed -n '/^case "\$MODE" in/,/^esac/p' "$K3S/grafana-mcp-token.sh"; } > "$WORK/mcp.sh"
 between setup-gpu-controld.sh '^# --- Token' '^# --- Install daemon' > "$WORK/gpu.sh"
-# ... and with the steps that send the token to the machine and to the cluster.
-{ cat "$WORK/gpu.sh"; sed -n '/^printf .*"\$TOKEN" | ssh /p' "$K3S/setup-gpu-controld.sh"
+# ... and with the steps that send the token to the machine (with the lines around it, when they are about the trace)
+# and to the cluster.
+{ cat "$WORK/gpu.sh"; grep -B1 -A1 '^printf .*"\$TOKEN" | ssh ' "$K3S/setup-gpu-controld.sh" | grep '^printf \|^provision::xtrace_'
   sed -n -e '/^kubectl .*create secret generic "\$SECRET_NAME"/,/apply -f -/p' -e '/^provision::apply_secret_value /p' "$K3S/setup-gpu-controld.sh"; } > "$WORK/gpu-token.sh"
 between observability.sh "^  # Dead-man's switch (see" '^  if .*"\$DEADMAN_ENABLED" == "true"' > "$WORK/deadman-step.sh"
 # grafana-mcp-token.sh from the new token to its Secret; the stand-in of encrypt.sh writes SOPS_FILE.
