@@ -648,6 +648,59 @@ check "app-cassandra: refused" rc_is app-cassandra 1
 check "app-cassandra: before anything is changed" test ! -e "$WORK/app-cassandra.state/cql.log"
 unset BEFORE
 
+# MySQL's user of an application: what can fail without MySQL is done before the old password stops working, and a
+# failure after that says so.
+db_file="$FAKE/secrets.plain/app1-db.secret.yaml"
+BEFORE=mysql_root_secret
+echo 'the old file' >"$db_file"
+STUB_SQL_FAILS=1 run db-refused bash -x "$WORK/mysql-app.sh" app1
+STUB_NS_FAILS=1 run db-nons bash -x "$WORK/mysql-app.sh" app1
+for t in refused nons; do
+  check "db-$t: the run fails" rc_is "db-$t" 1
+  check "db-$t: the file is as it was" got "$db_file" $'the old file\n'
+done
+check "db-nons: nothing is changed in MySQL" test ! -e "$WORK/db-nons.state/mysql.sql"
+mv "$FAKE/secrets.plain" "$WORK/plain.kept"; : >"$FAKE/secrets.plain"   # a folder that cannot be written
+run db-nofile bash -x "$WORK/mysql-app.sh" app1
+rm "$FAKE/secrets.plain"; mv "$WORK/plain.kept" "$FAKE/secrets.plain"
+check "db-nofile: the run fails" rc_is db-nofile 1
+check "db-nofile: nothing is changed in MySQL" test ! -e "$WORK/db-nofile.state/mysql.sql"
+check "db-nofile: says so" out_has db-nofile "nothing was changed in MySQL"
+STUB_APPLY_FAILS=1 run db-noapply bash -x "$WORK/mysql-app.sh" app1
+check "db-noapply: the run fails" rc_is db-noapply 1
+check "db-noapply: says that the old password is gone" out_has db-noapply "the old one no longer works. A re-run sets a new one."
+check "db-noapply: the file has the new password" yaml_is "$db_file" .stringData.MYSQL_PASSWORD "$STUB_RAND"
+for t in refused nons nofile noapply; do check "db-$t: no secret in the output" no_secret "$WORK/db-$t.out"; done
+check "db: no other file is left" test -z "$(find "$FAKE" -name '*.new')"
+unset BEFORE
+
+# No usable answer of `openssl rand`, empty or cut off: the run stops before it changes anything.
+{ echo 'NAMESPACE_MYSQL=mysql MYSQL_CLUSTER_NAME=mysql-cluster'
+  fn "$T/k3s/mysql.sh" secret_manifest apply_mysql_secret; echo 'new_cluster() { local k'
+  awk '/info "Generating MySQL credentials/ { on = 1 } on { print } on && /xtrace_restore/ { exit }' "$T/k3s/mysql.sh"; echo '}; new_cluster'; } | piece mysql-new
+run mysql-new bash "$WORK/mysql-new.sh"
+for k in root operator monitor replication orchestrator heartbeat xtrabackup; do
+  check "mysql-new: the Secret has $k" state_got mysql-new "secrets/mysql/mysql-cluster-secrets/$k" "$STUB_RAND"
+done
+rand_fails() { # rand_fails <tag> <piece> <file that must not be there> <argument...>
+  local t=$1 p=$2 f=$3 r i=0; shift 3
+  for r in "" LEAKcut; do i=$((i+1))
+    rm -f "$app_file" "$db_file" "$FAKE"/secrets.plain/app1-kafka.secret.yaml
+    STUB_RAND=$r run "$t-$i" bash "$WORK/$p.sh" "$@"
+    check "$t-$i: the run fails" rc_is "$t-$i" 1
+    check "$t-$i: says why" out_has "$t-$i" "openssl rand gave no usable random value"
+    check "$t-$i: nothing is changed" test ! -e "$WORK/$t-$i.state/$f"
+    check "$t-$i: no Secret is written" bash -c '! grep -qE "^kubectl .*(apply|create secret)" "$1"' _ "$WORK/$t-$i.args"
+    check "$t-$i: no file is written" test -z "$(ls "$app_file" "$db_file" "$FAKE/secrets.plain/app1-kafka.secret.yaml" 2>/dev/null)"
+  done
+}
+BEFORE=default_password rand_fails rand-rotate rotate cql.log
+default_password_app() { default_password; }
+BEFORE=default_password_app rand_fails rand-scylla scylla-app cql.log app1
+BEFORE=mysql_root_secret rand_fails rand-mysql mysql-app mysql.sql app1
+rand_fails rand-mysql-new mysql-new none
+rand_fails rand-kafka kafka none provision_credentials app1
+
 # Grafana's read-only role in PostgreSQL: a run that cannot write the Secret, and the one after it.
 { echo 'NAMESPACE_OBSERVABILITY=observability UCE_GRAFANA_PG_SECRET=grafana-pg UCE_PG_RO_ROLE=grafana_ro UCE_PG_DATABASE=app'
   fn "$T/k3s/observability.sh" opaque_secret_object ensure_grafana_pg_readonly
