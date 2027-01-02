@@ -626,6 +626,7 @@ provision_credentials() {
   mkdir -p "$secrets_dir" || { err "Could not create ${secrets_dir}; nothing was changed in MySQL"; exit 1; }
   local password_yaml
   password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}; nothing was changed in MySQL"; exit 1; }
+  [[ ! -e "$secret_file" || ( -f "$secret_file" && -w "$secret_file" ) ]] || { err "Cannot write ${secret_file}; nothing was changed in MySQL"; exit 1; }
   (umask 077; cat > "$new_file") <<YAML || { err "Could not write ${new_file}; nothing was changed in MySQL"; rm -f "$new_file"; exit 1; }
 apiVersion: v1
 kind: Secret
@@ -679,7 +680,9 @@ YAML
 
   # From here on the old password is gone, so a failure says so.
   local gone="MySQL has the new password of '${app_username}' already: the old one no longer works. A re-run sets a new one."
-  mv -f "$new_file" "$secret_file" || { err "Could not write ${secret_file}"; err "  ${gone}"; rm -f "$new_file"; exit 1; }
+  # Copied, not moved: the file keeps the mode it has.
+  cat "$new_file" > "$secret_file" || { err "Could not write ${secret_file}"; err "  ${gone}"; rm -f "$new_file"; exit 1; }
+  rm -f "$new_file"
   info "Secret file created: ${secret_file}"
 
   # Apply to kubectl

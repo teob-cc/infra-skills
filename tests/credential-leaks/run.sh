@@ -666,11 +666,20 @@ rm "$FAKE/secrets.plain"; mv "$WORK/plain.kept" "$FAKE/secrets.plain"
 check "db-nofile: the run fails" rc_is db-nofile 1
 check "db-nofile: nothing is changed in MySQL" test ! -e "$WORK/db-nofile.state/mysql.sql"
 check "db-nofile: says so" out_has db-nofile "nothing was changed in MySQL"
+mv "$db_file" "$WORK/db.kept"; mkdir "$db_file"   # the file itself cannot be written
+run db-badfile bash -x "$WORK/mysql-app.sh" app1
+rmdir "$db_file"; mv "$WORK/db.kept" "$db_file"
+check "db-badfile: the run fails" rc_is db-badfile 1
+check "db-badfile: nothing is changed in MySQL" test ! -e "$WORK/db-badfile.state/mysql.sql"
+chmod 640 "$db_file"
 STUB_APPLY_FAILS=1 run db-noapply bash -x "$WORK/mysql-app.sh" app1
 check "db-noapply: the run fails" rc_is db-noapply 1
 check "db-noapply: says that the old password is gone" out_has db-noapply "the old one no longer works. A re-run sets a new one."
 check "db-noapply: the file has the new password" yaml_is "$db_file" .stringData.MYSQL_PASSWORD "$STUB_RAND"
-for t in refused nons nofile noapply; do check "db-$t: no secret in the output" no_secret "$WORK/db-$t.out"; done
+check "db-noapply: the file keeps its mode" test -n "$(find "$db_file" -perm 640)"
+rm "$db_file"; : >"$WORK/mode-of-a-new-file"; run db-new bash "$WORK/mysql-app.sh" app1
+check "db-new: a new file has the usual mode" test "$(ls -l "$db_file" | cut -c1-10)" = "$(ls -l "$WORK/mode-of-a-new-file" | cut -c1-10)"
+for t in refused nons nofile badfile noapply; do check "db-$t: no secret in the output" no_secret "$WORK/db-$t.out"; done
 check "db: no other file is left" test -z "$(find "$FAKE" -name '*.new')"
 unset BEFORE
 
