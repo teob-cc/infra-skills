@@ -3,7 +3,8 @@
 # (--credentials, -f) or by argument (-p, -e), to STUB_STATE/cql.password and cql.statement, and all statements
 # to cql.log. When STUB_STATE/cql.live is there, it is the password of cassandra: no other one is accepted, and
 # ALTER ROLE cassandra changes it. STUB_CQL_REFUSES is a pattern of statements that are refused, STUB_CQL_LOST
-# of statements that are carried out while their answer is lost; after STUB_CQL_DOWN nothing is answered.
+# of statements that are carried out while their answer is lost, STUB_CQL_LATE of a change of that password that
+# is refused now and carried out after the run: it goes to cql.late. After STUB_CQL_DOWN nothing is answered.
 printf 'cqlsh %s\n' "$*" >>"${STUB_LOG:?}"
 PATH=$REAL_PATH
 while [[ $# -gt 0 ]]; do
@@ -26,7 +27,12 @@ if [[ -n ${STUB_CQL_DOWN:-} && $statement == $STUB_CQL_DOWN ]]; then : >"$STUB_S
 # shellcheck disable=SC2053
 if [[ -n ${STUB_CQL_REFUSES:-} && $statement == $STUB_CQL_REFUSES ]]; then echo "SyntaxException: $statement" >&2; exit 2; fi
 if [[ -f $live && $statement == "ALTER ROLE cassandra WITH PASSWORD = '"* ]]; then
-  new=${statement#*"'"}; printf '%s\n' "${new%"'"*}" >"$live"
+  new=${statement#*"'"}; new=${new%"'"*}; q="'"; new=${new//$q$q/$q}
+  # shellcheck disable=SC2053
+  if [[ -n ${STUB_CQL_LATE:-} && $statement == $STUB_CQL_LATE ]]; then
+    printf '%s\n' "$new" >"$STUB_STATE/cql.late"; echo "Connection error: $statement" >&2; exit 1
+  fi
+  printf '%s\n' "$new" >"$live"
 fi
 # shellcheck disable=SC2053
 if [[ -n ${STUB_CQL_LOST:-} && $statement == $STUB_CQL_LOST ]]; then echo "Connection error: $statement" >&2; exit 1; fi

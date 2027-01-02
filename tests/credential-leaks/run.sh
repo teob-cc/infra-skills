@@ -761,10 +761,13 @@ check "grafana-by-hand: no secret in an argument" no_secret "$WORK/grafana-by-ha
 unset GF_SECURITY_ADMIN_USER GF_SECURITY_ADMIN_PASSWORD
 
 # --- e. failures ------------------------------------------------------------------------------------------------
-# Scylla's superuser: whatever fails, somebody can still log in, with the default password or with the Secret's.
+# Scylla's superuser: whatever fails, somebody can still log in, with the default password or with the Secret's. A
+# Secret that is there stays, and a run that finds one whose password does not work yet finishes the change.
 default_password() { echo cassandra >"$STUB_STATE/cql.live"; }
-can_log_in() { local live s="$WORK/$1.state/secrets/scylla/scylla-superuser/password"; live=$(cat "$WORK/$1.state/cql.live")
-  if [[ -f $s ]]; then [[ $live == "$(cat "$s")" ]]; else [[ $live == cassandra ]]; fi; }
+can_log_in() { local live s="$WORK/$1.state"; live=$(cat "$s/cql.late" 2>/dev/null || cat "$s/cql.live"); s="$s/secrets/scylla/scylla-superuser/password"
+  [[ $live == cassandra || ( -f $s && $live == "$(cat "$s")" ) ]]; }
+asked_only() { [[ -s "$WORK/$1.state/cql.log" ]] && ! grep -qv '^SELECT ' "$WORK/$1.state/cql.log"; }   # no change in Scylla
+unchanged() { [[ ! -e "$WORK/$1.state/cql.log" ]] || asked_only "$1"; }
 BEFORE=default_password
 run rotate-live bash "$WORK/rotate.sh"
 check "rotate-live: ends well, and the Secret's password works" can_log_in rotate-live
@@ -773,16 +776,44 @@ STUB_CREATE_FAILS=1 run rotate-nosecret bash -x "$WORK/rotate.sh"
 STUB_CQL_REFUSES='ALTER ROLE*' run rotate-refused bash -x "$WORK/rotate.sh"
 STUB_CQL_LOST='ALTER ROLE*' run rotate-lost bash -x "$WORK/rotate.sh"
 STUB_CQL_DOWN='ALTER ROLE*' run rotate-down bash -x "$WORK/rotate.sh"
-STUB_CQL_REFUSES='ALTER ROLE*' STUB_DELETE_FAILS=1 run rotate-stuck bash -x "$WORK/rotate.sh"
-for t in nosecret refused lost; do check "rotate-$t: somebody can log in" can_log_in "rotate-$t"; done
-for t in nosecret refused down stuck; do check "rotate-$t: the run fails" rc_is "rotate-$t" 1; done
-for t in nosecret refused lost down stuck; do check "rotate-$t: no secret in the output" no_secret "$WORK/rotate-$t.out"; done
+STUB_CQL_LATE='ALTER ROLE*' run rotate-late bash -x "$WORK/rotate.sh"
+for t in nosecret refused lost late; do check "rotate-$t: somebody can log in" can_log_in "rotate-$t"; done
+for t in nosecret refused down late; do check "rotate-$t: the run fails" rc_is "rotate-$t" 1; done
+for t in nosecret refused lost down late; do check "rotate-$t: no secret in the output" no_secret "$WORK/rotate-$t.out"; done
 check "rotate-nosecret: says that the password is unchanged" out_has rotate-nosecret "it is still the default one"
-check "rotate-refused: says so too" out_has rotate-refused "is still the default one, and the new Secret scylla/scylla-superuser is removed"
 check "rotate-lost: a change that arrived counts" rc_is rotate-lost 0
-check "rotate-down: the Secret stays" state_got rotate-down secrets/scylla/scylla-superuser/password "$rotated"
-check "rotate-down: says which two passwords are possible" out_has rotate-down "Scylla does not say which password cassandra has now"
-check "rotate-stuck: says to delete the Secret" out_has rotate-stuck "Delete it by hand"
+for t in refused down late; do
+  check "rotate-$t: the Secret stays" state_got "rotate-$t" secrets/scylla/scylla-superuser/password "$rotated"
+  check "rotate-$t: says that a re-run finishes it" out_has "rotate-$t" "Keep the Secret: a re-run finishes the change"
+done
+# A Secret that is there, from a run that did not finish or made by an operator, with the default password still in place.
+unfinished() { default_password; cql_secret; }
+BEFORE=unfinished both rotate-again bash "$WORK/rotate.sh"
+each rotate-again "cassandra gets the Secret's password" state_got cql.live "$CQL_PW"$'\n'
+each rotate-again "the Secret keeps it" state_got secrets/scylla/scylla-superuser/password "$CQL_PW"
+BEFORE=unfinished STUB_CQL_REFUSES='ALTER ROLE*' run rotate-again-refused bash -x "$WORK/rotate.sh"
+check "rotate-again-refused: the run fails" rc_is rotate-again-refused 1
+check "rotate-again-refused: the Secret stays" state_got rotate-again-refused secrets/scylla/scylla-superuser/password "$CQL_PW"
+finished() { cql_secret; printf '%s\n' "$CQL_PW" >"$STUB_STATE/cql.live"; }
+BEFORE=finished run rotate-done bash "$WORK/rotate.sh"
+check "rotate-done: ends well" rc_is rotate-done 0
+check "rotate-done: the password is tried, and nothing is changed" asked_only rotate-done
+# No change when neither password works, Scylla does not answer, or the Secret's password cannot be used or read.
+other_password() { cql_secret; echo LEAKthird >"$STUB_STATE/cql.live"; }
+no_answer() { unfinished; : >"$STUB_STATE/cql.down"; }
+break_at_end() { default_password; secret scylla scylla-superuser password "$CQL_PW"$'\n'; }
+no_password() { default_password; secret scylla scylla-superuser username cassandra; }
+for v in "other|other_password|neither with the password in Secret scylla/scylla-superuser nor with the default one" "noanswer|no_answer|Re-run when Scylla answers" \
+    "break|break_at_end|has a line break, or a blank at an end" "nopw|no_password|has no readable password"; do
+  IFS='|' read -r t f text <<<"$v"
+  BEFORE=$f run "rotate-$t" bash -x "$WORK/rotate.sh"
+  check "rotate-$t: the run fails" rc_is "rotate-$t" 1
+  check "rotate-$t: says why" out_has "rotate-$t" "$text"
+  check "rotate-$t: nothing is changed in Scylla" unchanged "rotate-$t"
+  check "rotate-$t: the Secret is not touched" args_havent "rotate-$t" "scylla-superuser --"
+  check "rotate-$t: no secret in the output" no_secret "$WORK/rotate-$t.out"
+done
+check "rotate: no run deletes the Secret" bash -c '! grep -q "delete secret" "$@"' _ "$WORK"/rotate*.args
 # A line break at the end of the superuser's password is refused, as one in the middle is.
 cql_break() { secret scylla scylla-superuser password "$CQL_PW"$'\n'; }
 BEFORE=cql_break run cql-break bash "$WORK/cql.sh" "$statement"
@@ -813,7 +844,7 @@ for t in norole nokeyspace nogrant; do
   check "app-$t: the role keeps its password" hasnt "$WORK/app-$t.state/cql.log" "ALTER ROLE app1"
   check "app-$t: says so" out_has "app-$t" "The password of a role that existed is as it was"
 done
-check "app-nons: nothing is changed in Scylla" test ! -e "$WORK/app-nons.state/cql.log"
+check "app-nons: nothing is changed in Scylla" unchanged app-nons
 mv "$FAKE/secrets.plain" "$WORK/plain.kept"; : >"$FAKE/secrets.plain"   # a folder that cannot be written
 run app-nofile bash -x "$WORK/scylla-app.sh" app1
 rm "$FAKE/secrets.plain"; mv "$WORK/plain.kept" "$FAKE/secrets.plain"
@@ -822,7 +853,7 @@ run app-badfile bash -x "$WORK/scylla-app.sh" app1
 rm -r "$app_file"; mv "$WORK/app.kept" "$app_file"
 for t in nofile badfile; do
   check "app-$t: the run fails" rc_is "app-$t" 1
-  check "app-$t: nothing is changed in Scylla" test ! -e "$WORK/app-$t.state/cql.log"
+  check "app-$t: nothing is changed in Scylla" unchanged "app-$t"
   check "app-$t: says so" out_has "app-$t" "nothing was changed for role 'app1' in Scylla"
 done
 chmod 640 "$app_file"

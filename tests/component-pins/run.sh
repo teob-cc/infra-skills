@@ -1295,7 +1295,9 @@ piece() { # <piece> [<the read under test: a part of its arguments>] [<what it p
         case "$a" in
           *" exec "*"admin.password"*) echo "${GENERATED:-initial}"; return 0 ;;
           *" exec "*wget*) cat > /dev/null; printf '%s' "${GRAFANA_SAYS-accepted}"; return 0 ;;
-          *" exec "*cqlsh*) { echo WRITE; [[ "$a" != *" -i "* ]] || cat; } >> "$CALLS"; return 0 ;;
+          # Asking whether a password works (a SELECT on stdin, after the password) is no change.
+          *" exec "*cqlsh*) a=$([[ "$a" != *" -i "* ]] || cat); [[ "$a" == *$'\n'SELECT\ * ]] || echo WRITE >> "$CALLS"
+            printf '%s\n' "$a" >> "$CALLS"; return 0 ;;
           *" exec "*) { echo WRITE; cat; } >> "$CALLS"; return 0 ;;
           *" get ns "*) answer "${NS_STATE:-present}" namespace/x "$@"; return ;;
           *" get pod"*) echo pod-0; return 0 ;;

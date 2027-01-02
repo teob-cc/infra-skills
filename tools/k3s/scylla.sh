@@ -252,7 +252,8 @@ _has_superuser_pass() { local pass; superuser_pass pass; [[ -n "$pass" ]]; }
 # line) and the statement (the rest) go in on stdin; the container keeps them in files that only its
 # user can read, and removes them also on failure. So neither is in an argument, here or there.
 # Usage: cqlsh_stdin PASSWORD STATEMENT   (with xtrace off)
-# Returns cqlsh's code (1: no connection or login, 2: statement refused), 3 without a place for the files.
+# Returns cqlsh's code (1: no connection or login, 2: statement refused), 3 without a place for the files,
+# 4 for a password that cqlsh cannot read from a file.
 cqlsh_stdin() {
   # shellcheck disable=SC2016  # expands in the container
   local script='umask 077
@@ -265,7 +266,7 @@ cat >"$d/statement" || exit 3
 cqlsh -u cassandra --credentials "$d/credentials" -f "$d/statement"
 exit $?'
   case "$1" in
-    *$'\n'*|[[:space:]]*|*[[:space:]]) err "The cassandra password has a line break, or a blank at an end: cqlsh cannot read it from a file"; return 1 ;;
+    *$'\n'*|[[:space:]]*|*[[:space:]]) err "The cassandra password has a line break, or a blank at an end: cqlsh cannot read it from a file"; return 4 ;;
   esac
   printf '%s\n%s\n' "$1" "$2" | kubectl -n "$NAMESPACE_SCYLLA" exec -i "$SCYLLA_POD" -c scylla -- sh -c "$script"
 }
@@ -531,44 +532,53 @@ fi
 # ============================================================================
 ensure_superuser_secret() { provision::without_xtrace _ensure_superuser_secret; }
 _ensure_superuser_secret() {
-  # Rotate the default cassandra/cassandra superuser password into a secret. Only when the API server
-  # says that there is none: a failed read must not change the password that the Secret holds.
-  local live
-  live=$(provision::read_live "Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET}" \
-    -n "$NAMESPACE_SCYLLA" get secret "$SUPERUSER_SECRET" -o name) || exit 1
-  [[ -z "$live" ]] || return 0
+  # Rotate the default cassandra/cassandra superuser password into a secret. The Secret first, then the
+  # role, and the Secret is never deleted: a change of the role can arrive late, after Scylla said that the
+  # default password still works. So whatever fails or stops in between, the role has the default password
+  # or the one in the Secret, and a re-run finishes the change.
+  local secret="Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET}" probe="SELECT release_version FROM system.local;"
+  local live pass rc=0 quote="'"
+  live=$(provision::read_live "$secret" -n "$NAMESPACE_SCYLLA" get secret "$SUPERUSER_SECRET" -o name) || exit 1
 
-  info "Rotating default cassandra superuser password..."
-  local new_pass
-  provision::random_base64 new_pass 24 || exit 1
-  new_pass=${new_pass//\//_}; new_pass=${new_pass//+/-}
-  # The Secret first, then the role: whatever fails or stops in between, the role has the default
-  # password or the one in the Secret, never one that is written nowhere.
-  local probe="SELECT release_version FROM system.local;"
-  cqlsh_stdin cassandra "$probe" >/dev/null 2>&1 || {
-    err "Failed to rotate cassandra password (is PasswordAuthenticator active and the default password still in place?)"
-    exit 1
-  }
-  printf '%s' "$new_pass" | kubectl -n "$NAMESPACE_SCYLLA" create secret generic "$SUPERUSER_SECRET" \
-    --from-literal=username=cassandra --from-file=password=/dev/stdin 2>/dev/null || {
-    err "Could not create Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET} (kubectl's error is not shown, it can hold the password)"
-    err "The password of cassandra was not changed: it is still the default one."
-    exit 1
-  }
-  # A failed ALTER ROLE can still have arrived (a lost connection), so ask which password works. The
-  # Secret goes only when it is sure that the role still has the default password.
-  if ! cqlsh_stdin cassandra "ALTER ROLE cassandra WITH PASSWORD = '${new_pass}';" 2>/dev/null &&
-     ! cqlsh_stdin "$new_pass" "$probe" >/dev/null 2>&1; then
-    err "Failed to rotate cassandra password (cqlsh's error is not shown, it can hold the password)"
-    if ! cqlsh_stdin cassandra "$probe" >/dev/null 2>&1; then
-      err "Scylla does not say which password cassandra has now: the one in Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET}, or still the default one."
-      err "  Re-run when Scylla answers. If that run cannot log in, the default one is still in place: delete the Secret and re-run."
-    elif kubectl -n "$NAMESPACE_SCYLLA" delete secret "$SUPERUSER_SECRET" >/dev/null 2>&1; then
-      err "The password of cassandra is still the default one, and the new Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET} is removed. Re-run to try again."
-    else
-      err "The password of cassandra is still the default one, but Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET} holds another one and could not be removed."
-      err "  Delete it by hand, then re-run."
+  if [[ -n "$live" ]]; then
+    live=$(provision::read_live "$secret" -n "$NAMESPACE_SCYLLA" get secret "$SUPERUSER_SECRET" -o jsonpath='{.data.password}') || exit 1
+    # The dot keeps a line break at the end, which cqlsh_stdin refuses.
+    pass=$(printf '%s' "$live" | base64 -d 2>/dev/null && echo .) || pass="."
+    pass=${pass%.}
+    [[ -n "$pass" ]] || { err "${secret} has no readable password; nothing was changed in Scylla"; exit 1; }
+    cqlsh_stdin "$pass" "$probe" >/dev/null 2>&1 || rc=$?
+    (( rc != 0 )) || return 0
+    if (( rc == 4 )); then
+      err "The password in ${secret} has a line break, or a blank at an end: cqlsh cannot read it from a file. Nothing was changed in Scylla."
+      exit 1
     fi
+    cqlsh_stdin cassandra "$probe" >/dev/null 2>&1 || {
+      err "Cannot log in to Scylla as cassandra, neither with the password in ${secret} nor with the default one; nothing was changed."
+      err "  Re-run when Scylla answers. If it does, cassandra has a password that is not in the Secret: put the right one there."
+      exit 1
+    }
+    info "cassandra still has the default password: giving it the one in ${secret}..."
+  else
+    info "Rotating default cassandra superuser password..."
+    provision::random_base64 pass 24 || exit 1
+    pass=${pass//\//_}; pass=${pass//+/-}
+    cqlsh_stdin cassandra "$probe" >/dev/null 2>&1 || {
+      err "Failed to rotate cassandra password (is PasswordAuthenticator active and the default password still in place?)"
+      exit 1
+    }
+    printf '%s' "$pass" | kubectl -n "$NAMESPACE_SCYLLA" create secret generic "$SUPERUSER_SECRET" \
+      --from-literal=username=cassandra --from-file=password=/dev/stdin 2>/dev/null || {
+      err "Could not create ${secret} (kubectl's error is not shown, it can hold the password)"
+      err "The password of cassandra was not changed: it is still the default one."
+      exit 1
+    }
+  fi
+
+  # A failed ALTER ROLE can still have arrived (a lost connection), so ask whether the new password works.
+  if ! cqlsh_stdin cassandra "ALTER ROLE cassandra WITH PASSWORD = '${pass//$quote/$quote$quote}';" 2>/dev/null &&
+     ! cqlsh_stdin "$pass" "$probe" >/dev/null 2>&1; then
+    err "Failed to rotate cassandra password (cqlsh's error is not shown, it can hold the password)"
+    err "  cassandra still has the default password, or already the one in ${secret}. Keep the Secret: a re-run finishes the change."
     exit 1
   fi
   info "✓ Superuser password rotated and stored in secret ${SUPERUSER_SECRET}"
