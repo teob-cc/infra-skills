@@ -495,10 +495,15 @@ provision::validate_kubectl_context() {
   return 0
 }
 
+# Stdin without quotes and backslashes, and without blanks at the ends: what `xargs` makes of a
+# credential file. xargs itself starts /bin/echo with the text as an argument.
+provision::trim() { awk '{ gsub(/["\047\\]/, ""); $1 = $1; print }'; }
+
 # --- Cloudflare DNS Management ---
 # Read Cloudflare API token from secrets file
 # Sets CF_API_TOKEN global variable if successful
-provision::cloudflare_read_token() {
+provision::cloudflare_read_token() { provision::without_xtrace provision::_cloudflare_read_token; }
+provision::_cloudflare_read_token() {
   local envs_root
   envs_root=$(provision::envs_root)
   local cf_file="${envs_root}/shared/secrets.plain/cloudflare.yaml"
@@ -508,7 +513,7 @@ provision::cloudflare_read_token() {
   
   # Try multiple parsing strategies for YAML
   # 1. Look for 'cloudflare-api-token: <value>' or similar
-  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '"' | tr -d "'" | xargs)
+  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | provision::trim)
   
   # 2. If not found, try looking for any line with a token-like value (long alphanumeric string)
   if [[ -z "${CF_API_TOKEN:-}" || "${CF_API_TOKEN}" == "cloudflare-api-token" ]]; then
@@ -524,12 +529,13 @@ provision::cloudflare_read_token() {
 
 # Curl wrapper for Cloudflare API
 # Usage: provision::cloudflare_api METHOD PATH [curl-args...]
-provision::cloudflare_api() {
+provision::cloudflare_api() { provision::without_xtrace provision::_cloudflare_api "$@"; }
+provision::_cloudflare_api() {
   local method="$1" path="$2"; shift 2
   local url="https://api.cloudflare.com/client/v4${path}"
   local response
   response=$(curl -sS -X "$method" "$url" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" \
+    -K <(provision::curl_auth_cfg Bearer "$CF_API_TOKEN") \
     -H "Content-Type: application/json" \
     "$@")
   printf "%s" "$response"
@@ -2927,6 +2933,38 @@ provision::xtrace_restore() {
   if [[ "${PROVISION_XTRACE_WAS:-0}" == 1 ]]; then PROVISION_XTRACE_WAS=0; set -x; fi
   return 0
 }
+# Create or update an Opaque Secret whose value for KEY is in the variable VAR. The value goes to
+# kubectl on stdin, so it is in no argument and, with xtrace off, in no trace. The kubectl arguments
+# (other keys with --from-literal) must not be secrets. Prints what kubectl apply prints.
+# Usage: provision::apply_secret_value NAMESPACE NAME KEY VAR [kubectl create secret generic args...]
+# Returns 1 after an error for an empty value or a failed write.
+provision::apply_secret_value() { provision::without_xtrace provision::_apply_secret_value "$@"; }
+provision::_apply_secret_value() {
+  local _ns="$1" _name="$2" _key="$3" _var="$4" _doc
+  shift 4
+  [[ -n "${!_var:-}" ]] || { provision::error "Secret ${_ns}/${_name}: no value for ${_key}; not written"; return 1; }
+  _doc=$(printf '%s' "${!_var}" | kubectl -n "$_ns" create secret generic "$_name" "$@" \
+    --from-file="${_key}=/dev/stdin" --dry-run=client -o yaml) || {
+    provision::error "Could not prepare Secret ${_ns}/${_name}"
+    return 1
+  }
+  printf '%s\n' "$_doc" | kubectl apply -f - 2>/dev/null || {
+    provision::error "Could not write Secret ${_ns}/${_name} (kubectl's error is not shown, it can hold the values)"
+    return 1
+  }
+}
+
+# Sets a GitHub secret to the value of a variable. The value goes to gh on stdin, not as --body, which
+# every user of this machine could read in the process list. Arguments after the variable go to gh.
+# Usage: provision::gh_secret_set NEXUS_PASSWORD NEXUS_PASSWORD --repo org/app --env prod
+provision::gh_secret_set() { provision::without_xtrace provision::_gh_secret_set "$@"; }
+provision::_gh_secret_set() {
+  local _name="$1" _var="$2"
+  shift 2
+  [[ -n "${!_var:-}" ]] || { provision::error "GitHub secret ${_name}: no value; not set"; return 1; }
+  printf '%s' "${!_var}" | gh secret set "$_name" "$@"
+}
+
 # True when the named variable is non-empty, tested with xtrace off: `[[ -n "$TS_API_TOKEN" ]]`
 # under bash -x prints the key, inside a condition as anywhere else.
 # Usage: if provision::is_set TS_API_TOKEN; then ...

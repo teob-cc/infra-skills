@@ -42,6 +42,8 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=tests/no-network.sh
+source "$REPO/tests/no-network.sh"
 HELM=$(command -v helm || true)
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/home"
@@ -772,7 +774,7 @@ echo "== 6. failed reads, and secrets under bash -x"
 mkdir "$WORK/fast"; printf '#!/bin/bash\n' >"$WORK/fast/sleep"; chmod +x "$WORK/fast/sleep"
 run() { # run <tag> <script> [argument...]: that script of tools/k3s; output in $WORK/<tag>.out, exit code in .rc
   local tag=$1 script=$2 rc=0; shift 2
-  (unset HARBOR_ADMIN_PASSWORD; CF_API_TOKEN=cf-marker PATH="$WORK/fast:$PATH" bash ${X:+-x} "$REPO/tools/k3s/$script.sh" fake "$@") \
+  (unset HARBOR_ADMIN_PASSWORD; CF_API_TOKEN=${CF-cf-marker} PATH="$WORK/fast:$PATH" bash ${X:+-x} "$REPO/tools/k3s/$script.sh" fake "$@") \
     >"$WORK/$tag.out" 2>&1 </dev/null || rc=$?
   echo "$rc" >"$WORK/$tag.rc"
 }
@@ -981,6 +983,17 @@ check "identity.sh, no Dex, no release: applies the OAuth Secret and installs De
 check "identity.sh, bash -x: traced, without GitHub's client secret and the App's key" bash -c 'grep -q "^+ " "$1" && [[ "$2" == yes ]]' _ \
   "$WORK/i-x.out" "$(none "$WORK/i-x.out" github-marker not-a-key && echo yes)"
 check "identity.sh, bash -x: neither in an argument" none "$STUB_LOG" github-marker not-a-key
+CF='cf-marker $x "q" \b é'
+fresh i-cf; newtmp; X=1 STUB_THERE=$ALL STUB_READ="deploy cert-manager" STUB_READ_IS=absent STUB_HELM_LIST=$(release dex sso) \
+  TMPDIR=$T PATH="$WORK/argv:$PATH" identity i-cf
+check "identity.sh, bash -x, no cert-manager: traced, without the Cloudflare token" bash -c 'grep -q "^+ " "$1" && ! grep -q cf-marker "$1"' _ "$WORK/i-cf.out"
+check "identity.sh: the Cloudflare token is in no argument" bash -c '! grep -q cf-marker "$1"' _ "$STUB_LOG"
+check "identity.sh: the Secret has the Cloudflare token to the byte" test \
+  "$(yq -N 'select(.metadata.name == "cloudflare-api-token") | .metadata.namespace + " " + .data["api-token"]' "$STUB_LOG.applied")" = "cert-manager $(printf %s "$CF" | base64 | tr -d '\n')"
+fresh i-cf-reject; STUB_APPLY_FAIL=cloudflare-api-token STUB_THERE=$ALL STUB_READ="deploy cert-manager" STUB_READ_IS=absent identity i-cf-reject
+check "identity.sh, the Cloudflare Secret is rejected: stops, names it, without the token" bash -c \
+  '[[ "$1" != 0 ]] && grep -q "Could not write Secret cert-manager/cloudflare-api-token" "$2" && ! grep -q "cf-marker\|All validations passed" "$2"' _ "$(rc i-cf-reject)" "$WORK/i-cf-reject.out"
+unset CF
 fresh i-restart; STUB_RESTART_FAIL=1 STUB_THERE=$ALL STUB_HELM_LIST=$(release dex sso) identity i-restart
 check "identity.sh --skip-pomerium, Dex cannot be restarted after a change of the orgs: exits non-zero, not 'all validations passed'" bash -c \
   '[[ "$1" != 0 && "$2" -gt 0 ]] && ! grep -q "All validations passed" "$3"' _ "$(rc i-restart)" "$(writes ConfigMap/dex-config)" "$WORK/i-restart.out"
