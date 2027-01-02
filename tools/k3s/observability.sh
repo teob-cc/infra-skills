@@ -518,11 +518,9 @@ _ensure_grafana_pg_readonly() {
   fi
 
   if [[ -z "$pw" ]]; then
-    if command -v openssl >/dev/null 2>&1; then
-      pw="$(openssl rand -base64 32 | tr -d '\n' | tr -d '=/+' | cut -c1-32)"
-    else
-      pw="$(dd if=/dev/urandom bs=1 count=48 2>/dev/null | base64 | tr -d '\n' | tr -d '=/+' | cut -c1-32)"
-    fi
+    provision::random_base64 pw 32 || return 1
+    pw=${pw//[+\/=]/}
+    pw=${pw:0:32}
     log "Generated a ${UCE_PG_RO_ROLE} password for this cluster."
   fi
 
@@ -544,8 +542,11 @@ _ensure_grafana_pg_readonly() {
   fi
 
   # Password goes in on stdin, never in argv - `-v pw=...` would expose it in the
-  # pod's process list. Single quotes are doubled for the psql \set literal.
-  local pw_sql="${pw//"'"/"''"}"
+  # pod's process list. In the quoted value of \set, psql takes a backslash as the start of an
+  # escape, so each one is doubled, and so is each single quote.
+  local pw_sql quote="'"
+  pw_sql=${pw//\\/\\\\}
+  pw_sql=${pw_sql//$quote/$quote$quote}
 
   if ! kubectl -n "$pg_ns" exec -i "$pg_pod" -c postgres -- \
          psql -U postgres -d "$UCE_PG_DATABASE" -v ON_ERROR_STOP=1 -q \
@@ -1113,7 +1114,10 @@ _prometheus_export_ensure_secret() {
       ;;
     *) log "Generating the export credential (Secret ${ns}/${PROMETHEUS_EXPORT_SECRET}, user ${PROMETHEUS_EXPORT_USER})" ;;
   esac
-  openssl rand -base64 48 | tr -d '\n=/+' | head -c 40 | \
+  local pw
+  provision::random_base64 pw 48 || return 1
+  pw=${pw//[+\/=]/}
+  printf '%s' "${pw:0:40}" | \
     jq -Rs --arg n "$PROMETHEUS_EXPORT_SECRET" --arg ns "$ns" --arg u "$PROMETHEUS_EXPORT_USER" \
       '{apiVersion: "v1", kind: "Secret", type: "kubernetes.io/basic-auth",
         metadata: {name: $n, namespace: $ns}, stringData: {username: $u, password: .}}' | \
@@ -1336,11 +1340,10 @@ _resolve_grafana_admin_password() {
     log "Grafana admin password: reusing the one in secret/grafana (admin-password)."
     return 0
   fi
-  if command -v openssl >/dev/null 2>&1; then
-    GRAFANA_ADMIN_PASSWORD="$(openssl rand -base64 32 | tr -d '\n' | tr -d '=/' | cut -c1-24)"
-  else
-    GRAFANA_ADMIN_PASSWORD="$(dd if=/dev/urandom bs=1 count=32 2>/dev/null | base64 | tr -d '\n' | tr -d '=/' | cut -c1-24)"
-  fi
+  local pw
+  provision::random_base64 pw 32 || return 1
+  pw=${pw//[\/=]/}
+  GRAFANA_ADMIN_PASSWORD=${pw:0:24}
   log "Grafana admin password: none in secret/grafana yet (first install) - generated one."
 }
 
