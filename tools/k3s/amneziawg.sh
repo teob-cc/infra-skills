@@ -241,7 +241,7 @@ if [[ ! -f "$SOPS_FILE" ]]; then
   generate_secrets
 fi
 provision::use_default_age_key 2>/dev/null || true
-sops -d "$SOPS_FILE" | kubectl apply -f - >/dev/null
+provision::apply_sops_secrets "$SOPS_FILE" "Secrets awg-server and awg-nexus-reader" >/dev/null || exit 1
 info "✓ Secrets awg-server and awg-nexus-reader applied from secrets.sops/${SECRET_FILE}"
 
 # ============================================================================

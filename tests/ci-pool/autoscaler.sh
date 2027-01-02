@@ -86,6 +86,10 @@ done
 check "... and none of these changed anything" bash -c '! grep -qE "POST|DELETE|kubectl .*(apply|delete)" "$STUB_LOG"'
 check "check" up check
 check "... changes nothing" bash -c '! grep -qE "POST|DELETE|kubectl .*(apply|delete)" "$STUB_LOG"'
+: >"$STUB_STATE/no-secret"
+refuses "up: the token's Secret is refused" "Could not write Secret cluster-autoscaler/ci-autoscaler-token" up up
+check "... and the token is not shown" bash -c '! "$@" 2>&1 | grep -q stubtoken' _ env PATH="$HERE/up:$PATH" CI_DOWN_SECONDS=0 "$AS" fake up --ssh-key "$WORK/key"
+rm -f "$STUB_STATE/no-secret" "$STUB_STATE/firewall"; : >"$STUB_LOG"
 check "up" up up
 check "the firewall is made" grep -q "POST /firewalls" "$STUB_LOG"
 check "the keeper gets its settings from the cluster" q '.k3sVersion == "v1.36.7+k3s1" and .natIps == ["203.0.113.7"] and .gate.server == "10.90.0.1"' "$STUB_STATE/host/config.json"

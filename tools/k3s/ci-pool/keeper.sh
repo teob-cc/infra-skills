@@ -229,7 +229,8 @@ rotate() {
   jq -n --arg ns "$NAMESPACE" --arg name "$DEPLOYMENT-nodes" --arg image "$(cfg .image)" --slurpfile n "$RUN/nodeconfigs.json" '{
       apiVersion: "v1", kind: "Secret", metadata: {name: $name, namespace: $ns}, type: "Opaque",
       stringData: {"cluster.json": ({imagesForArch: {amd64: $image}, nodeConfigs: $n[0]} | tojson)}}' |
-    kc apply --server-side --force-conflicts --field-manager=infra-ci-keeper -f - >/dev/null || { err "Cannot write the autoscaler's node settings"; return 1; }
+    kc apply --server-side --force-conflicts --field-manager=infra-ci-keeper -f - >/dev/null 2>&1 || {
+    err "Cannot write the autoscaler's node settings, Secret $NAMESPACE/$DEPLOYMENT-nodes (kubectl's error is not shown, it can hold the nodes' keys)"; return 1; }
   jq --arg d "$DIGEST" --argjson now "$NOW" '.digest = $d | .tokenAt = $now' "$RUN/state.json" | save "$VAR/state.json"
 }
 

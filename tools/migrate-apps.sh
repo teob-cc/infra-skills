@@ -223,7 +223,7 @@ phase_artifacts() {
 
 # ---------------------------------------------------------------------------
 phase_secrets() {
-  local n i from to names
+  local n i from to names rc=0
   n=$(p '.secrets | length // 0')
   local desc=()
   for ((i = 0; i < n; i++)); do desc+=("$(p ".secrets[$i].from") -> $(p ".secrets[$i].to"): $(p ".secrets[$i].names | join(\" \")")"); done
@@ -242,15 +242,18 @@ phase_secrets() {
       fi
       ks -n "$from" get secret "$s" -o json \
         | jq --arg ns "$to" --arg src "$SRC_ENV" '{apiVersion:"v1", kind:"Secret", type:.type, metadata:{name:.metadata.name, namespace:$ns, labels:{"infra-skills/migrated-from":$src}}, data:.data}' \
-        | kd apply -f - >/dev/null && log "secret $from/$s -> $DST_ENV $to/$s"
+        | kd apply -f - >/dev/null 2>&1 && log "secret $from/$s -> $DST_ENV $to/$s" ||
+        { err "secret $from/$s could not be copied to $DST_ENV $to/$s (the error of kubectl apply is not shown, it can hold the values)"; rc=1; }
     done
   done
   n=$(p '.secretRewrites | length // 0')
   for ((i = 0; i < n; i++)); do
     local ns sec key val
     ns=$(p ".secretRewrites[$i].namespace"); sec=$(p ".secretRewrites[$i].secret"); key=$(p ".secretRewrites[$i].key"); val=$(p ".secretRewrites[$i].value")
-    kd -n "$ns" patch secret "$sec" --type merge -p "{\"data\":{\"$key\":\"$(printf '%s' "$val" | base64 | tr -d '\n')\"}}" >/dev/null && log "secret $ns/$sec: $key rewritten"
+    kd -n "$ns" patch secret "$sec" --type merge -p "{\"data\":{\"$key\":\"$(printf '%s' "$val" | base64 | tr -d '\n')\"}}" >/dev/null 2>&1 && log "secret $ns/$sec: $key rewritten" ||
+      { err "secret $ns/$sec on $DST_ENV: $key could not be rewritten (kubectl's error is not shown, it can hold the value)"; rc=1; }
   done
+  return $rc
 }
 
 # ---------------------------------------------------------------------------

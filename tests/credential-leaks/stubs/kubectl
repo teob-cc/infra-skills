@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stand-in for kubectl. Arguments go to STUB_LOG. Secrets are folders, STUB_STATE/secrets/<ns>/<name>/<key>:
 # `get secret` reads them, `create secret generic` and `apply` (a file or a folder) write them, `delete secret`
-# removes them. As the API server does, `apply` refuses a value that is not a string. STUB_APPLY_FAILS,
+# removes them, `patch secret` changes one. As the API server does, `apply` refuses a value that is not a string. STUB_APPLY_FAILS,
 # STUB_CREATE_FAILS and STUB_DELETE_FAILS make these fail, with the Secret in the error. `exec` of curl and cqlsh goes to their
 # stand-ins and of `sh -c` to a real sh (in a container: the arguments there are logged as well); of another
 # command its stdin is kept in STUB_STATE/exec.stdin and STUB_EXEC_OUT is printed.
@@ -12,7 +12,7 @@ args=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     -n|--namespace) ns=$2; shift 2 ;;
-    --request-timeout=*) shift ;;
+    --request-timeout=*|--server-side|--force-conflicts|--field-manager=*) shift ;;
     --) args+=("$@"); break ;;
     *) args+=("$1"); shift ;;
   esac
@@ -36,7 +36,7 @@ case "$1 $2" in
   "get secret")
     dir="$STUB_STATE/secrets/$ns/$3"
     if [[ $line == *" -o json "* && -d $dir ]]; then
-      for k in "$dir"/*; do jq -n --arg k "${k##*/}" --arg v "$(base64 <"$k" | tr -d '\n')" '{($k): $v}'; done | jq -s '{data: add}'; exit
+      for k in "$dir"/*; do jq -n --arg k "${k##*/}" --arg v "$(base64 <"$k" | tr -d '\n')" '{($k): $v}'; done | jq -s --arg n "$3" --arg ns "$ns" '{metadata: {name: $n, namespace: $ns}, type: "Opaque", data: add}'; exit
     fi
     [[ -d $dir || $line != *--ignore-not-found* ]] || exit 0
     [[ -d $dir ]] || { echo "Error from server (NotFound): secrets \"$3\" not found" >&2; exit 1; }
@@ -57,6 +57,9 @@ case "$1 $2" in
     done
     if [[ -z $dry && -n ${STUB_CREATE_FAILS:-} ]]; then echo "error: the patch: $(jq -r '.data[] | @base64d' <<<"$doc")" >&2; exit 1; fi
     if [[ -n $dry ]]; then printf '%s\n' "$doc"; else store <<<"$doc"; echo "secret/$name created"; fi ;;
+  "patch secret")   # patch secret <name> --type merge -p <JSON>
+    if [[ -n ${STUB_APPLY_FAILS:-} ]]; then echo "error: the patch: ${!#}" >&2; exit 1; fi
+    for k in $(jq -r '.data | keys[]' <<<"${!#}"); do jq -j --arg k "$k" '.data[$k] | @base64d' <<<"${!#}" >"$STUB_STATE/secrets/$ns/$3/$k"; done ;;
   "delete secret")
     [[ -z ${STUB_DELETE_FAILS:-} ]] || { echo "Error from server (Forbidden)" >&2; exit 1; }
     rm -r "$STUB_STATE/secrets/$ns/$3" ;;

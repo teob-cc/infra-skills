@@ -97,6 +97,13 @@ check "... and no key changes under it" bash -c '[[ $(cat "$STUB_STATE/keys-made
 rm "$S/no-stop"; run
 check "... and the next run puts it right" bash -c '[[ $(cat "$STUB_STATE/replicas") == 1 && $(cat "$STUB_STATE/tokens") == 2 ]]'
 
+fresh; : >"$S/no-secret"
+check "node settings that the API server refuses are a problem" bash -c '! "$0" run >"$1" 2>&1' "$KEEPER" "$WORK/out"
+check "... which names the Secret" says "Secret cluster-autoscaler/ci-autoscaler-nodes"
+check "... and shows no key or join token" bash -c '! grep -qE "PRIVATE_KEY|JOIN_TOKEN|the patch" "$0"' "$WORK/out"
+rm "$S/no-secret"; run
+check "... and the next run puts it right" test -s "$S/secret.json"
+
 fresh; run
 servers "$(server 7 $A-aa $A 0)"; nodes "$(node $A-aa hcloud://7 10.90.0.50)"; at 3700; run
 check "started hours are counted whole" metric month_cost_euros 0.2

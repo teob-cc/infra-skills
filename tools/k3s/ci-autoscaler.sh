@@ -343,7 +343,8 @@ do_up() {
   render_manifest | jq '.items[0]' | kubectl apply --server-side --field-manager=infra-skills-ci-autoscaler -f - >/dev/null
   jq -n --arg ns "$NAMESPACE" --arg name "$NAME-token" --rawfile t <(printf '%s' "$HCLOUD_TOKEN") '{apiVersion: "v1", kind: "Secret",
       metadata: {name: $name, namespace: $ns}, type: "Opaque", stringData: {token: $t}}' |
-    kubectl apply --server-side --field-manager=infra-skills-ci-autoscaler -f - >/dev/null
+    kubectl apply --server-side --field-manager=infra-skills-ci-autoscaler -f - >/dev/null 2>&1 ||
+    die "Could not write Secret $NAMESPACE/$NAME-token (kubectl's error is not shown, it can hold the token)"
   apply_manifest
   install_keeper
   log "Installed. At most $CI_BURST_SERVERS server(s) of $CI_BURST_TYPES, €$CI_BURST_MONTHLY_LIMIT per month"

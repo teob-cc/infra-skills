@@ -665,6 +665,52 @@ check "grafana-pg: the re-run gives the role the Secret's password" state_got gr
 check "grafana-pg: which the Secret still has" state_got grafana-pg secrets/observability/grafana-pg/password LEAKold
 check "grafana-pg: no secret in the output" no_secret "$WORK/grafana-pg.out"
 
+# The API server refuses a Secret, and its error shows the patch: none of that is shown, and the message names
+# the Secret and the file. An error of sops is one of sops, and is shown.
+printf '#!/bin/bash\n[[ -z ${STUB_SOPS_FAILS:-} ]] || { echo "no key could decrypt the data" >&2; exit 1; }\ncat "${!#}"\n' >"$WORK/bin/sops"; chmod +x "$WORK/bin/sops"
+mkdir -p "$FAKE/secrets.sops"
+printf 'kind: Secret\nmetadata: {name: sec-1, namespace: vpn}\nstringData: {key: LEAKvalue}\n' | tee "$FAKE/secrets.sops/wireguard.yaml" >"$FAKE/secrets.plain/wireguard.yaml"
+{ echo 'SOPS_FILE=$ENVS_ROOT/fake/secrets.sops/wireguard.yaml SECRET_FILE=wireguard.yaml'
+  grep -E 'SOPS_FILE.*(kubectl apply|Secrets awg)|^(sops|provision::apply_sops).*"\$SOPS_FILE"' "$T/k3s/amneziawg.sh" | head -1; echo 'echo applied'; } | piece apply-amneziawg
+{ echo 'NAMESPACE_WG=vpn'; fn "$T/k3s/wireguard.sh" do_apply_secrets; echo 'do_apply_secrets; echo applied'; } | piece apply-wireguard
+{ echo 'PLAIN=$ENVS_ROOT/fake/secrets.plain/wireguard.yaml NS=vpn TO_SECRET=sec-1 TO_ENV=fake; kto() { kubectl "$@"; }'
+  awk '/^ *kto apply -f "\$PLAIN"/ { on = 1 } on { print } on && /exit 1; }/ { exit }' "$T/k3s/grafana-remote-prometheus.sh"; echo 'echo applied'; } | piece apply-grafana
+{ echo 'SRC_ENV=old DST_ENV=fake PLAN=$1; confirm() { :; }; ks() { kubectl "$@"; }; kd() { kubectl "$@"; }'
+  grep '^p() ' "$T/migrate-apps.sh"; fn "$T/migrate-apps.sh" phase_secrets; echo 'phase_secrets; echo applied'; } | piece apply-migrate
+printf 'secrets:\n  - {from: nexus, to: app, names: [nexus-deployment-credentials, nexus-admin-credentials]}\n' >"$WORK/plan-copy.yaml"
+printf 'secretRewrites:\n  - {namespace: nexus, secret: nexus-admin-credentials, key: username, value: LEAKrewritten}\n' >"$WORK/plan-rewrite.yaml"
+apply_ok() { run "$1" bash "$WORK/$2.sh" ${3:-}; check "$1: applied" out_has "$1" applied; check "$1: $4" state_got "$1" "$5" "$6"; }
+refused() { # refused <tag> <piece> <argument> <text...>
+  local t=$1 p=$2 a=$3 w; shift 3
+  STUB_APPLY_FAILS=1 run "$t" bash "$WORK/$p.sh" $a
+  check "$t: the run fails" rc_is "$t" 1
+  check "$t: nothing of the Secret is shown" no_secret "$WORK/$t.out"
+  check "$t: the API server was asked" grep -qE '^kubectl .*(apply|patch)' "$WORK/$t.args"
+  for w in "$@"; do check "$t: names $w" out_has "$t" "$w"; done
+}
+sops_fails() { # sops_fails <tag> <piece>
+  STUB_SOPS_FAILS=1 run "$1" bash "$WORK/$2.sh"
+  check "$1: the run fails" rc_is "$1" 1
+  check "$1: sops's error is shown" out_has "$1" "no key could decrypt the data"
+  check "$1: and not taken for one of kubectl" out_has "$1" "Could not decrypt"
+}
+apply_ok awg-apply apply-amneziawg "" "the Secret is there" secrets/vpn/sec-1/key LEAKvalue
+refused awg-refused apply-amneziawg "" awg-server awg-nexus-reader secrets.sops/wireguard.yaml
+sops_fails awg-sops apply-amneziawg
+apply_ok wg-apply apply-wireguard "" "the Secret is there" secrets/vpn/sec-1/key LEAKvalue
+refused wg-refused apply-wireguard "" wg-portal-secrets secrets.sops/wireguard.yaml
+sops_fails wg-sops apply-wireguard
+rm -r "$FAKE/secrets.sops" "$WORK/bin/sops"
+apply_ok wg-plain apply-wireguard "" "the Secret is there" secrets/vpn/sec-1/key LEAKvalue
+refused wg-plain-refused apply-wireguard "" wg-portal-secrets secrets.plain/wireguard.yaml
+apply_ok gf-apply apply-grafana "" "the Secret is there" secrets/vpn/sec-1/key LEAKvalue
+refused gf-refused apply-grafana "" "Secret vpn/sec-1"
+apply_ok migrate-copy apply-migrate "$WORK/plan-copy.yaml" "the Secret is copied" secrets/app/nexus-deployment-credentials/password "$NEXUS_PW"
+refused migrate-copy-refused apply-migrate "$WORK/plan-copy.yaml" app/nexus-deployment-credentials app/nexus-admin-credentials
+apply_ok migrate-rewrite apply-migrate "$WORK/plan-rewrite.yaml" "the value is rewritten" secrets/nexus/nexus-admin-credentials/username LEAKrewritten
+refused migrate-rewrite-refused apply-migrate "$WORK/plan-rewrite.yaml" nexus/nexus-admin-credentials
+rm "$FAKE/secrets.plain/wireguard.yaml"
+
 # sops/apply.sh: the comparison with secrets.plain, and a dry run.
 printf '#!/bin/bash\ncat "${!#}"\n' >"$WORK/bin/sops"; chmod +x "$WORK/bin/sops"   # "encrypted" is the same as plain here
 SOPS="$FAKE/secrets.sops"; mkdir -p "$SOPS"

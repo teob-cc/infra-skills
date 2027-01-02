@@ -2957,6 +2957,22 @@ provision::_apply_secret_value() {
   }
 }
 
+# Applies an encrypted manifest of Secrets. sops's own error is shown; kubectl's is not, because a refused
+# update prints the Secret's patch. Prints what kubectl apply prints.
+# Usage: provision::apply_sops_secrets FILE "Secrets awg-server and awg-nexus-reader"
+provision::apply_sops_secrets() {
+  local _st
+  sops -d "$1" | kubectl apply -f - 2>/dev/null || {
+    _st=("${PIPESTATUS[@]}")
+    if [[ ${_st[0]} != 0 ]]; then
+      provision::error "Could not decrypt $1 (sops's error is above); $2 not applied"
+    else
+      provision::error "Could not apply $2 from $1 (kubectl's error is not shown, it can hold the values)"
+    fi
+    return 1
+  }
+}
+
 # Sets a GitHub secret to the value of a variable. The value goes to gh on stdin, not as --body, which
 # every user of this machine could read in the process list. Arguments after the variable go to gh.
 # Usage: provision::gh_secret_set NEXUS_PASSWORD NEXUS_PASSWORD --repo org/app --env prod

@@ -208,7 +208,8 @@ provision::assert_plaintext_ignored "$PLAIN" || exit 1
   umask 077
   mkdir -p "$(dirname "$PLAIN")" || exit 1
   printf '%s' "$new_secret" | yq -p json -o yaml '.' - > "$PLAIN" || exit 1
-  kto apply -f "$PLAIN" >/dev/null || { err "Could not apply ${NS}/${TO_SECRET} on ${TO_ENV}"; exit 1; }
+  kto apply -f "$PLAIN" >/dev/null 2>&1 || {
+    err "Could not apply Secret ${NS}/${TO_SECRET} on ${TO_ENV} (kubectl's error is not shown, it can hold the passwords)"; exit 1; }
   info "✓ Secret ${NS}/${TO_SECRET} applied on ${TO_ENV} (names: ${names:-none})"
   INFRA_ENVS_ROOT="$TO_ROOT" "$REPO_ROOT/tools/sops/encrypt.sh" "$TO_ENV" "$FILE" >/dev/null || {
     err "tools/sops/encrypt.sh failed on ${FILE}; the cluster has the new Secret, the SOPS copy is the old one"; exit 1; }
