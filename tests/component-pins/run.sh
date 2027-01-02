@@ -121,8 +121,10 @@ cnpg_pins() { # [VAR=value...] -> "<chart> <image tag>" for these env.properties
   env -u CNPG_VERSION -u CNPG_IMAGE_TAG "$@" bash --norc -euc 'source "$1"; echo "$CNPG_VERSION $CNPG_IMAGE_TAG"' _ "$WORK/cnpg-settings.sh"
 }
 read -r PIN_CHART PIN_TAG < <(cnpg_pins)
-{ for f in provision::error provision::without_xtrace provision::xtrace_off provision::xtrace_restore provision::read_live provision::read_secret \
-    provision::apply_secret_value provision::is_set provision::yaml_value provision::random_base64 provision::random_hex; do
+{ sed -n '/^PROVISION_GUARD_[A-Z]*=/p' "$COMMON"
+  for f in provision::error provision::without_xtrace provision::xtrace_off provision::xtrace_restore provision::read_live provision::read_secret \
+    provision::apply_secret_value provision::is_set provision::yaml_value provision::random_base64 provision::random_hex provision::_guard_add provision::_guard_drop \
+    provision::_guard_clean provision::_guard_on_exit provision::_guard_on_signal; do
     grep -E "^$f\\(\\) \\{.*\\}\$" "$COMMON" || fn_if "$COMMON" "$f"
   done
   for f in provision::_read_live provision::_read_secret provision::helm_releases provision::read_helm_release \
@@ -773,6 +775,10 @@ my() {
   got_manifest() { # stdin
     cat > "$WORK/got.yaml"
     [[ "$(yq -N .kind "$WORK/got.yaml")" == Secret ]] || { echo "kubectl $*" >> "$CALLS"; mv "$WORK/got.yaml" "$WORK/exporter.yaml"; [[ "${APPLY:-ok}" == ok ]]; return; }
+    if [[ "$(yq -N '.stringData.MYSQL_PASSWORD // ""' "$WORK/got.yaml")" != "" ]]; then   # an application's Secret
+      echo "kubectl $*" >> "$CALLS"; mv "$WORK/got.yaml" "$WORK/app-secret.yaml"
+      [[ "${APPLY:-ok}" == ok ]] || { echo "error: refused, the patch: $(cat "$WORK/app-secret.yaml")" >&2; return 1; }; return 0
+    fi
     echo "secret $(yq -N .metadata.name "$WORK/got.yaml")" >> "$CALLS"; [[ "${SECRET_WRITE:-ok}" == ok ]] || { echo "error: refused, the patch: $(cat "$WORK/got.yaml")" >&2; return 1; }
     mv "$WORK/got.yaml" "$WORK/secret.yaml"
     yq -N '.data.MYSQL_PASSWORD // "" | @base64d' "$WORK/secret.yaml" | tr -d '\n' > "$WORK/secret-password"
@@ -994,7 +1000,7 @@ check "app credentials: failed GRANT -> exit 1, no Secret" \
 check "app credentials: the password is set after the grant" contains "$(sed '/GRANT/!d; s/.*GRANT//' "$WORK/sql")" "ALTER USER"
 out="$(TRACE=1 my "" "provision_credentials shop")"
 pw="$(yq -r '.stringData.MYSQL_PASSWORD // ""' "$WORK/envs/fake/secrets.plain/shop-db.secret.yaml" 2>/dev/null || true)"
-check "app credentials: applied" bash -c '[[ "$1" == *rc=0 ]] && grep -q "^kubectl apply -f " "$2"' _ "$out" "$CALLS"
+check "app credentials: applied" bash -c '[[ "$1" == *rc=0 ]] && grep -q "^kubectl apply -f " "$2" && [[ "$(yq .stringData.MYSQL_PASSWORD "$3")" == "$4" ]]' _ "$out" "$CALLS" "$WORK/app-secret.yaml" "$pw"
 check "app credentials: bash -x does not print the password" bash -c '[[ -n "$1" && "$2" != *"$1"* ]]' _ "$pw" "$out"
 check "app credentials: a new user has the password of the Secret" [ "$pw" = "$(cat "$WORK/users/shop")" ]
 SHOP_PW=other-pw my "" "provision_credentials shop" >/dev/null
