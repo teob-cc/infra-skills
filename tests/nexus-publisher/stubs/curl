@@ -22,7 +22,7 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   esac
 done
 body=""; [[ "$data" == true ]] && body=$(cat)
-creds=$(sed -n 's/^user = "\(.*\)"$/\1/p' "$cfg" 2>/dev/null); user=${creds%%:*}; pass=${creds#*:}
+creds=$(sed -n 's/^user = "\(.*\)"$/\1/p' "$cfg" 2>/dev/null | sed 's/\\\(.\)/\1/g'); user=${creds%%:*}; pass=${creds#*:}
 path=${url#https://*/}; path="/${path}"
 printf '%s %s %s\n' "$method" "$path" "$user" >> "${STUB_LOG:?}.http"
 [[ -n "$body" ]] && printf '%s %s\n%s\n' "$method" "$path" "$body" >> "${STUB_LOG}.bodies"

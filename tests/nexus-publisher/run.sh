@@ -6,7 +6,8 @@
 #      (browse/read/add/edit, no delete), the role and the user with that role only; writes the Secret file
 #      (mode 600); sets the GitHub environment's secrets and variable; the probe outside the paths gets 403;
 #   2. no password or admin credential reaches stdout, stderr, or the argv of curl, gh or jq, also under bash -x;
-#   3. a rerun changes nothing and keeps the password; --rotate-password changes it everywhere;
+#   3. a rerun changes nothing and keeps the password, whatever characters it has; --rotate-password changes it
+#      everywhere;
 #   4. a lost Secret file with the user present stops before any change; a changed --path updates the selector;
 #   5. --dry-run makes no change; refusals: no --path, a bad path, a built-in user, a missing explicit repo.
 # Usage: tests/nexus-publisher/run.sh
@@ -89,6 +90,19 @@ check "rotate: exits 0" test "$(rc rotate)" = 0
 check "rotate: one write, the password change" bash -c '[[ "$(grep -E "^(POST|PUT) /service" "$1")" == "PUT /service/rest/v1/security/users/teob-cc-publish/change-password admin" ]]' _ "$STUB_LOG.http"
 check "rotate: Nexus, the file and GitHub have the new password" \
   bash -c '[[ "$1" != "$2" && "$(yq -r .stringData.password "$3")" == "$1" && "$(cat "$4")" == "$1" ]]' _ "$(pw)" "$before" "$(SECRET)" "$STUB_STATE/gh-secrets/teob-cc/teob/nexus/NEXUS_PASSWORD"
+
+# A password that the operator put in the file stays the same value, in YAML, in Nexus's login and in GitHub.
+kept() { # kept <tag> <password>
+  printf '%s' "$2" >"$STUB_STATE/passwords/teob-cc-publish"
+  VALUE=$2 yq -i '.stringData.password = strenv(VALUE)' "$(SECRET)"
+  run "$1" "${ARGS[@]}"
+  check "$1: exits 0" test "$(rc "$1")" = 0
+  check "$1: the file has the same value, a string" \
+    bash -c '[[ "$(yq -o=json .stringData.password "$1")" == "$(printf %s "$2" | jq -Rs .)" ]]' _ "$(SECRET)" "$2"
+  check "$1: GitHub has it" bash -c '[[ "$(cat "$1"; echo .)" == "$2." ]]' _ "$STUB_STATE/gh-secrets/teob-cc/teob/nexus/NEXUS_PASSWORD" "$2"
+}
+i=0
+for v in 012345678901234567890123456789 true 'a #b: c' ' blanks ' "q\"uo'te\\\\x"; do i=$((i+1)); kept "kept-$i" "$v"; done
 
 # --- 4. lost file, changed paths --------------------------------------------------------------------------
 mv "$(SECRET)" "$WORK/kept.yaml"; : >"$STUB_LOG.http"; run lost "${ARGS[@]}"

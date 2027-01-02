@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Stand-in for kubectl. Arguments go to STUB_LOG. Secrets are folders, STUB_STATE/secrets/<ns>/<name>/<key>:
-# `get secret` reads them, `create secret generic` and `apply` write them. `exec` of curl and cqlsh goes to their
+# `get secret` reads them, `create secret generic` and `apply` (a file or a folder) write them, `delete secret`
+# removes them. As the API server does, `apply` refuses a value that is not a string. STUB_APPLY_FAILS,
+# STUB_CREATE_FAILS and STUB_DELETE_FAILS make these fail, with the Secret in the error. `exec` of curl and cqlsh goes to their
 # stand-ins and of `sh -c` to a real sh (in a container: the arguments there are logged as well); of another
 # command its stdin is kept in STUB_STATE/exec.stdin and STUB_EXEC_OUT is printed.
 printf 'kubectl %s\n' "$*" >>"${STUB_LOG:?}"
@@ -18,7 +20,11 @@ done
 set -- "${args[@]}"
 store() { # a Secret document, JSON on stdin
   local doc dir k
-  doc=$(cat); dir="$STUB_STATE/secrets/$(jq -r '.metadata.namespace // "'"$ns"'"' <<<"$doc")/$(jq -r .metadata.name <<<"$doc")"
+  doc=$(cat)
+  if jq -e 'select(.kind == "Secret") | (.data // {}) + (.stringData // {}) | any(type != "string")' <<<"$doc" >/dev/null; then
+    echo "Error from server (BadRequest): json: cannot unmarshal number into Go struct field: $doc" >&2; return 1
+  fi
+  dir="$STUB_STATE/secrets/$(jq -r '.metadata.namespace // "'"$ns"'"' <<<"$doc")/$(jq -r .metadata.name <<<"$doc")"
   rm -rf "$dir"; mkdir -p "$dir"
   for k in $(jq -r 'select(.kind == "Secret") | (.data // {}) + (.stringData // {}) | keys[]' <<<"$doc"); do
     jq -j --arg k "$k" '.stringData[$k] // (.data[$k] | @base64d)' <<<"$doc" >"$dir/$k"
@@ -34,6 +40,7 @@ case "$1 $2" in
     fi
     [[ -d $dir || $line != *--ignore-not-found* ]] || exit 0
     [[ -d $dir ]] || { echo "Error from server (NotFound): secrets \"$3\" not found" >&2; exit 1; }
+    [[ "$line " != *" -o name "* ]] || { echo "secret/$3"; exit; }
     key=$(sed -nE "s/.*\{\.data\.([A-Za-z_.-]+)\}.*/\1/p" <<<"$line")
     [[ -z $key || ! -f $dir/$key ]] || base64 <"$dir/$key" | tr -d '\n' ;;
   "create secret")
@@ -48,10 +55,18 @@ case "$1 $2" in
       esac
       doc=$(jq --arg k "${a%%=*}" --arg v "$v" '.data[$k] = $v' <<<"$doc")
     done
+    if [[ -z $dry && -n ${STUB_CREATE_FAILS:-} ]]; then echo "error: the patch: $(jq -r '.data[] | @base64d' <<<"$doc")" >&2; exit 1; fi
     if [[ -n $dry ]]; then printf '%s\n' "$doc"; else store <<<"$doc"; echo "secret/$name created"; fi ;;
-  "apply -f")
+  "delete secret")
+    [[ -z ${STUB_DELETE_FAILS:-} ]] || { echo "Error from server (Forbidden)" >&2; exit 1; }
+    rm -r "$STUB_STATE/secrets/$ns/$3" ;;
+  "apply --dry-run=client"|"apply -f")
+    [[ -z ${STUB_APPLY_WARNS:-} ]] || echo "Warning: $STUB_APPLY_WARNS" >&2
+    [[ $2 == -f ]] || { echo "secret/x configured (dry run)"; exit; }
+    if [[ -d $3 ]]; then cat "$3"/* >/dev/null; echo "secret configured"; exit; fi
     if [[ -n ${STUB_APPLY_FAILS:-} ]]; then echo "error: the patch: $(cat "${3/#-//dev/stdin}")" >&2; exit 1; fi
-    yq -o=json -I=0 . "${3/#-//dev/stdin}" | while IFS= read -r doc; do store <<<"$doc"; done; echo "secret configured" ;;
+    yq -o=json -I=0 . "${3/#-//dev/stdin}" | while IFS= read -r doc; do store <<<"$doc" || exit 1; done || exit 1
+    echo "secret configured" ;;
   "exec "*)
     while [[ $1 != -- ]]; do shift; done; shift
     printf 'in the container: %s\n' "$*" >>"$STUB_LOG"
@@ -61,6 +76,7 @@ case "$1 $2" in
       cat) cat "$STUB_STATE/$(basename "$2")" ;;
       *) [[ $line != *" -i "* ]] || cat >"$STUB_STATE/exec.stdin"; printf '%s\n' "${STUB_EXEC_OUT-1}" ;;
     esac ;;
+  "get perconaservermysql") echo ready ;;
   "get nodes") case $line in *--no-headers*) echo "node Ready" ;; *conditions*) echo True ;; *) echo v1.33 ;; esac ;;
   "get pods"|"get pod") case $line in *status.phase*) printf Running ;; *conditions*) printf True ;; *) printf 'pod-0' ;; esac ;;
   "logs "*) echo 1400 ;;

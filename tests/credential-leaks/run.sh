@@ -8,12 +8,15 @@
 #   2. have no secret, plain or base64, in a logged argument list or in the output with the trace;
 #   3. still give the receiver (server, Secret, GitHub, container) exactly the right value.
 #
+#   0. the checks themselves find what they look for
 #   a. what the stand-in reads from a curl config is what the real curl reads from it
+#   a2. files with credentials (age keys, env.properties), read with the trace on
 #   b. whole scripts: validate-keys, preflight-cluster, registry-credentials, provision-org-secrets,
 #      setup-gh-runner, get-github-token, postgres-dump
 #   c. parts of scripts: architecture-doc, the two Hetzner scripts, provision-gpu-host, nexus, amneziawg,
 #      scylla, mysql, postgres
-#   d. failures: what is shown, and that the run stops
+#   d. a value arrives exactly as it is, through YAML, a shell file or stdin, whatever characters it has
+#   e. failures: what is shown, that the run stops, and that nobody is locked out
 # Usage: tests/credential-leaks/run.sh
 # shellcheck disable=SC2016,SC2034,SC2089,SC2090
 set -euo pipefail
@@ -40,7 +43,7 @@ ROBOT_PW="LEAKrobot$ODD" CF="LEAKcf-Tok_1+/x=" TS="tskey-api-LEAKts-1"
 HARBOR_PW="LEAKharbor$ODD" NEXUS_PW="LEAKnexus$ODD" ADMIN_PW="LEAKadmin$ODD" PG_PW="LEAKpg$ODD" MY_PW="LEAKmy$ODD"
 CQL_PW="LEAKcql$ODD"
 export STUB_INSTALL_TOKEN="ghs_LEAKinst$ODD" STUB_REG_TOKEN='LEAKreg-Tok$x' STUB_RESCUE_PASSWORD="LEAKrescue$ODD"
-export STUB_ROBOT_SECRET="LEAKhr$ODD" STUB_AUTHKEY='tskey-auth-LEAKkey-1' STUB_RAND='LEAKrand/Gen+1='
+export STUB_ROBOT_SECRET="LEAKhr$ODD" STUB_AUTHKEY='tskey-auth-LEAKkey-1' STUB_RAND='LEAKrand/Gen+1/abcdefghijklmnopq'   # as long as 24 bytes in base64
 openssl genrsa -out "$WORK/key.pem" 2048 2>/dev/null; openssl rsa -in "$WORK/key.pem" -pubout -out "$WORK/key.pub" 2>/dev/null
 
 ENVS="$WORK/repo/envs"; SHARED="$ENVS/shared/secrets.plain"; FAKE="$ENVS/fake"
@@ -227,7 +230,6 @@ each registry "gh gets the token of the installation" state_got gh/token "$STUB_
 each registry "the repository gets the Harbor password" state_got gh/fake-org/app/HARBOR_PASSWORD "$HARBOR_PW"
 each registry "the repository gets the Nexus password" state_got gh/fake-org/app/NEXUS_PASSWORD "$NEXUS_PW"
 both setup-local bash "$T/k3s/registry-credentials.sh" --setup-local
-check "setup-local: the file has the Nexus password" grep -qxF "export NEXUS_PASSWORD=$NEXUS_PW" "$HOME/nexus-env.sh"
 
 both orgsecrets bash "$T/k3s/provision-org-secrets.sh" fake
 each orgsecrets "GitHub gets a JWT of the App" jwt_ok
@@ -389,7 +391,6 @@ each nexus "the Secret has the user" state_got secrets/nexus/nexus-deployment-cr
 each nexus "Maven repositories are made with the login" sent POST /repositories/maven/ "admin:$ADMIN_PW"
 each nexus "npm repositories are made with the login" sent POST /repositories/npm/ "admin:$ADMIN_PW"
 each nexus "the realms are set with the login" sent PUT /security/realms/active "admin:$ADMIN_PW"
-check "nexus: the local file has the password" has "$FAKE/secrets.plain/nexus-env.sh" "launchctl setenv NEXUS_PASSWORD $STUB_RAND"
 { echo "$nexus_vars"; fn "$T/k3s/nexus.sh" store_admin_password; echo 'store_admin_password'; } | piece nexus-admin
 no_admin() { rm -r "$STUB_STATE/secrets/nexus/nexus-admin-credentials"; }
 BEFORE=no_admin; export STUB_INITIAL="$ADMIN_PW"
@@ -405,14 +406,14 @@ for STUB_NEXUS_USERS in '[]' '[{"userId":"vpn-reader"}]'; do
   export STUB_NEXUS_USERS
   t=awg-new; [[ $STUB_NEXUS_USERS == '[]' ]] || t=awg-reset
   both $t bash "$WORK/awg.sh"
-  pass=LEAKrandGen1   # STUB_RAND without /, + and =, as the script makes it
+  pass=LEAKrandGen1abcdefghijklmnopq   # STUB_RAND without /, + and =, as the script makes it
   if [[ $t == awg-new ]]; then
     each $t "the user is made with the new password" sent POST /security/users "admin:$ADMIN_PW" \
       '{"userId":"vpn-reader","firstName":"VPN","lastName":"Reader","emailAddress":"vpn-reader@local","password":"'$pass'","status":"active","roles":["vpn-read"]}'
   else
     each $t "the user gets the new password" sent PUT /security/users/vpn-reader/change-password "admin:$ADMIN_PW" $pass
   fi
-  check "$t: the file has the same password" has "$FAKE/secrets.plain/awg.secret.yaml" "  password: $pass"
+  check "$t: the file has the same password" test "$(yq -N -r '.stringData.password // ""' "$FAKE/secrets.plain/awg.secret.yaml" | grep .)" = "$pass"
   check "$t: the trace does not have the private key" hasnt "$WORK/$t-x.out" "$(sed -n 's/.*PrivateKey = //p' "$FAKE/secrets.plain/awg.secret.yaml")"
 done
 unset STUB_NEXUS_USERS
@@ -434,7 +435,7 @@ check "cql-fails: the files in the pod are gone" files_gone cql-fails
 unset BEFORE
 { echo "$scylla_vars"; fn "$T/k3s/scylla.sh" superuser_pass cqlsh_stdin cql cql_private ensure_superuser_secret; echo ensure_superuser_secret; } | piece rotate
 both rotate bash "$WORK/rotate.sh"
-rotated=LEAKrand_Gen-1=   # STUB_RAND as the script makes it safe for a URL
+rotated=LEAKrand_Gen-1_abcdefghijklmnopq   # STUB_RAND as the script makes it safe for a URL
 each rotate "cqlsh logs in with the default password" state_got cql.password $'cassandra\n'
 each rotate "cqlsh gets the new password" state_got cql.statement "ALTER ROLE cassandra WITH PASSWORD = '$rotated';"$'\n'
 each rotate "the Secret has the new password" state_got secrets/scylla/scylla-superuser/password "$rotated"
@@ -481,7 +482,232 @@ each pg-sql "opens psql as the superuser" args_have "psql -U postgres -d postgre
 both pg-dump bash "$WORK/postgres.sh" dump_table t1 app
 each pg-dump "dumps the table as the superuser" args_have "pg_dump -U postgres -d app -t t1"
 
-# --- d. failures ------------------------------------------------------------------------------------------------
+# --- d. a value arrives exactly as it is ------------------------------------------------------------------------
+# What YAML or a shell reads as something else when it is not quoted.
+ODD_VALUES=("$NEXUS_PW" 'LEAK #x: y' ' LEAK, blanks ' 012345 true null '1e3' "LEAK'\"\\" $'LEAKline\n')
+yaml_is() { # yaml_is <file> <path> <value>: a string, and this one
+  [[ "$(yq -o=json "$1" | jq -s "[.[] | $2 // empty][0]")" == "$(printf '%s' "$3" | jq -Rs .)" ]]
+}
+all_odd() { # all_odd <check name> <function>: the function gets each value, and the tag of a run; names the first bad one
+  local v i=0 bad=""
+  for v in "${ODD_VALUES[@]}"; do i=$((i+1)); "$2" "$v" "odd-$i" || bad+=" $i"; done
+  [[ -z $bad ]] || echo "  values that did not arrive:$bad"
+  check "$1" test -z "$bad"
+}
+
+# The generated zsh files, read by zsh (bash reads them the same way, where there is no zsh).
+printf '#!/bin/bash\nmkdir -p "$STUB_STATE/launchctl"; printf %%s "$3" >"$STUB_STATE/launchctl/$2"\n' >"$WORK/bin/launchctl"; chmod +x "$WORK/bin/launchctl"
+ZSH=$(command -v zsh || command -v bash)
+nexus_secret() { secret nexus nexus-deployment-credentials password "$VALUE"; }
+setup_local_file() {
+  VALUE=$1 BEFORE=nexus_secret run "$2" bash "$T/k3s/registry-credentials.sh" --setup-local
+  rc_is "$2" 0 || return 1
+  run "$2-read" "$ZSH" -c 'source "$1"; printf %s "$NEXUS_PASSWORD"' _ "$HOME/nexus-env.sh"
+  got "$WORK/$2-read.stdout" "$1" && state_got "$2-read" launchctl/NEXUS_PASSWORD "$1" && state_got "$2-read" launchctl/NEXUS_USERNAME deployment
+}
+all_odd "setup-local: the file gives back exactly the password" setup_local_file
+{ echo "$nexus_vars"; fn "$T/k3s/nexus.sh" write_local_env_file; echo write_local_env_file; } | piece nexus-file
+nexus_file() {
+  VALUE=$1 BEFORE=nexus_secret run "$2" bash "$WORK/nexus-file.sh"
+  rc_is "$2" 0 || return 1
+  run "$2-read" "$ZSH" "$FAKE/secrets.plain/nexus-env.sh"
+  state_got "$2-read" launchctl/NEXUS_PASSWORD "$1" && state_got "$2-read" launchctl/NEXUS_USERNAME deployment
+}
+all_odd "nexus: the local file gives back exactly the password" nexus_file
+
+# Kafka: the password that a run keeps, from the live Secret or from the file.
+kafka_live() { secret kafka app1-kafka-password password "$VALUE"; }
+kafka_keeps() {
+  state_got "$2" secrets/kafka/app1-kafka-password/password "$1" && state_got "$2" secrets/default/app1-kafka/KAFKA_PASSWORD "$1" &&
+    yaml_is "$FAKE/secrets.plain/app1-kafka.secret.yaml" .stringData.password "$1"
+}
+kafka_from_secret() { VALUE=$1 BEFORE=kafka_live run "$2" bash "$WORK/kafka.sh" provision_credentials app1; kafka_keeps "$@"; }
+all_odd "kafka: keeps exactly the password of the live Secret" kafka_from_secret
+kafka_from_file() {
+  { printf 'kind: Secret\nmetadata: {name: other}\nstringData: {password: x}\n---\nkind: Secret\nmetadata: {name: app1-kafka-password}\nstringData:\n  password: '
+    printf '%s' "$1" | jq -Rs .; } >"$FAKE/secrets.plain/app1-kafka.secret.yaml"
+  run "$2" bash "$WORK/kafka.sh" provision_credentials app1; kafka_keeps "$@"
+}
+all_odd "kafka: keeps exactly the password of the file" kafka_from_file
+rm "$FAKE/secrets.plain/app1-kafka.secret.yaml"
+
+{ echo 'NAMESPACE_HARBOR=harbor NODE_PULL_SECRET=harbor-node-pull HARBOR_PRIVATE_PROJECT_NAMES=(p1)'; printf 'REPO_ROOT=%q\n' "$WORK/root"
+  fn "$T/k3s/harbor.sh" store_node_pull_secret; echo 'provision::without_xtrace store_node_pull_secret "$1" "$2" || true'; } | piece node-pull
+node_pull() { run "$2" bash "$WORK/node-pull.sh" 'robot$node "1"' "$1"
+  state_got "$2" secrets/harbor/harbor-node-pull/password "$1" && state_got "$2" secrets/harbor/harbor-node-pull/username 'robot$node "1"'; }
+all_odd "harbor: the nodes' Secret has exactly the robot's password" node_pull
+rm "$FAKE/secrets.plain/harbor-node-pull.yaml"
+
+{ echo 'grafana_values=$STUB_STATE/values.yaml GRAFANA_IMAGE_TAG=1'
+  awk '/admin_password_yaml|^  cat > "\$grafana_values" <<EOF/ { on = 1 } on && /^image:/ { print "EOF"; exit } on { print }' "$T/k3s/observability.sh"
+  echo ': "the trace is back"'; } | piece grafana-values
+grafana_values() { GRAFANA_ADMIN_PASSWORD=$1 run "$2" bash "$WORK/grafana-values.sh"; yaml_is "$WORK/$2.state/values.yaml" .adminPassword "$1"; }
+all_odd "observability: Helm gets exactly the Grafana password" grafana_values
+GRAFANA_ADMIN_PASSWORD=$ADMIN_PW both grafana-values bash "$WORK/grafana-values.sh"
+check "grafana-values-x: the trace comes back" traced grafana-values-x 'the trace is back'
+
+# Generated passwords: one of digits only is still a string (kubectl refuses a number).
+DIGITS=01234567890123456789012345678901
+{ echo 'NAMESPACE_SCYLLA=scylla SCYLLA_POD=scylla-0 SUPERUSER_SECRET=scylla-superuser SCYLLA_CLUSTER_NAME=scylla SCYLLA_MEMBERS=1 SCYLLA_RF=1 SCYLLA_DC=dc1'
+  echo 'CONTACT_POINTS=scylla-client.scylla:9042; require_cluster() { :; }'
+  fn "$T/k3s/scylla.sh" superuser_pass has_superuser_pass cqlsh_stdin cql cql_private ensure_superuser_secret provision_credentials; echo 'provision_credentials "$1"'; } | piece scylla-app
+app_file="$FAKE/secrets.plain/app1-cassandra.secret.yaml"
+BEFORE=cql_secret
+both scylla-app bash "$WORK/scylla-app.sh" app1
+each scylla-app "the application's Secret has the role's password" state_got secrets/default/app1-cassandra/CASSANDRA_PASSWORD "$rotated"
+each scylla-app "the role gets it" state_has cql.log "ALTER ROLE app1 WITH PASSWORD = '$rotated';"
+STUB_RAND=$DIGITS run scylla-digits bash "$WORK/scylla-app.sh" app1
+check "scylla-digits: the Secret is written" state_got scylla-digits secrets/default/app1-cassandra/CASSANDRA_PASSWORD "$DIGITS"
+check "scylla-digits: the file has a string" yaml_is "$app_file" .stringData.CASSANDRA_PASSWORD "$DIGITS"
+unset BEFORE
+{ echo 'NAMESPACE_MYSQL=mysql MYSQL_CLUSTER_NAME=mysql-cluster; get_mysql_host() { echo mysql.fake; }; live_mysql_pod() { echo pod-0; }'
+  echo 'mysql_root() { cat >>"$STUB_STATE/mysql.sql"; [[ -z ${STUB_SQL_FAILS:-} ]]; }'; fn "$T/k3s/mysql.sh" provision_credentials; echo 'provision_credentials "$1"'; } | piece mysql-app
+mysql_root_secret() { secret mysql mysql-cluster-secrets root LEAKroot; }
+BEFORE=mysql_root_secret
+both mysql-app bash "$WORK/mysql-app.sh" app1
+each mysql-app "the application's Secret has the user's password" state_got secrets/default/app1-db/MYSQL_PASSWORD "$STUB_RAND"
+each mysql-app "the user gets it" state_has mysql.sql "ALTER USER 'app1'@'%' IDENTIFIED BY '$STUB_RAND';"
+STUB_RAND=$DIGITS run mysql-digits bash "$WORK/mysql-app.sh" 0123
+check "mysql-digits: the Secret has the password" state_got mysql-digits secrets/default/0123-db/MYSQL_PASSWORD "$DIGITS"
+check "mysql-digits: and the user" state_got mysql-digits secrets/default/0123-db/MYSQL_USERNAME 0123
+unset BEFORE
+STUB_RAND=$DIGITS STUB_NEXUS_USERS='[]' run awg-digits bash "$WORK/awg.sh"
+check "awg-digits: the file has a string" yaml_is "$FAKE/secrets.plain/awg.secret.yaml" .stringData.password "$DIGITS"
+
+# Grafana: its CLI gets the password on stdin; the command for the operator does the same.
+cat >"$WORK/bin/grafana" <<'SH'
+#!/bin/bash
+# Stand-in for the CLI in the pod: reset-admin-password from stdin (the first line) or from its last argument.
+printf 'grafana %s\n' "$*" >>"$STUB_LOG"
+[[ -z ${STUB_GRAFANA_FAILS:-} ]] || exit 1
+case "$*" in
+  "cli "*"admin reset-admin-password --password-from-stdin") IFS= read -r pw ;;
+  "cli "*"admin reset-admin-password "*) pw=${!#} ;;
+  *) exit 1 ;;
+esac
+printf '%s' "$pw" >"$STUB_STATE/grafana.password"
+SH
+cat >"$WORK/bin/wget" <<'SH'
+#!/bin/bash
+# Stand-in for the pod's wget: Grafana answers 200 once it has the password.
+if [[ -f $STUB_STATE/grafana.password ]]; then echo '{"login":"admin"}'; else echo 'wget: server returned error: HTTP/1.1 401 Unauthorized' >&2; exit 1; fi
+SH
+chmod +x "$WORK/bin/grafana" "$WORK/bin/wget"
+{ echo 'NAMESPACE_OBSERVABILITY=observability; provision::grafana_pod() { echo pod-0; }'; fn "$T/k3s/observability.sh" ensure_grafana_admin_login; echo ensure_grafana_admin_login; } | piece grafana-login
+export GF_SECURITY_ADMIN_USER=admin GF_SECURITY_ADMIN_PASSWORD=$ADMIN_PW   # the environment of the pod
+both grafana-login bash "$WORK/grafana-login.sh"
+each grafana-login "Grafana gets the password" state_got grafana.password "$ADMIN_PW"
+each grafana-login "says that it is reset" out_has "admin password reset"
+STUB_GRAFANA_FAILS=1 run grafana-fails bash "$WORK/grafana-login.sh"
+by_hand=$(sed -n 's/^.*\(kubectl -n .* exec deploy.*\)$/\1/p' "$WORK/grafana-fails.out")
+run grafana-by-hand bash -c "${by_hand:-exit 9}"
+check "grafana-by-hand: the command works" state_got grafana-by-hand grafana.password "$ADMIN_PW"
+check "grafana-by-hand: no secret in an argument" no_secret "$WORK/grafana-by-hand.args"
+unset GF_SECURITY_ADMIN_USER GF_SECURITY_ADMIN_PASSWORD
+
+# --- e. failures ------------------------------------------------------------------------------------------------
+# Scylla's superuser: whatever fails, somebody can still log in, with the default password or with the Secret's.
+default_password() { echo cassandra >"$STUB_STATE/cql.live"; }
+can_log_in() { local live s="$WORK/$1.state/secrets/scylla/scylla-superuser/password"; live=$(cat "$WORK/$1.state/cql.live")
+  if [[ -f $s ]]; then [[ $live == "$(cat "$s")" ]]; else [[ $live == cassandra ]]; fi; }
+BEFORE=default_password
+run rotate-live bash "$WORK/rotate.sh"
+check "rotate-live: ends well, and the Secret's password works" can_log_in rotate-live
+check "rotate-live: it is not the default one" state_got rotate-live cql.live "$rotated"$'\n'
+STUB_CREATE_FAILS=1 run rotate-nosecret bash -x "$WORK/rotate.sh"
+STUB_CQL_REFUSES='ALTER ROLE*' run rotate-refused bash -x "$WORK/rotate.sh"
+STUB_CQL_LOST='ALTER ROLE*' run rotate-lost bash -x "$WORK/rotate.sh"
+STUB_CQL_DOWN='ALTER ROLE*' run rotate-down bash -x "$WORK/rotate.sh"
+STUB_CQL_REFUSES='ALTER ROLE*' STUB_DELETE_FAILS=1 run rotate-stuck bash -x "$WORK/rotate.sh"
+for t in nosecret refused lost; do check "rotate-$t: somebody can log in" can_log_in "rotate-$t"; done
+for t in nosecret refused down stuck; do check "rotate-$t: the run fails" rc_is "rotate-$t" 1; done
+for t in nosecret refused lost down stuck; do check "rotate-$t: no secret in the output" no_secret "$WORK/rotate-$t.out"; done
+check "rotate-nosecret: says that the password is unchanged" out_has rotate-nosecret "it is still the default one"
+check "rotate-refused: says so too" out_has rotate-refused "is still the default one, and the new Secret scylla/scylla-superuser is removed"
+check "rotate-lost: a change that arrived counts" rc_is rotate-lost 0
+check "rotate-down: the Secret stays" state_got rotate-down secrets/scylla/scylla-superuser/password "$rotated"
+check "rotate-down: says which two passwords are possible" out_has rotate-down "Scylla does not say which password cassandra has now"
+check "rotate-stuck: says to delete the Secret" out_has rotate-stuck "Delete it by hand"
+# A line break at the end of the superuser's password is refused, as one in the middle is.
+cql_break() { secret scylla scylla-superuser password "$CQL_PW"$'\n'; }
+BEFORE=cql_break run cql-break bash "$WORK/cql.sh" "$statement"
+check "cql-break: refused" bash -c '[[ "$1" != 0 ]]' _ "$(cat "$WORK/cql-break.rc")"
+check "cql-break: cqlsh is not started" test ! -e "$WORK/cql-break.state/cql.statement"
+# The application's role.
+BEFORE=cql_secret
+rm -f "$app_file"
+STUB_CQL_REFUSES='ALTER ROLE app1*' run app-refused bash -x "$WORK/scylla-app.sh" app1
+check "app-refused: the run fails" rc_is app-refused 1
+check "app-refused: says what failed" out_has app-refused "Failed to set the password of role 'app1'"
+check "app-refused: no file is written" test ! -e "$app_file"
+check "app-refused: no Secret is written" test ! -e "$WORK/app-refused.state/secrets/default"
+check "app-refused: no keyspace is made" hasnt "$WORK/app-refused.state/cql.log" "CREATE KEYSPACE"
+check "app-refused: no secret in the output" no_secret "$WORK/app-refused.out"
+run app-cassandra bash "$WORK/scylla-app.sh" cassandra
+check "app-cassandra: refused" rc_is app-cassandra 1
+check "app-cassandra: before anything is changed" test ! -e "$WORK/app-cassandra.state/cql.log"
+unset BEFORE
+
+# Grafana's read-only role in PostgreSQL: a run that cannot write the Secret, and the one after it.
+{ echo 'NAMESPACE_OBSERVABILITY=observability UCE_GRAFANA_PG_SECRET=grafana-pg UCE_PG_RO_ROLE=grafana_ro UCE_PG_DATABASE=app'
+  fn "$T/k3s/observability.sh" opaque_secret_object ensure_grafana_pg_readonly
+  echo 'role_pw() { sed -n "s/^.set pw .\(.*\).$/\1/p" "$STUB_STATE/exec.stdin"; }'
+  echo 'STUB_APPLY_FAILS=1 ensure_grafana_pg_readonly; role_pw >"$STUB_STATE/role.1"; unset UCE_GRAFANA_PG_PASSWORD'
+  echo 'ensure_grafana_pg_readonly; role_pw >"$STUB_STATE/role.2"'; } | piece grafana-pg
+old_role() { secret observability grafana-pg password LEAKold; }
+BEFORE=old_role
+UCE_GRAFANA_PG_PASSWORD=LEAKnew run grafana-pg bash "$WORK/grafana-pg.sh"
+unset BEFORE
+check "grafana-pg: ends well" rc_is grafana-pg 0
+check "grafana-pg: the role has a password that the Secret does not have" state_got grafana-pg role.1 $'LEAKnew\n'
+check "grafana-pg: says that a re-run repairs it" out_has grafana-pg "A re-run repairs this"
+check "grafana-pg: the re-run gives the role the Secret's password" state_got grafana-pg role.2 $'LEAKold\n'
+check "grafana-pg: which the Secret still has" state_got grafana-pg secrets/observability/grafana-pg/password LEAKold
+check "grafana-pg: no secret in the output" no_secret "$WORK/grafana-pg.out"
+
+# sops/apply.sh: the comparison with secrets.plain, and a dry run.
+printf '#!/bin/bash\ncat "${!#}"\n' >"$WORK/bin/sops"; chmod +x "$WORK/bin/sops"   # "encrypted" is the same as plain here
+SOPS="$FAKE/secrets.sops"; mkdir -p "$SOPS"
+doc() { printf 'apiVersion: v1\nkind: Secret\nmetadata: {name: %s}\n%s: {k: "%s"}\n' "$1" "$2" "$3"; }
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+both_files() { doc "$1" "$2" "$3" >"$FAKE/secrets.plain/drift-$1.yaml"; doc "$1" "$4" "$5" >"$SOPS/drift-$1.yaml"; } # <name> <plain> <encrypted>
+both_files same stringData LEAKsame data "$(b64 LEAKsame)"
+both_files wrapped data "$(b64 LEAKwrapped)" data "$(b64 LEAKwrapped)\n"
+both_files other stringData LEAKone stringData LEAKtwo
+both_files bad data 'LEAK not base64!' data 'LEAK other, not base64!'
+both_files plainbad data 'LEAK%%%' stringData LEAKgood
+both_files sopsbad stringData LEAKgood data 'LEAK%%%'
+listed() { # listed <tag> <file>: under which warning the file is
+  awk -v f="$2" '/^WARNING/ { w = $0 } index($0, f) && /^ / { print w; n++ } END { if (!n) print "none" }' "$WORK/$1.stderr"; }
+both apply bash "$T/sops/apply.sh" fake
+for t in apply apply-x; do
+  for f in same wrapped; do check "$t: $f: no warning" test "$(listed $t "drift-$f.yaml")" = none; done
+  check "$t: other: the values differ" bash -c '[[ "$1" == *"values differ"* ]]' _ "$(listed $t drift-other.yaml)"
+  for f in bad plainbad sopsbad; do
+    check "$t: $f: could not be compared" bash -c '[[ "$1" == *"could not be compared"* ]]' _ "$(listed $t "drift-$f.yaml")"
+  done
+  check "$t: names the copy that is bad" out_has $t "drift-sopsbad.yaml (the encrypted one)"
+  check "$t: says that the secrets are applied" out_has $t "Secrets applied from"
+done
+STUB_APPLY_WARNS='LEAKsomething' both apply-warns bash "$T/sops/apply.sh" fake
+each apply-warns "says that the secrets are applied" out_has "can hold the secrets. The secrets are applied."
+for a in "" --plain; do
+  t=dry$a
+  STUB_APPLY_WARNS='LEAKsomething' both $t bash "$T/sops/apply.sh" --dry-run $a fake
+  each $t "does not say that secrets are applied" out_hasnt "The secrets are applied"
+  each $t "nor at the end" out_hasnt "Secrets applied"
+  check "$t: nor at the start" out_hasnt $t "Applying"   # the trace has the word, in an assignment
+  each $t "says that nothing was applied" out_has "Dry run: nothing was applied"
+done
+rm -r "$SOPS" "$FAKE"/secrets.plain/drift-* "$WORK/bin/sops"
+
+# tests/no-network.sh: no proxy variable, in either spelling, leads out.
+run no-network env HTTP_PROXY=x http_proxy=x HTTPS_PROXY=x https_proxy=x ALL_PROXY=x all_proxy=x NO_PROXY='*' no_proxy='*' bash -c '
+  source "$1"; for v in HTTP HTTPS ALL NO; do for n in "${v}_PROXY" "$(tr A-Z a-z <<<"${v}_PROXY")"; do echo "$n=${!n:-}"; done; done' _ "$REPO/tests/no-network.sh"
+closed=http://127.0.0.1:9
+for n in HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy; do check "no-network: $n" grep -qxF "$n=$closed" "$WORK/no-network.stdout"; done
+for n in NO_PROXY no_proxy; do check "no-network: $n is empty" grep -qxF "$n=" "$WORK/no-network.stdout"; done
+
 # A value that cannot be read stops the run before anything is sent; no value of it is shown.
 no_harbor() { rm -r "$STUB_STATE/secrets/harbor"; }
 BEFORE=no_harbor
