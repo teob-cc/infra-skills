@@ -67,7 +67,7 @@ fi
   echo "       Fetch it from the server (provision script) or copy it in, then: $0 save $ENV_NAME" >&2
   exit 1; }
 provision::assert_plaintext_ignored "$KUBECONFIG_FILE" '**/kubeconfig.yaml' || exit 1
-if [[ -z "${SOPS_AGE_KEY_FILE:-}${SOPS_AGE_KEY:-}" ]]; then
+if [[ -z "${SOPS_AGE_KEY_FILE:-}${SOPS_AGE_KEY:+set}" ]]; then
   # Same default as decrypt.sh: bare sops does not look here on macOS.
   SOPS_AGE_KEY_FILE="$(provision::default_age_key_file)"; export SOPS_AGE_KEY_FILE
 fi
