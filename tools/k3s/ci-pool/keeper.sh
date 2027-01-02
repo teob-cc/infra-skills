@@ -34,6 +34,16 @@ err() { echo "[ci-keeper:error] $*" >&2; PROBLEMS=$((PROBLEMS + 1)); }
 die() { echo "[ci-keeper:error] $*" >&2; exit 1; }
 kc() { k3s kubectl "$@"; }
 PROBLEMS=0
+# Runs a function with the trace (bash -x) off, for one that handles a credential. Its arguments are traced.
+untraced() {
+  local _xt=0 _rc
+  case $- in *x*) _xt=1 ;; esac
+  { set +x; } 2>/dev/null
+  "$@"
+  _rc=$?
+  if [[ $_xt == 1 ]]; then set -x; fi
+  return $_rc
+}
 
 cfg() { jq -er "$1" "$ETC/config.json"; }
 save() { # <file>: stdin to it, whole or not at all
@@ -45,7 +55,8 @@ save() { # <file>: stdin to it, whole or not at all
 
 # --- Hetzner ----------------------------------------------------------------------------------------------------------
 HTTP=""
-api() { # <method> <path> <file for the answer>; the status is in HTTP
+api() { untraced _api "$@"; } # <method> <path> <file for the answer>; the status is in HTTP
+_api() {
   # The token goes through a file descriptor: it is in no process list.
   HTTP=$(curl -sS -X "$1" --max-time 30 -o "$3" -w '%{http_code}' \
     -K <(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$ETC/hcloud-token")") "$API$2") || HTTP=000
@@ -179,8 +190,9 @@ stop_autoscaler() {
     sleep "${KEEPER_STOP_SECONDS:-2}"
   done
 }
+user_data() { untraced _user_data "$@"; } # <group> <address>: to stdout
 # shellcheck disable=SC2034  # read by name
-user_data() { # <group> <address>: to stdout
+_user_data() {
   local names v
   local ENV_NAME="$ENV_NAME" GROUP="$1" ADDRESS="$2" GATE_SERVER GATE_ENDPOINT GATE_PUBLIC_KEY GATE_PARAMS GATE_MTU
   local PRIVATE_KEY JOIN_TOKEN="$TOKEN" K3S_VERSION NAT_IPS AWG_GO_URL AWG_GO_SHA256 AWG_URL AWG_SHA256
@@ -197,14 +209,17 @@ user_data() { # <group> <address>: to stdout
   # Comments only cost space: Hetzner takes 32 KiB.
   grep -v '^#' "$LIB/node-init.sh"
 }
+join_token() { # to TOKEN
+  TOKEN=$(k3s token create --ttl "$TOKEN_TTL" --description "CI pool of $ENV_NAME") || { err "No join token"; return 1; }
+  [[ "$TOKEN" =~ ^[A-Za-z0-9:.]+$ ]] || { err "k3s gave no usable join token"; return 1; }
+}
 rotate() {
   local group address size
   log "Renewing the keys and the join token"
   stop_autoscaler || { err "The autoscaler does not stop; keys not renewed"; return 1; }
   # It may have rented a server since the first look. With it stopped, this list stays true.
   list_servers
-  TOKEN=$(k3s token create --ttl "$TOKEN_TTL" --description "CI pool of $ENV_NAME") || { err "No join token"; return 1; }
-  [[ "$TOKEN" =~ ^[A-Za-z0-9:.]+$ ]] || { err "k3s gave no usable join token"; return 1; }
+  untraced join_token || return 1
   cp "$VAR/state.json" "$RUN/state.json"
   echo '{}' >"$RUN/nodeconfigs.json"
   jq -r '.groups[] | [.name, .address] | @tsv' "$ETC/config.json" >"$RUN/groups"
