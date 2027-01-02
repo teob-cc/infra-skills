@@ -647,6 +647,8 @@ provision_credentials() {
   mkdir -p "$secrets_dir"
 
   # Create secret YAML file
+  local password_yaml
+  password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}"; exit 1; }
   info "Creating secret file: ${secret_file}"
   cat > "$secret_file" <<YAML
 apiVersion: v1
@@ -663,13 +665,13 @@ stringData:
   MYSQL_PORT: "${mysql_port}"
 
   # MySQL database name
-  MYSQL_DATABASE: ${app_database}
+  MYSQL_DATABASE: "${app_database}"
 
   # MySQL username
-  MYSQL_USERNAME: ${app_username}
+  MYSQL_USERNAME: "${app_username}"
 
   # MySQL password
-  MYSQL_PASSWORD: ${app_password}
+  MYSQL_PASSWORD: ${password_yaml}
 YAML
 
   info "Secret file created"

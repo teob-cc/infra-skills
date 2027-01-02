@@ -971,6 +971,11 @@ store_node_pull_secret() {
   local plain="${ENVS_ROOT}/${ENV_NAME}/secrets.plain/${file}"
   local sops_file="${ENVS_ROOT}/${ENV_NAME}/secrets.sops/${file}"
   provision::assert_plaintext_ignored "$plain" || return 1
+  local user_yaml pass_yaml
+  user_yaml=$(provision::yaml_value user) && pass_yaml=$(provision::yaml_value pass) || {
+    err "Could not write the robot's credential to ${plain#"${ENVS_ROOT}/"}"
+    return 1
+  }
   ( umask 077
     mkdir -p "$(dirname "$plain")"
     cat > "$plain" <<YAML
@@ -984,8 +989,8 @@ metadata:
   namespace: ${NAMESPACE_HARBOR}
 type: kubernetes.io/basic-auth
 stringData:
-  username: "${user}"
-  password: "${pass}"
+  username: ${user_yaml}
+  password: ${pass_yaml}
 YAML
   )
   local answer rc=0

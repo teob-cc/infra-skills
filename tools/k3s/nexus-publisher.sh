@@ -211,6 +211,7 @@ fi
 if [[ "$DRY_RUN" == true ]]; then
   log "(dry run) write ${SECRET_FILE}"
 else
+  password_yaml=$(provision::yaml_value PASSWORD) || { err "could not write the password to ${SECRET_FILE}"; exit 1; }
   mkdir -p "$SECRETS_DIR"
   ( umask 077
     cat >"$SECRET_FILE" <<YAML
@@ -223,8 +224,8 @@ type: Opaque
 stringData:
   # Nexus user ${USER_ID}: publishes to $(printf '%s ' "${GRANTS[@]%%:*}")under ${EXPR} (tools/k3s/nexus-publisher.sh)
   registry: ${NEXUS_API_HOST}
-  username: ${USER_ID}
-  password: ${PASSWORD}
+  username: "${USER_ID}"
+  password: ${password_yaml}
 YAML
   )
   info "✓ ${SECRET_FILE} (encrypt: tools/sops/encrypt.sh ${ENV_NAME} $(basename "$SECRET_FILE"))"

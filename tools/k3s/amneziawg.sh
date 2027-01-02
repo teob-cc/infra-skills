@@ -193,6 +193,8 @@ _generate_secrets() {
   while (( h3 == h1 || h3 == h2 )); do h3=$(rand_between 5 2147483647); done
   while (( h4 == h1 || h4 == h2 || h4 == h3 )); do h4=$(rand_between 5 2147483647); done
 
+  local password_yaml
+  password_yaml=$(provision::yaml_value NEXUS_READER_PASSWORD) || { err "Could not write the password to ${PLAIN_FILE}"; return 1; }
   mkdir -p "$(dirname "$PLAIN_FILE")"
   ( umask 077
     cat > "$PLAIN_FILE" <<YAML
@@ -224,9 +226,9 @@ metadata:
   namespace: ${NAMESPACE_VPN}
 type: Opaque
 stringData:
-  username: ${NEXUS_READER_USER}
-  password: ${NEXUS_READER_PASSWORD}
-  basic: $(printf '%s:%s' "$NEXUS_READER_USER" "$NEXUS_READER_PASSWORD" | base64 | tr -d '\n')
+  username: "${NEXUS_READER_USER}"
+  password: ${password_yaml}
+  basic: "$(printf '%s:%s' "$NEXUS_READER_USER" "$NEXUS_READER_PASSWORD" | base64 | tr -d '\n')"
 YAML
   )
   "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$SECRET_FILE"
