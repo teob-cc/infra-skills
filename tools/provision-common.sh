@@ -119,10 +119,11 @@ provision::default_age_key_file() {
 # (restoring a Secret from its SOPS copy, merging into one) could not decrypt on a Mac
 # whose key sits where this repo's README puts it. Runs when this file is sourced, so
 # every such script gets the same default; a caller's own SOPS_AGE_KEY_FILE or
-# SOPS_AGE_KEY is left alone.
+# SOPS_AGE_KEY is left alone. SOPS_AGE_KEY holds the private key itself: `:+set` keeps the
+# key out of a `bash -x` trace.
 provision::use_default_age_key() {
   local default="${HOME:-}/.config/sops/age/keys.txt"
-  if [[ -z "${SOPS_AGE_KEY_FILE:-}" && -z "${SOPS_AGE_KEY:-}" && -f "$default" ]]; then
+  if [[ -z "${SOPS_AGE_KEY_FILE:-}" && -z "${SOPS_AGE_KEY:+set}" && -f "$default" ]]; then
     export SOPS_AGE_KEY_FILE="$default"
   fi
 }
@@ -130,7 +131,8 @@ provision::use_default_age_key
 
 # Print age public recipients derived from a keys.txt (non-sensitive)
 # If multiple private keys are present, prints all corresponding recipients.
-provision::age_list_public_recipients() {
+provision::age_list_public_recipients() { provision::without_xtrace provision::_age_list_public_recipients "$@"; }
+provision::_age_list_public_recipients() {
   local keyfile="$1"
   if ! command -v age-keygen >/dev/null 2>&1; then
     echo "age-keygen not found"
@@ -309,8 +311,9 @@ provision::load_env() {
     ENV_NAME="$first_arg"
     # A node's tailnet tag and its host switches come from its own file only, never from the operator's shell.
     unset TAILSCALE_TAG UFW_ALLOW_MINECRAFT UFW_ALLOW_WG1 K3S_AUDIT_LOG
+    # Without a trace: the file can hold credentials (HARBOR_ADMIN_PASSWORD, for example).
     # shellcheck disable=SC1090
-    source "$env_file"
+    provision::without_xtrace source "$env_file"
     export ENV_NAME
     return 0
   fi
@@ -353,7 +356,7 @@ provision::load_scope() {
     return 1
   fi
   # shellcheck disable=SC1090
-  source "$file"
+  provision::without_xtrace source "$file"
   SCOPE_NAME="$scope"
   : "${NODES:=3}"
   : "${HCLOUD_LOCATION:=hel1}"
@@ -3017,6 +3020,31 @@ provision::tailscale_key_response_summary() {
       {id, expires, tags: .capabilities.devices.create.tags, message} | with_entries(select(.value != null))
     else empty end' <<<"${1:-}" 2>/dev/null) || s=""
   printf '%s\n' "${s:-(no JSON object, ${#1} bytes)}"
+}
+
+# An API's answer, read from stdin, without the credentials in it: compact JSON in which the value of every
+# password, secret, token, key and user_data field is "(not shown)" (null stays null, and an object keeps its
+# fields: Robot has {"key": {"name": ...}}). An answer that is not one JSON object or array (an error page, or one
+# that was cut off) cannot be searched for credentials: only its size is printed. An empty answer stays empty.
+# Usage: body=$(printf '%s' "$body" | provision::redacted_answer)
+provision::redacted_answer() { provision::without_xtrace provision::_redacted_answer; }
+provision::_redacted_answer() {
+  local _text _out
+  _text=$(cat)
+  [[ -n "$_text" ]] || return 0
+  _out=$(printf '%s' "$_text" | jq -cs '
+    def redact:
+      if type == "object" then
+        with_entries(
+          if .value == null then .
+          elif (.key | ascii_downcase | IN("password", "root_password", "secret", "token", "user_data", "authkey")) then .value = "(not shown)"
+          elif (.key | ascii_downcase) == "key" and (.value | type) == "string" then .value = "(not shown)"
+          else .value |= redact end)
+      elif type == "array" then map(redact)
+      else . end;
+    if length == 1 and (.[0] | type == "object" or type == "array") then .[0] | redact else error("no") end' 2>/dev/null) \
+    || _out="(no readable JSON, ${#_text} bytes, not shown)"
+  printf '%s\n' "$_out"
 }
 
 # --- Host defaults -------------------------------------------------------------------------------
