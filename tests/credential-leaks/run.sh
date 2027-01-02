@@ -14,7 +14,7 @@
 #   b. whole scripts: validate-keys, preflight-cluster, registry-credentials, provision-org-secrets,
 #      setup-gh-runner, get-github-token, postgres-dump
 #   c. parts of scripts: architecture-doc, the two Hetzner scripts, provision-gpu-host, nexus, amneziawg,
-#      scylla, mysql, postgres
+#      scylla, mysql, postgres; and, whole, join-worker and grafana-remote-prometheus, the phases of migrate-apps
 #   d. a value arrives exactly as it is, through YAML, a shell file or stdin, whatever characters it has
 #   e. failures: what is shown, that the run stops, and that nobody is locked out
 # Usage: tests/credential-leaks/run.sh
