@@ -60,7 +60,7 @@ check "first: the role holds exactly the three privileges" \
   bash -c '[[ "$(jq -c .privileges "$1")" == "[\"teob-cc-publish-maven-releases\",\"teob-cc-publish-maven-snapshots\",\"teob-cc-publish-npm-private\"]" ]]' _ "$STUB_STATE/roles/teob-cc-publish.json"
 check "first: the user has that role only" bash -c '[[ "$(jq -c .roles "$1")" == "[\"teob-cc-publish\"]" ]]' _ "$STUB_STATE/users/teob-cc-publish.json"
 check "first: the Secret file holds the user's password, mode 600" \
-  bash -c '[[ "$(yq -r .stringData.password "$1")" == "$2" && "$(stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1")" == 600 ]]' _ "$(SECRET)" "$(pw)"
+  bash -c '[[ "$(yq -r .stringData.password "$1")" == "$2" && "$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1")" == 600 ]]' _ "$(SECRET)" "$(pw)"
 check "first: password is long" bash -c '(( ${#1} >= 30 ))' _ "$(pw)"
 check "first: both GitHub environments got the user and password" \
   bash -c 'for r in kafka-journal-pekko teob; do [[ "$(cat "$1/teob-cc/$r/nexus/NEXUS_USERNAME")" == teob-cc-publish && "$(cat "$1/teob-cc/$r/nexus/NEXUS_PASSWORD")" == "$2" ]] || exit 1; done' _ "$STUB_STATE/gh-secrets" "$(pw)"
