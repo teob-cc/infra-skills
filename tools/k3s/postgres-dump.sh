@@ -145,7 +145,9 @@ fi
 
 info "Found PostgreSQL pod: $PG_POD"
 
-# --- Get superuser credentials ---
+# --- Superuser ---
+# No password: psql and pg_dump in the pod use its socket, where CloudNativePG accepts the pod's own
+# user (peer), and env PGPASSWORD=... would be an argument.
 if ! kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-superuser >/dev/null 2>&1; then
   err "PostgreSQL superuser secret not found"
   err "Run provisioning first: tools/k3s/postgres.sh <env-name>"
@@ -153,18 +155,12 @@ if ! kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-superuser >/de
 fi
 
 PG_USER=$(kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-superuser -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "postgres")
-PG_PASS=$(kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-superuser -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
-
-if [[ -z "$PG_PASS" ]]; then
-  err "Failed to retrieve superuser password"
-  exit 1
-fi
 
 # --- List databases function ---
 list_databases() {
   log "=== Available Databases ==="
   kubectl -n "$NAMESPACE_POSTGRES" exec "$PG_POD" -- \
-    env PGPASSWORD="$PG_PASS" psql -U "$PG_USER" -d postgres -tAc \
+    psql -U "$PG_USER" -d postgres -tAc \
     "SELECT datname FROM pg_database WHERE datistemplate = false AND datname != 'postgres' ORDER BY datname" \
     2>/dev/null | while read -r dbname; do
     if [[ -n "$dbname" ]]; then
@@ -190,7 +186,7 @@ fi
 # --- Verify database exists ---
 info "Verifying database '$DATABASE_NAME' exists..."
 if ! kubectl -n "$NAMESPACE_POSTGRES" exec "$PG_POD" -- \
-  env PGPASSWORD="$PG_PASS" psql -U "$PG_USER" -d postgres -tc \
+  psql -U "$PG_USER" -d postgres -tc \
   "SELECT 1 FROM pg_database WHERE datname = '$DATABASE_NAME'" | grep -q 1; then
   err "Database '$DATABASE_NAME' does not exist"
   err ""
@@ -243,8 +239,7 @@ case "$DUMP_FORMAT" in
     info "Running pg_dump (plain SQL format)..."
     info "Ensuring UTF-8 encoding for proper Unicode handling..."
     kubectl -n "$NAMESPACE_POSTGRES" exec "$PG_POD" -- \
-      env PGPASSWORD="$PG_PASS" \
-      PGCLIENTENCODING=UTF8 \
+      env PGCLIENTENCODING=UTF8 \
       pg_dump -U "$PG_USER" -d "$DATABASE_NAME" \
       --clean --if-exists --create \
       --encoding=UTF8 \
@@ -255,8 +250,7 @@ case "$DUMP_FORMAT" in
     info "Running pg_dump (custom format)..."
     info "Ensuring UTF-8 encoding for proper Unicode handling..."
     kubectl -n "$NAMESPACE_POSTGRES" exec "$PG_POD" -- \
-      env PGPASSWORD="$PG_PASS" \
-      PGCLIENTENCODING=UTF8 \
+      env PGCLIENTENCODING=UTF8 \
       pg_dump -U "$PG_USER" -d "$DATABASE_NAME" \
       --format=custom --clean --if-exists \
       --encoding=UTF8 \

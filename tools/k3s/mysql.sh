@@ -491,8 +491,10 @@ EOF
       fi
 
       local root_pass
+      provision::xtrace_off
       root_pass=$(get_mysql_root_password) || true
-      if [[ -z "$root_pass" ]]; then
+      provision::xtrace_restore
+      if ! provision::is_set root_pass; then
         err "Failed to retrieve MySQL root password"
         exit 1
       fi
@@ -721,7 +723,9 @@ fi
 # ============================================================================
 # Dump Table Mode
 # ============================================================================
-dump_table() {
+# Without xtrace: it prints the root password.
+dump_table() { provision::without_xtrace _dump_table "$@"; }
+_dump_table() {
   local table_name="$1"
   local database="${2:-app}"
   local output_file="${3:-}"
@@ -1865,9 +1869,11 @@ if [[ "$SKIP_ADMINER" != "true" ]]; then
   info "  System:     MySQL"
   info "  Server:     $(get_mysql_host) (pre-filled)"
   info "  Username:   root"
-  _adminer_pass=$(get_mysql_root_password) || true
-  if [[ -n "$_adminer_pass" ]]; then
-    info "  Password:   ${_adminer_pass}"
+  provision::xtrace_off
+  root_pass=$(get_mysql_root_password) || true
+  provision::xtrace_restore
+  if provision::is_set root_pass; then
+    info "  Password:   shown by tools/k3s/mysql.sh ${ENV_NAME} --show-credentials"
   else
     info "  Password:   (not yet available — cluster still initializing)"
   fi
@@ -1881,16 +1887,18 @@ info "  Cluster status:    kubectl -n ${NAMESPACE_MYSQL} get perconaservermysql 
 info "  Connect via mysql: tools/k3s/mysql.sh ${ENV_NAME} --watch sql"
 info ""
 
-# Output actual credentials for easy copy-paste
+# Where to connect, and where the password is. The password itself is not in the output of a normal run.
 info "=== Admin Credentials ==="
+provision::xtrace_off
 root_pass=$(get_mysql_root_password) || true
-if [[ -n "$root_pass" ]]; then
+provision::xtrace_restore
+if provision::is_set root_pass; then
   mysql_host=$(get_mysql_host)
   echo "MYSQL_HOST=${mysql_host}"
   echo "MYSQL_PORT=3306"
   echo "MYSQL_USERNAME=root"
-  echo "MYSQL_PASSWORD=${root_pass}"
-  echo "MYSQL_URL=mysql://root:${root_pass}@${mysql_host}:3306/mysql"
+  info "Password: Secret ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}-secrets, key root"
+  info "Show it, with a connection string: tools/k3s/mysql.sh ${ENV_NAME} --show-credentials"
 else
   info "MySQL root credentials not yet available"
 fi

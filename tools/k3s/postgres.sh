@@ -697,19 +697,9 @@ EOF
         exit 1
       fi
 
-      local user pass
-      if kubectl -n "$namespace" get secret postgres-cluster-superuser >/dev/null 2>&1; then
-        user=$(kubectl -n "$namespace" get secret postgres-cluster-superuser -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "postgres")
-        pass=$(kubectl -n "$namespace" get secret postgres-cluster-superuser -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
-        info "Opening psql as superuser '${user}' in pod: ${pg_pod}"
-      else
-        warn "Superuser secret not found; falling back to app credentials"
-        user=$(kubectl -n "$namespace" get secret postgres-cluster-app -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "app")
-        pass=$(kubectl -n "$namespace" get secret postgres-cluster-app -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
-        info "Opening psql as app user '${user}' in pod: ${pg_pod}"
-      fi
-
-      kubectl -n "$namespace" exec -it "$pg_pod" -- env PGPASSWORD="${pass}" psql -U "$user" -d postgres
+      # No password: the pod's own socket lets its postgres user in (see dump_table).
+      info "Opening psql as superuser 'postgres' in pod: ${pg_pod}"
+      kubectl -n "$namespace" exec -it "$pg_pod" -- psql -U postgres -d postgres
       ;;
 
     exporter)
@@ -2487,34 +2477,16 @@ dump_table() {
     exit 1
   fi
   
-  # Get superuser credentials (prefer superuser for full access)
-  local user pass
-  if kubectl -n "$namespace" get secret postgres-cluster-superuser >/dev/null 2>&1; then
-    user=$(kubectl -n "$namespace" get secret postgres-cluster-superuser -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "postgres")
-    pass=$(kubectl -n "$namespace" get secret postgres-cluster-superuser -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
-    info "Using superuser credentials for dump"
-  else
-    warn "Superuser secret not found; falling back to app credentials"
-    if kubectl -n "$namespace" get secret postgres-cluster-app >/dev/null 2>&1; then
-      user=$(kubectl -n "$namespace" get secret postgres-cluster-app -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "app")
-      pass=$(kubectl -n "$namespace" get secret postgres-cluster-app -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
-    else
-      err "No PostgreSQL credentials found"
-      exit 1
-    fi
-  fi
-  
-  if [[ -z "$pass" ]]; then
-    err "Failed to retrieve password"
-    exit 1
-  fi
+  # psql and pg_dump run in the pod over its own socket, where CloudNativePG lets the postgres user in
+  # without a password (peer). env PGPASSWORD=... would put the password in the arguments.
+  local user=postgres
   
   # Verify table exists
   info "Verifying table exists: ${database}.${table_name}"
-  if ! kubectl -n "$namespace" exec "$pg_pod" -- env PGPASSWORD="$pass" psql -U "$user" -d "$database" -tc "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '${table_name}'" | grep -q 1; then
+  if ! kubectl -n "$namespace" exec "$pg_pod" -- psql -U "$user" -d "$database" -tc "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '${table_name}'" | grep -q 1; then
     err "Table '${table_name}' not found in database '${database}'"
     err "Available tables:"
-    kubectl -n "$namespace" exec "$pg_pod" -- env PGPASSWORD="$pass" psql -U "$user" -d "$database" -c "\dt" 2>/dev/null || true
+    kubectl -n "$namespace" exec "$pg_pod" -- psql -U "$user" -d "$database" -c "\dt" 2>/dev/null || true
     exit 1
   fi
   
@@ -2525,14 +2497,14 @@ dump_table() {
   # Perform the dump
   if [[ -n "$output_file" ]]; then
     info "Output file: ${output_file}"
-    kubectl -n "$namespace" exec "$pg_pod" -- env PGPASSWORD="$pass" pg_dump -U "$user" -d "$database" -t "$table_name" --no-owner --no-acl > "$output_file" || {
+    kubectl -n "$namespace" exec "$pg_pod" -- pg_dump -U "$user" -d "$database" -t "$table_name" --no-owner --no-acl > "$output_file" || {
       err "Failed to dump table"
       exit 1
     }
     info "✓ Table dumped to: ${output_file}"
   else
     info "Dumping to stdout..."
-    kubectl -n "$namespace" exec "$pg_pod" -- env PGPASSWORD="$pass" pg_dump -U "$user" -d "$database" -t "$table_name" --no-owner --no-acl || {
+    kubectl -n "$namespace" exec "$pg_pod" -- pg_dump -U "$user" -d "$database" -t "$table_name" --no-owner --no-acl || {
       err "Failed to dump table"
       exit 1
     }
@@ -4120,18 +4092,21 @@ info "  Connect via psql:  kubectl -n ${NAMESPACE_POSTGRES} exec -it postgres-cl
 info "  Test pgvector:     kubectl -n ${NAMESPACE_POSTGRES} exec -it postgres-cluster-1 -- psql -U app -d app -c \"SELECT * FROM pg_extension WHERE extname = 'vector';\""
 info ""
 
-# Output actual credentials for easy copy-paste
+# Where to connect, and where the password is. The password itself is not in the output of a normal run.
 info "=== Admin Credentials ==="
 if kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app >/dev/null 2>&1; then
   app_user=$(kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || echo "app")
+  provision::xtrace_off
+  # shellcheck disable=SC2034  # read by name (provision::is_set)
   app_pass=$(kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
-  if [[ -n "$app_pass" ]]; then
+  provision::xtrace_restore
+  if provision::is_set app_pass; then
     echo "POSTGRES_HOST=postgres-cluster-rw.${NAMESPACE_POSTGRES}.svc.cluster.local"
     echo "POSTGRES_PORT=5432"
     echo "POSTGRES_DATABASE=app"
     echo "POSTGRES_USERNAME=${app_user}"
-    echo "POSTGRES_PASSWORD=${app_pass}"
-    echo "POSTGRES_URL=postgresql://${app_user}:${app_pass}@postgres-cluster-rw.${NAMESPACE_POSTGRES}.svc.cluster.local:5432/app"
+    info "Password: Secret ${NAMESPACE_POSTGRES}/postgres-cluster-app, key password"
+    info "Show it, with a connection string: tools/k3s/postgres.sh ${ENV_NAME} --show-credentials"
   else
     info "App credentials not yet available"
   fi
