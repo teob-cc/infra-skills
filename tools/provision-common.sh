@@ -3004,6 +3004,21 @@ provision::_sh_value() {
   printf "'%s'\n" "${_value//\'/$_quote}"
 }
 
+# Put BYTES random bytes, base64 on one line, in the variable VAR. Returns 1, and leaves VAR alone, when
+# openssl fails or its answer is empty or cut off: call it before anything is changed.
+# Usage: provision::random_base64 app_password 24 || exit 1
+provision::random_base64() { provision::without_xtrace provision::_random_base64 "$@"; }
+provision::_random_base64() {
+  local _rand
+  _rand=$(openssl rand -base64 "$2" 2>/dev/null) || _rand=""
+  _rand=${_rand//[$'\r\n']/}
+  if [[ ${#_rand} -ne $(( ($2 + 2) / 3 * 4 )) || "$_rand" == *[!A-Za-z0-9+/=]* ]]; then
+    provision::error "openssl rand gave no usable random value (empty, cut off or failed)"
+    return 1
+  fi
+  printf -v "$1" '%s' "$_rand"
+}
+
 # The id of a Tailscale auth or API key (tskey-<kind>-<id>-<secret>), the handle the API takes to
 # read or revoke it. Prints nothing and returns 1 for anything else. The id is not a secret.
 # Usage: id=$(provision::tailscale_key_id "$key")
