@@ -514,11 +514,7 @@ _configure_nexus_security() {
       warn "  No existing nexus-deployment-credentials secret; cannot retrieve existing password"
     fi
   else
-    dep_pass=$(openssl rand -base64 24 | tr -d '\n') || dep_pass=""
-    if [[ -z "$dep_pass" ]]; then
-      warn "  openssl gave no password; deployment user not created"
-      return 0
-    fi
+    provision::random_base64 dep_pass 24 || { err "No password for the deployment user '${dep_user}': it is not created, and no Secret is written. Re-run."; exit 1; }
     local payload  # one line: a curl config value cannot hold a line break
     payload="{\"userId\":\"${dep_user}\",\"firstName\":\"Deployment\",\"lastName\":\"User\",\"emailAddress\":\"deployment@local\",\"password\":\"${dep_pass}\",\"status\":\"active\",\"roles\":[\"nx-admin\"]}"
     # Note: Using nx-admin for broad CI usage; adjust to least privilege if needed.
