@@ -139,8 +139,8 @@ if [[ "$ROTATE" != true && -f "$SECRET_FILE" ]]; then
 fi
 new_password=false
 if [[ -z "$PASSWORD" ]]; then
-  provision::random_base64 PASSWORD 30 || exit 1
-  PASSWORD=${PASSWORD//[\/+=]/}; new_password=true
+  provision::random_without '+/=' PASSWORD 30 30+ || exit 1
+  new_password=true
 fi
 
 # --- content selector ---

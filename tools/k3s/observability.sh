@@ -518,9 +518,7 @@ _ensure_grafana_pg_readonly() {
   fi
 
   if [[ -z "$pw" ]]; then
-    provision::random_base64 pw 32 || return 1
-    pw=${pw//[+\/=]/}
-    pw=${pw:0:32}
+    provision::random_without '+/=' pw 32 32 || return 1
     log "Generated a ${UCE_PG_RO_ROLE} password for this cluster."
   fi
 
@@ -1123,9 +1121,8 @@ _prometheus_export_ensure_secret() {
     *) log "Generating the export credential (Secret ${ns}/${PROMETHEUS_EXPORT_SECRET}, user ${PROMETHEUS_EXPORT_USER})" ;;
   esac
   local pw
-  provision::random_base64 pw 48 || return 1
-  pw=${pw//[+\/=]/}
-  printf '%s' "${pw:0:40}" | \
+  provision::random_without '+/=' pw 48 40 || return 1
+  printf '%s' "$pw" | \
     jq -Rs --arg n "$PROMETHEUS_EXPORT_SECRET" --arg ns "$ns" --arg u "$PROMETHEUS_EXPORT_USER" \
       '{apiVersion: "v1", kind: "Secret", type: "kubernetes.io/basic-auth",
         metadata: {name: $n, namespace: $ns}, stringData: {username: $u, password: .}}' | \
@@ -1348,10 +1345,7 @@ _resolve_grafana_admin_password() {
     log "Grafana admin password: reusing the one in secret/grafana (admin-password)."
     return 0
   fi
-  local pw
-  provision::random_base64 pw 32 || return 1
-  pw=${pw//[\/=]/}
-  GRAFANA_ADMIN_PASSWORD=${pw:0:24}
+  provision::random_without '/=' GRAFANA_ADMIN_PASSWORD 32 24 || return 1
   log "Grafana admin password: none in secret/grafana yet (first install) - generated one."
 }
 

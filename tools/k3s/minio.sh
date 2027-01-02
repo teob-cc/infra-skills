@@ -96,10 +96,8 @@ kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
 create_root_secret() { provision::without_xtrace _create_root_secret; }
 _create_root_secret() {
   local user pass
-  provision::random_hex user 4 && provision::random_base64 pass 36 || { err "No login for Secret ${NS}/minio-root; it is not created"; return 1; }
+  provision::random_hex user 4 && provision::random_without '+/=' pass 36 40 || { err "No login for Secret ${NS}/minio-root; it is not created"; return 1; }
   user="admin-${user}"
-  pass=${pass//[+\/=]/}
-  pass=${pass:0:40}
   printf '%s' "$pass" | kubectl -n "$NS" create secret generic minio-root \
     --from-literal=MINIO_ROOT_USER="$user" --from-file=MINIO_ROOT_PASSWORD=/dev/stdin 2>/dev/null || {
     err "Could not create Secret ${NS}/minio-root (kubectl's error is not shown, it can hold the password)"

@@ -123,12 +123,12 @@ cnpg_pins() { # [VAR=value...] -> "<chart> <image tag>" for these env.properties
 read -r PIN_CHART PIN_TAG < <(cnpg_pins)
 { sed -n '/^PROVISION_GUARD_[A-Z]*=/p' "$COMMON"
   for f in provision::error provision::without_xtrace provision::xtrace_off provision::xtrace_restore provision::read_live provision::read_secret \
-    provision::apply_secret_value provision::is_set provision::yaml_value provision::random_base64 provision::random_hex provision::_guard_add provision::_guard_drop \
+    provision::apply_secret_value provision::is_set provision::yaml_value provision::random_base64 provision::random_without provision::random_hex provision::_guard_add provision::_guard_drop \
     provision::_guard_clean provision::_guard_on_exit provision::_guard_on_signal; do
     grep -E "^$f\\(\\) \\{.*\\}\$" "$COMMON" || fn_if "$COMMON" "$f"
   done
   for f in provision::_read_live provision::_read_secret provision::helm_releases provision::read_helm_release \
-    provision::_secret_write_error provision::_apply_secret_value provision::_is_set provision::_yaml_value provision::_random_base64 provision::_random_hex provision::curl_auth_cfg provision::grafana_api provision::yaml_get; do fn_if "$COMMON" "$f"; done
+    provision::_secret_write_error provision::_apply_secret_value provision::_is_set provision::_yaml_value provision::_random_base64 provision::_random_without provision::_random_hex provision::curl_auth_cfg provision::grafana_api provision::yaml_get; do fn_if "$COMMON" "$f"; done
 } > "$WORK/xtrace.sh"
 
 # --- 1. form of the pins ------------------------------------------------------------------------
@@ -193,9 +193,9 @@ pg() {
     sleep() { :; }
     # Another password at every call, so that a second one shows, as long as `openssl rand -base64 <bytes>` gives it.
     openssl() {
-      local v
+      local v p
       echo "openssl $*" >> "$CALLS"; echo x >> "$WORK/openssl"
-      v="generated$(grep -c x "$WORK/openssl")$(printf 'x%.0s' {1..64})"; echo "${v:0:($3+2)/3*4}"
+      v="generated$(grep -c x "$WORK/openssl")$(printf 'x%.0s' {1..64})"; p="=="; echo "${v:0:($3*4+2)/3}${p:0:(3-$3%3)%3}"
     }
     # <file>.clear is the decrypted text of a file whose metadata is encrypted too. SOPS=real: sops itself.
     sops() {

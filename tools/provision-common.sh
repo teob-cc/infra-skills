@@ -3005,12 +3005,13 @@ provision::_sh_value() {
 
 # Put BYTES random bytes in the variable VAR: random_base64 in base64 on one line, random_hex in hex.
 # Returns 1, and leaves VAR alone, when openssl fails or its answer is empty or cut off: call it before
-# anything is changed, and take characters out, or cut it to a length, only after it. On a machine
-# without openssl, random_base64 reads /dev/urandom; random_hex returns 1.
+# anything is changed; for a value without some characters, or of a length, there is random_without below.
+# On a machine without openssl, random_base64 reads /dev/urandom; random_hex returns 1.
 # Usage: provision::random_base64 app_password 24 || exit 1
 provision::random_base64() { provision::without_xtrace provision::_random_base64 "$@"; }
 provision::_random_base64() {
-  local _rand _from="openssl rand"
+  local _rand _from="openssl rand" _chars=$(( ($2 * 4 + 2) / 3 )) _pad=""   # a "=" for each byte that the last three lack
+  case $(( $2 % 3 )) in 1) _pad="==" ;; 2) _pad="=" ;; esac
   if command -v openssl >/dev/null 2>&1; then
     _rand=$(openssl rand -base64 "$2" 2>/dev/null) || _rand=""
   else
@@ -3018,11 +3019,28 @@ provision::_random_base64() {
     _rand=$(head -c "$2" /dev/urandom 2>/dev/null | base64) || _rand=""
   fi
   _rand=${_rand//[$'\r\n']/}
-  if [[ ${#_rand} -ne $(( ($2 + 2) / 3 * 4 )) || "$_rand" == *[!A-Za-z0-9+/=]* ]]; then
+  if [[ "${_rand:_chars}" != "$_pad" || ${#_rand} -ne $(( _chars + ${#_pad} )) || "${_rand:0:_chars}" == *[!A-Za-z0-9+/]* ]]; then
     provision::error "${_from} gave no usable random value (empty, cut off or failed)"
     return 1
   fi
   printf -v "$1" '%s' "$_rand"
+}
+# The same without some characters, cut to LENGTH (`30+`: 30 or more, not cut). How many of them a random value has
+# is chance: when too little is left it takes another one, and after five it returns 1 and leaves VAR alone.
+# Usage: provision::random_without '+/=' app_password 36 40 || exit 1     (36 bytes, 40 characters)
+provision::random_without() { provision::without_xtrace provision::_random_without "$@"; }
+provision::_random_without() {
+  local _value _try
+  for _try in 1 2 3 4 5; do
+    provision::_random_base64 _value "$3" || return 1
+    _value=${_value//["$1"]/}
+    [[ ${#_value} -ge ${4%+} ]] || continue
+    [[ $4 == *+ ]] || _value=${_value:0:$4}
+    printf -v "$2" '%s' "$_value"
+    return 0
+  done
+  provision::error "no random value of ${4%+} characters after ${_try} tries"
+  return 1
 }
 provision::random_hex() { provision::without_xtrace provision::_random_hex "$@"; }
 provision::_random_hex() {

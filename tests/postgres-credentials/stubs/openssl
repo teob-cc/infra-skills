@@ -9,5 +9,5 @@ printf 'openssl %s\n' "$*" >> "${STUB_LOG:?}"
 [[ -n "${STUB_OPENSSL_SHORT:-}" ]] && { s=Pw0ShortPw0ShortPw0ShortPw0Short; echo "${s:0:STUB_OPENSSL_SHORT}"; exit 0; }
 n=$(( $(cat "${STUB_LOG}.pwcount" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "${STUB_LOG}.pwcount"
-# 32 characters, as 24 bytes are in base64; the number fills up what the prefix leaves.
-p="${STUB_PW_PREFIX:-Pw0Stub}"; printf '%s%0*dAbCdEfGhIjKlMn+/=\n' "$p" $((15 - ${#p})) "$n"
+# 32 characters without a "=", as 24 bytes are in base64; the number fills up what the prefix leaves.
+p="${STUB_PW_PREFIX:-Pw0Stub}"; printf '%s%0*dAbCdEfGhIjKlMn+/\n' "$p" $((16 - ${#p})) "$n"

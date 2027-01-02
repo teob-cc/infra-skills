@@ -1052,7 +1052,7 @@ rand_fails rand-kafka kafka none provision_credentials app1
 # The same for the other scripts that make a value, and each value has the form it always had: base64 or hex, the
 # characters that are taken out, the length. One that exists is kept.
 long=$STUB_RAND$STUB_RAND hex=1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf
-b64_of() { local v=${long:0:($1+2)/3*4}; printf '%s' "$v" | tr -d "${2:-.}" | cut -c1-"${3:-99}"; } # <bytes> [<characters taken out>] [<length>]
+b64_of() { local pad="==" v=${long:0:($1*4+2)/3}; v=$v${pad:0:(3-$1%3)%3}; printf '%s' "$v" | tr -d "${2:-.}" | cut -c1-"${3:-99}"; } # <bytes> [<characters taken out>] [<length>]
 makes() { # makes <piece> <namespace/Secret/key> <value>...: what a run without that Secret writes, and that one with it keeps it
   local p=$1 s n=0; shift
   run "new-$p" bash "$WORK/$p.sh"; check "new-$p: ends well" rc_is "new-$p" 0
@@ -1061,6 +1061,17 @@ makes() { # makes <piece> <namespace/Secret/key> <value>...: what a run without 
   BEFORE=kept_secrets run "kept-$p" bash "$WORK/$p.sh"; check "kept-$p: ends well" rc_is "kept-$p" 0
   for ((n=0; n<${#made[@]}; n+=2)); do check "kept-$p: ${made[n]} keeps its value" state_got "kept-$p" "secrets/${made[n]}" LEAKkept; done
   rand_fails "rand-$p" "$p" none
+}
+thin() { # thin <piece> <namespace/Secret/key> <value>: too few characters are left of the first random values
+  rm -f "$FAKE"/secrets.plain/pg-*.yaml
+  STUB_RAND_THIN=2 run "thin-$1" bash "$WORK/$1.sh"
+  check "thin-$1: ends well" rc_is "thin-$1" 0
+  check "thin-$1: the value has its full length" state_got "thin-$1" "secrets/$2" "$3"
+  rm -f "$FAKE"/secrets.plain/pg-*.yaml
+  STUB_RAND_THIN=99 run "thin-$1-stop" bash "$WORK/$1.sh"
+  check "thin-$1-stop: the run fails" rc_is "thin-$1-stop" 1
+  check "thin-$1-stop: says why" out_has "thin-$1-stop" "characters after 5 tries"
+  check "thin-$1-stop: no Secret is written" bash -c '! grep -qE "^kubectl .*(apply|create (secret|-f))" "$1"' _ "$WORK/thin-$1-stop.args"
 }
 kept_secrets() { local n; for ((n=0; n<${#made[@]}; n+=2)); do IFS=/ read -r ns name key <<<"${made[n]}"; secret "$ns" "$name" "$key" LEAKkept; done; }
 store() { printf 'provision::apply_secret_value %s %s %s %s\n' "$@"; }   # the step after it, as far as it matters here
@@ -1074,12 +1085,15 @@ makes grafana-admin observability/grafana/admin-password "$(b64_of 32 '/=' 24)"
   fn "$T/k3s/observability.sh" opaque_secret_object warn_role_differs ensure_grafana_pg_readonly; grep '^ *ensure_grafana_pg_readonly ||' "$T/k3s/observability.sh"; } | piece grafana-role
 makes grafana-role observability/grafana-pg/password "$(b64_of 32 '=/+' 32)"
 rand_fails rand-grafana-role grafana-role exec.stdin
+thin grafana-role observability/grafana-pg/password "$(b64_of 32 '=/+' 32)"
+thin grafana-admin observability/grafana/admin-password "$(b64_of 32 '/=' 24)"
 { echo 'NAMESPACE_OBSERVABILITY=observability PROMETHEUS_EXPORT_SECRET=export PROMETHEUS_EXPORT_USER=grafana'
   echo 'prometheus_export_store_secret() { kubectl apply -f -; }'; fn "$T/k3s/observability.sh" prometheus_export_secret_object prometheus_export_ensure_secret
   echo 'if ! prometheus_export_ensure_secret; then exit 1; fi'; } | piece export
 run new-export bash "$WORK/export.sh"
 check "new-export: the password has the form it always had" state_got new-export secrets/observability/export/password "$(b64_of 48 '=/+' 40)"
 rand_fails rand-export export none
+thin export observability/export/password "$(b64_of 48 '=/+' 40)"
 { echo 'NAMESPACE=gpu SECRET_NAME=gpu-token'; awk '/^# --- Token/ { on = 1 } on { print } on && /^provision::xtrace_restore/ { exit }' "$T/k3s/setup-gpu-controld.sh"
   store gpu gpu-token token TOKEN; } | piece gpu-token
 makes gpu-token gpu/gpu-token/token "$hex"
@@ -1088,6 +1102,7 @@ makes gpu-token gpu/gpu-token/token "$hex"
 makes webhook argocd/argocd-secret/webhook.github.secret "${hex:0:40}"
 { echo 'NS=minio'; fn "$T/k3s/minio.sh" create_root_secret; sed -n '/^live_root=/,/^fi$/p' "$T/k3s/minio.sh"; } | piece minio
 makes minio minio/minio-root/MINIO_ROOT_PASSWORD "$(b64_of 36 '/+=' 40)" minio/minio-root/MINIO_ROOT_USER admin-1eaf1eaf
+thin minio minio/minio-root/MINIO_ROOT_PASSWORD "$(b64_of 36 '/+=' 40)"
 { echo 'NAMESPACE_SSO=sso'; fn "$T/k3s/identity.sh" read_pomerium_secrets; echo 'provision::without_xtrace read_pomerium_secrets || exit 1'
   echo 'printf "{\"kind\": \"Secret\", \"metadata\": {\"name\": \"pomerium-secrets\", \"namespace\": \"sso\"}, \"stringData\": {\"sharedSecret\": \"%s\", \"cookieSecret\": \"%s\"}}" "$POMERIUM_SHARED_SECRET" "$POMERIUM_COOKIE_SECRET" | kubectl apply -f -'; } | piece pomerium
 makes pomerium sso/pomerium-secrets/sharedSecret "$(b64_of 32)" sso/pomerium-secrets/cookieSecret "$(b64_of 32)"
@@ -1104,8 +1119,15 @@ rand_fails rand-dex-client dex-client none
 rm -f "$FAKE"/secrets.plain/pg-*.yaml
 makes pg-s3 postgres/pg-s3/ACCESS_SECRET_KEY "$(b64_of 48 '/+=' 40)"
 makes pg-ro postgres/pg-ro/password "$(b64_of 36 '/+=' 40)"
+thin pg-s3 postgres/pg-s3/ACCESS_SECRET_KEY "$(b64_of 48 '/+=' 40)"
+thin pg-ro postgres/pg-ro/password "$(b64_of 36 '/+=' 40)"
 makes pg-login postgres/login/password "$(b64_of 24)"
 STUB_NEXUS_USERS='[]' rand_fails rand-awg awg none
+rm -f "$FAKE/secrets.plain/awg.secret.yaml"; STUB_RAND_THIN=2 STUB_NEXUS_USERS='[]' run thin-awg bash "$WORK/awg.sh"
+check "thin-awg: the value has its full length" yaml_is "$FAKE/secrets.plain/awg.secret.yaml" .stringData.password "$(b64_of 30 '/+=' 32)"
+rm -f "$FAKE/secrets.plain/awg.secret.yaml"; STUB_RAND_THIN=99 STUB_NEXUS_USERS='[]' run thin-awg-stop bash "$WORK/awg.sh"
+check "thin-awg-stop: the run fails" rc_is thin-awg-stop 1
+check "thin-awg-stop: nothing is sent" bash -c '! grep -qE "^(POST|PUT|DELETE)" "$1"' _ "$WORK/thin-awg-stop.state/http"
 { echo "$nexus_vars"; fn "$T/k3s/nexus.sh" nexus_curl configure_nexus_security; grep '^configure_nexus_security' "$T/k3s/nexus.sh"; } | piece nexus-user
 for c in "" LEAKcut "$STUB_RAND"; do
   cut=""; [[ $c != "$STUB_RAND" ]] || cut=3; t="rand-nexus-${#c}"
@@ -1116,6 +1138,11 @@ for c in "" LEAKcut "$STUB_RAND"; do
   check "$t: and it is not" bash -c '! grep -q "^POST.*/security/users" "$1"' _ "$WORK/$t.state/http"
   check "$t: no Secret is written" bash -c '! grep -qE "^kubectl .*(apply|create (secret|-f))" "$1"' _ "$WORK/$t.args"
 done
+# The number of bytes shows in the "=" at the end: an answer for one byte more or less has the same length.
+{ echo 'openssl() { command head -c "$GIVEN" /dev/zero | base64; }'
+  echo 'for n in 24 30 31 32 48; do for d in -2 -1 0 1 2; do V=kept GIVEN=$((n+d)); provision::random_base64 V $n 2>/dev/null || :; [[ $V == kept ]] || echo "$n: $GIVEN"; done; done'; } | piece bytes
+run bytes bash "$WORK/bytes.sh"
+check "bytes: only an answer of exactly the bytes is taken" got "$WORK/bytes.stdout" $'24: 24\n30: 30\n31: 31\n32: 32\n48: 48\n'
 # A machine without openssl: base64 comes from /dev/urandom, hex is refused.
 { echo 'command() { [[ "$*" != "-v openssl" ]] || return 1; builtin command "$@"; }; openssl() { return 127; }'
   echo 'for n in 24 32 48; do provision::random_base64 V $n; W=$V; provision::random_base64 V $n; [[ $V != "$W" ]] || exit 1; echo "$n: ${#V}"; done'

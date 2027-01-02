@@ -2943,9 +2943,7 @@ install_barman_plugin() {
 # data came back from the NAS with this very key in it.
 pg_backup_s3_manifest() {
   local key
-  provision::random_base64 key 48 || return 1
-  key=${key//[+\/=]/}
-  key=${key:0:40}
+  provision::random_without '+/=' key 48 40 || return 1
   cat <<YAML
 # The MinIO access key of the Barman Cloud plugin (WAL archive and base backups of
 # postgres-cluster in ${NAMESPACE_POSTGRES}); its MinIO policy reaches bucket ${PG_BACKUP_BUCKET} only.
@@ -3135,9 +3133,7 @@ pg_readonly_role_json() {
 # The password Secret (ensure_generated_secret).
 pg_readonly_manifest() {
   local pw
-  provision::random_base64 pw 36 || return 1
-  pw=${pw//[+\/=]/}
-  pw=${pw:0:40}
+  provision::random_without '+/=' pw 36 40 || return 1
   cat <<YAML
 # The password of the read-only Postgres role ${PG_READONLY_ROLE} (pg_read_all_data) of the CNPG cluster
 # postgres-cluster in ${NAMESPACE_POSTGRES}, read by CNPG (spec.managed.roles passwordSecret).

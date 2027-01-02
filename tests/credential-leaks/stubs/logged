@@ -2,7 +2,8 @@
 # Runs the real tool of the name it is called by (run.sh copies it to jq, yq, openssl, ...) and logs its
 # arguments. The file with the first Nexus password holds STUB_INITIAL. `openssl rand` gives STUB_RAND: one of
 # 32 characters stands for a good answer, and is repeated to the length that was asked for (1eaf1eaf... for
-# hex), without the last STUB_RAND_CUT characters; any other is given as it is.
+# hex), with the "=" at its end, without the last STUB_RAND_CUT characters; any other is given as it is. The
+# first STUB_RAND_THIN answers in base64 are good ones too, of only "/" and "+".
 # xargs without a command starts /bin/echo with its input as arguments: that is logged too.
 name=${0##*/}
 printf '%s %s\n' "$name" "$*" >>"${STUB_LOG:?}"
@@ -10,8 +11,11 @@ real=$(PATH=$REAL_PATH command -v "$name")   # PATH stays: what env or xargs sta
 if [[ $name == openssl && ${1:-} == rand ]]; then
   v=$STUB_RAND n=${!#}
   if [[ ${#v} -eq 32 ]]; then
-    if [[ $2 == -hex ]]; then v=1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf n=$((n*2)); else n=$(((n+2)/3*4)); fi
-    v=$v$v$v; v=${v:0:n-${STUB_RAND_CUT:-0}}
+    if [[ $2 == -hex ]]; then v=1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf n=$((n*2)) pad=""; else
+      pad="=="; pad=${pad:0:(3-n%3)%3} n=$(((n*4+2)/3)); echo x >>"$STUB_STATE/rand.calls"
+      [[ $(wc -l <"$STUB_STATE/rand.calls") -gt ${STUB_RAND_THIN:-0} ]] || v='/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+'
+    fi
+    v=$v$v$v; v=${v:0:n}$pad; v=${v:0:${#v}-${STUB_RAND_CUT:-0}}
   fi
   printf '%s\n' "$v"; exit
 fi

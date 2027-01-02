@@ -130,6 +130,17 @@ for r in "" cut/Off; do
   check "$t: no Nexus write" test "$(writes)" = 0
   check "$t: the password is the old one" test "$(pw)" = "$good"
 done
+# Random values of only "/" and "+": nothing is left of them. It takes another one, or stops.
+printf '#!/bin/bash\n[[ "$1" != rand || ! -s %q ]] || { sed -i.bak 1d %q; printf "/+/+/+/+/+%%.0s" 1 2 3 4; exit; }\nexec %q "$@"\n' "$WORK/thin" "$WORK/thin" "$(PATH=${PATH#"$WORK/bin:"} command -v openssl)" >"$WORK/bin/openssl"
+for n in 99 2; do
+  printf "%${n}s" "" | tr " " "\n" >"$WORK/thin"; : >"$STUB_LOG"; : >"$STUB_LOG.http"; run "thin-$n" "${ARGS[@]}" --rotate-password
+  [[ $n == 99 ]] || break
+  stopped thin-99 "characters after 5 tries"
+  check "thin-99: no Nexus write" test "$(writes)" = 0
+  check "thin-99: the password is the old one" test "$(pw)" = "$good"
+done
+check "thin-2: ends well" test "$(rc thin-2)" = 0
+check "thin-2: the password is new and long enough" bash -c '[[ ${#1} -ge 30 && $1 != "$2" ]]' _ "$(pw)" "$good"
 rm "$WORK/bin/openssl"
 
 # --- 4. lost file, changed paths --------------------------------------------------------------------------
