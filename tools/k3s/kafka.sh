@@ -578,15 +578,20 @@ _provision_credentials() {
   if [[ "$ROTATE_PASSWORD" != "true" ]]; then
     app_password=$(set -o pipefail
       provision::read_live "Secret ${NAMESPACE_KAFKA}/${app_id}-kafka-password" -n "$NAMESPACE_KAFKA" \
-        get secret "${app_id}-kafka-password" -o jsonpath='{.data.password}' | base64 -d) || {
+        get secret "${app_id}-kafka-password" -o jsonpath='{.data.password}' | base64 -d && echo .) || {
       err "Could not read the app's password, so the run stops before it writes another one"
       exit 1
     }
+    app_password="${app_password%.}"   # the dot keeps a line break at the end, which $(...) drops
     pw_source="Secret ${NAMESPACE_KAFKA}/${app_id}-kafka-password"
     if [[ -z "$app_password" && -f "$secret_file" ]]; then
       app_password=$(NAME="${app_id}-kafka-password" yq -r \
         'select(.kind == "Secret" and .metadata.name == strenv(NAME)) | .stringData.password // ""' \
-        "$secret_file" 2>/dev/null | head -1)
+        "$secret_file" 2>/dev/null && echo .) || {
+        err "Could not read the app's password in ${secret_file} (not valid YAML?), so the run stops before it writes another one"
+        exit 1
+      }
+      app_password="${app_password%.}"; app_password="${app_password%$'\n'}"   # yq ends its answer with a line break
       pw_source="${secret_file}"
     fi
   fi
@@ -597,6 +602,8 @@ _provision_credentials() {
     info "Generated a new password$([[ "$ROTATE_PASSWORD" == "true" ]] && echo ' (--rotate-password): restart the app after the Secret is applied')"
   fi
 
+  local password_yaml
+  password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}"; exit 1; }
   info "Creating secret file: ${secret_file}"
   cat > "$secret_file" <<YAML
 apiVersion: v1
@@ -607,7 +614,7 @@ metadata:
 type: Opaque
 stringData:
   # SCRAM-SHA-512 password the Strimzi User Operator sets for KafkaUser ${app_id}
-  password: ${app_password}
+  password: ${password_yaml}
 ---
 apiVersion: v1
 kind: Secret
@@ -620,10 +627,10 @@ stringData:
   KAFKA_BOOTSTRAP_SERVERS: ${BOOTSTRAP_SERVERS}
 
   # SASL/SCRAM-SHA-512 username
-  KAFKA_USERNAME: ${app_id}
+  KAFKA_USERNAME: "${app_id}"
 
   # SASL/SCRAM-SHA-512 password
-  KAFKA_PASSWORD: ${app_password}
+  KAFKA_PASSWORD: ${password_yaml}
 YAML
 
   # ACLs: the app's own topics, consumer groups and transactional ids by prefix, plus
