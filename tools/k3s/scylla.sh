@@ -611,35 +611,8 @@ _provision_credentials() {
   app_password=${app_password//\//_}; app_password=${app_password//+/-}
   ensure_superuser_secret
 
-  info "Creating role '${app_username}' and keyspace '${app_keyspace}'..."
-  cql_private "CREATE ROLE IF NOT EXISTS ${app_username} WITH PASSWORD = '${app_password}' AND LOGIN = true;" || {
-    err "Failed to create role"
-    exit 1
-  }
-  # Refresh the password in case the role pre-existed
-  cql_private "ALTER ROLE ${app_username} WITH PASSWORD = '${app_password}';" || {
-    err "Failed to set the password of role '${app_username}'. Nothing was written: the secret file and the Secret are as they were."
-    err "  If the application cannot log in now (Scylla took the change, but its answer was lost), a re-run sets a new password."
-    exit 1
-  }
-
-  # Explicit keyspace creation — do not rely on kafka-journal auto-create defaults.
-  # Tablets are disabled: the 2025.1 tablets default drops LWT support, and the
-  # kafka-journal clone-platform spike was validated against non-tablets keyspaces.
-  # Replication per datacenter by name (SCYLLA_RF). An existing keyspace keeps its replication:
-  # IF NOT EXISTS changes nothing (raising it needs ALTER KEYSPACE and a repair).
-  cql "CREATE KEYSPACE IF NOT EXISTS ${app_keyspace} WITH replication = {'class': 'NetworkTopologyStrategy', '${SCYLLA_DC}': ${SCYLLA_RF}} AND TABLETS = {'enabled': false};" || {
-    err "Failed to create keyspace"
-    exit 1
-  }
-  cql "GRANT ALL PERMISSIONS ON KEYSPACE ${app_keyspace} TO ${app_username};" || {
-    err "Failed to grant permissions"
-    exit 1
-  }
-
-  info "✓ Role and keyspace created"
-
-  # Create secret file (same block shape as postgres.sh --provision-credentials)
+  # The secret file is written first, under another name: a disk that is full or a folder that cannot be
+  # written must not be found out after the old password stopped working.
   local secrets_dir="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
   # Outside the default namespace the file name carries the namespace: the same app id may
   # have credentials in several scopes' Scyllas.
@@ -648,12 +621,13 @@ _provision_credentials() {
     secret_base="${app_id}-cassandra-${NAMESPACE_SCYLLA}"
   fi
   local secret_file="${secrets_dir}/${secret_base}.secret.yaml"
-  mkdir -p "$secrets_dir"
-
-  info "Creating secret file: ${secret_file}"
+  local new_file="${secret_file}.new"
+  local unchanged="nothing was changed for role '${app_username}' in Scylla"
+  mkdir -p "$secrets_dir" || { err "Could not create ${secrets_dir}; ${unchanged}"; exit 1; }
   local password_yaml
-  password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}"; exit 1; }
-  cat > "$secret_file" <<YAML
+  password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}; ${unchanged}"; exit 1; }
+  [[ ! -e "$secret_file" || ( -f "$secret_file" && -w "$secret_file" ) ]] || { err "Cannot write ${secret_file}; ${unchanged}"; exit 1; }
+  (umask 077; cat > "$new_file") <<YAML || { err "Could not write ${new_file}; ${unchanged}"; rm -f "$new_file"; exit 1; }
 apiVersion: v1
 kind: Secret
 metadata:
@@ -674,13 +648,54 @@ stringData:
   CASSANDRA_KEYSPACE: ${app_keyspace}
 YAML
 
-  info "✓ Secret file created"
+  kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace" || {
+    err "No namespace ${app_namespace}; ${unchanged}"; rm -f "$new_file"; exit 1; }
 
-  kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace"
+  # The role, the keyspace and the grant first, the password of a role that exists last: when one of them
+  # fails, the password that the application uses is still the old one.
+  info "Creating role '${app_username}' and keyspace '${app_keyspace}'..."
+  local kept="The password of a role that existed is as it was, and so are the secret file and the Secret."
+  cql_private "CREATE ROLE IF NOT EXISTS ${app_username} WITH PASSWORD = '${app_password}' AND LOGIN = true;" || {
+    rm -f "$new_file"
+    err "Failed to create role '${app_username}'. ${kept}"
+    exit 1
+  }
+
+  # Explicit keyspace creation — do not rely on kafka-journal auto-create defaults.
+  # Tablets are disabled: the 2025.1 tablets default drops LWT support, and the
+  # kafka-journal clone-platform spike was validated against non-tablets keyspaces.
+  # Replication per datacenter by name (SCYLLA_RF). An existing keyspace keeps its replication:
+  # IF NOT EXISTS changes nothing (raising it needs ALTER KEYSPACE and a repair).
+  cql "CREATE KEYSPACE IF NOT EXISTS ${app_keyspace} WITH replication = {'class': 'NetworkTopologyStrategy', '${SCYLLA_DC}': ${SCYLLA_RF}} AND TABLETS = {'enabled': false};" || {
+    rm -f "$new_file"
+    err "Failed to create keyspace '${app_keyspace}'. ${kept}"
+    exit 1
+  }
+  cql "GRANT ALL PERMISSIONS ON KEYSPACE ${app_keyspace} TO ${app_username};" || {
+    rm -f "$new_file"
+    err "Failed to grant permissions on '${app_keyspace}' to '${app_username}'. ${kept}"
+    exit 1
+  }
+  cql_private "ALTER ROLE ${app_username} WITH PASSWORD = '${app_password}';" || {
+    rm -f "$new_file"
+    err "Failed to set the password of role '${app_username}'. Nothing was written: the secret file and the Secret are as they were."
+    err "  If the application cannot log in now (Scylla took the change, but its answer was lost), a re-run sets a new password."
+    exit 1
+  }
+
+  info "✓ Role and keyspace created"
+
+  # From here on the old password is gone, so a failure says so.
+  local gone="Scylla has the new password of '${app_username}' already: the old one no longer works. A re-run sets a new one."
+  # Copied, not moved: the file keeps the mode it has.
+  cat "$new_file" > "$secret_file" || { err "Could not write ${secret_file}"; err "  ${gone}"; rm -f "$new_file"; exit 1; }
+  rm -f "$new_file"
+  info "✓ Secret file created: ${secret_file}"
 
   info "Applying secret to Kubernetes..."
   kubectl apply -f "$secret_file" 2>/dev/null || {
     err "Failed to apply secret ${app_namespace}/${app_id}-cassandra to Kubernetes (kubectl's error is not shown, it can hold the password)"
+    err "  ${gone}"
     exit 1
   }
   info "✓ Secret applied to namespace: ${app_namespace}"
