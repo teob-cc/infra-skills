@@ -12,6 +12,7 @@ args=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     -n|--namespace) ns=$2; shift 2 ;;
+    --kubeconfig) shift 2 ;;
     --request-timeout=*|--server-side|--force-conflicts|--field-manager=*) shift ;;
     --) args+=("$@"); break ;;
     *) args+=("$1"); shift ;;
@@ -57,9 +58,12 @@ case "$1 $2" in
     done
     if [[ -z $dry && -n ${STUB_CREATE_FAILS:-} ]]; then echo "error: the patch: $(jq -r '.data[] | @base64d' <<<"$doc")" >&2; exit 1; fi
     if [[ -n $dry ]]; then printf '%s\n' "$doc"; else store <<<"$doc"; echo "secret/$name created"; fi ;;
-  "patch secret")   # patch secret <name> --type merge -p <JSON>
-    if [[ -n ${STUB_APPLY_FAILS:-} ]]; then echo "error: the patch: ${!#}" >&2; exit 1; fi
-    for k in $(jq -r '.data | keys[]' <<<"${!#}"); do jq -j --arg k "$k" '.data[$k] | @base64d' <<<"${!#}" >"$STUB_STATE/secrets/$ns/$3/$k"; done ;;
+  "patch secret")   # patch secret <name> --type merge, and -p <JSON> or --patch-file /dev/stdin
+    patch=${!#}; [[ $line != *" --patch-file /dev/stdin "* ]] || patch=$(cat)
+    if [[ -n ${STUB_APPLY_FAILS:-} ]]; then echo "error: the patch: $patch" >&2; exit 1; fi
+    jq -e '.data | type == "object"' <<<"$patch" >/dev/null 2>&1 || { echo "error: unable to parse the patch" >&2; exit 1; }
+    jq -r '.data | keys[]' <<<"$patch" | while IFS= read -r k; do
+      jq -j --arg k "$k" '.data[$k] | @base64d' <<<"$patch" >"$STUB_STATE/secrets/$ns/$3/$k"; done ;;
   "delete secret")
     [[ -z ${STUB_DELETE_FAILS:-} ]] || { echo "Error from server (Forbidden)" >&2; exit 1; }
     rm -r "$STUB_STATE/secrets/$ns/$3" ;;
@@ -81,6 +85,10 @@ case "$1 $2" in
     esac ;;
   "get perconaservermysql") echo ready ;;
   "get ns"|"create ns") [[ -z ${STUB_NS_FAILS:-} ]] || { echo "Error from server (Forbidden): namespaces" >&2; exit 1; } ;;
+  "get node")   # STUB_NODE: the node is there, and Ready
+    case $line in *" -o name "*) echo "${STUB_NODE:+node/$3}" ;; *conditions*) echo "${STUB_NODE:+True}" ;; *" -o json "*) echo '{}' ;; esac ;;
+  "get validatingadmissionpolicy") jq -n '{spec: {variables: [{name: "tenant", expression: "[\"acme\"]"}]}}' ;;
+  "get validatingadmissionpolicybinding") echo '{"spec": {"validationActions": ["Deny"]}}' ;;
   "get nodes") case $line in *--no-headers*) echo "node Ready" ;; *conditions*) echo True ;; *) echo v1.33 ;; esac ;;
   "get pods"|"get pod") case $line in *status.phase*) printf Running ;; *conditions*) printf True ;; *) printf 'pod-0' ;; esac ;;
   "logs "*) echo 1400 ;;

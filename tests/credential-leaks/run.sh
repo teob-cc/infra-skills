@@ -360,6 +360,131 @@ for f in baremetal cloud; do
   check "join-$f-fails: says why" out_has "join-$f-fails" "Failed to retrieve master node token"
 done
 
+# join-worker.sh, the whole script: where it gets the token, what it does with it on a node that is joined, parked
+# or new, and the registry credentials.
+JW="$T/k3s/join-worker.sh"
+export STUB_AGENT_TOKEN='K10LEAKagent::node:x' STUB_BOOT_TOKEN='K10LEAKboot::abc123.leak5678leak1234'
+export STUB_REGISTRIES=$'mirrors:\n  docker.io: {endpoint: ["https://harbor.fake.example.com"]}\nconfigs:\n  harbor.fake.example.com:\n    auth: {username: pull, password: LEAKnodepull}\n'
+: >"$FAKE/kubeconfig.yaml"; mkdir -p "$FAKE/w1" "$FAKE/acme-1"
+printf 'EXTERNAL_IP=192.0.2.12\nVLAN_IP=198.51.100.3/24\nMASTER_VLAN_IP=198.51.100.1/24\nMASTER_HOSTNAME=m1\nAPI_KEY="LEAKenv pw"\n' | tee "$FAKE/w1/env.properties" >"$FAKE/acme-1/env.properties"
+agent_env() { printf "K3S_TOKEN='%s'\nK3S_URL='https://198.51.100.9:6443'\n" "$1"; }   # the agent's env file
+old_server() { agent_env K10LEAKold::server:y >"$STUB_STATE/agent.env"; }
+same_token() { agent_env "$STUB_NODE_TOKEN" >"$STUB_STATE/agent.env"; printf '%s\n' "${STUB_REGISTRIES%$'\n'}" >"$STUB_STATE/registries.yaml"; }
+old_agent() { agent_env K10LEAKold::node:y >"$STUB_STATE/agent.env"; }
+part_hidden() { out_hasnt "$1" leak5678leak1234 && args_havent "$1" leak5678leak1234; }   # the secret part of the bootstrap token
+
+STUB_NODE=1 BEFORE=old_server both jw-joined bash "$JW" fake w1 --ssh-user admin --token server
+each jw-joined "the agent gets the token, and nothing else changes" state_got agent.env "$(agent_env "$STUB_NODE_TOKEN")"$'\n'
+each jw-joined "the agent is restarted" args_have "systemctl restart --no-block k3s-agent"
+each jw-joined "the node gets the server's registries.yaml" state_got registries.yaml "$STUB_REGISTRIES"
+check "jw-joined-x: the trace comes back after the token" traced jw-joined-x 'trap delete_bootstrap_token EXIT'
+check "jw-joined-x: and after the registry credentials" traced jw-joined-x 'K3S_CONFIG='
+check "jw-joined-x: and after the switch" traced jw-joined-x 'TOKEN_SWITCHED=true'
+STUB_NODE=1 BEFORE=same_token both jw-same bash "$JW" fake w1 --ssh-user admin --token server
+each jw-same "an agent that has the token is left alone" args_havent "sed -i"
+each jw-same "and not restarted" args_havent "systemctl restart"
+each jw-same "the registries.yaml is up to date" out_has "registries.yaml already up to date"
+STUB_NODE=1 BEFORE=old_server both jw-boot-joined bash "$JW" fake w1 --ssh-user admin --token bootstrap
+each jw-boot-joined "the server token is replaced" state_got agent.env "$(agent_env "$STUB_BOOT_TOKEN")"$'\n'
+each jw-boot-joined "the secret part is nowhere" part_hidden
+STUB_NODE=1 BEFORE=old_agent both jw-boot-kept bash "$JW" fake w1 --ssh-user admin --token bootstrap
+each jw-boot-kept "an agent without a server token keeps its own" state_got agent.env "$(agent_env K10LEAKold::node:y)"$'\n'
+STUB_TOKEN_STATE=separate BEFORE=old_server both jw-parked bash "$JW" fake w1 --ssh-user admin --token agent
+each jw-parked "the agent gets the token and the server's address" state_got agent.env \
+  "$(agent_env "$STUB_AGENT_TOKEN" | sed s/198.51.100.9/198.51.100.1/)"$'\n'
+both jw-new bash "$JW" fake w1 --ssh-user admin --token bootstrap
+each jw-new "the installer gets the token on stdin" state_has ssh.stdin "export K3S_TOKEN=\"$STUB_BOOT_TOKEN\""
+each jw-new "and the whole script" state_has ssh.stdin '[OK] k3s-agent is running'
+each jw-new "the secret part is nowhere" part_hidden
+each jw-new "says the id of the token" out_has "id abc123, valid 30m"
+each jw-new "the bootstrap token is deleted at the end" args_have "sudo k3s token delete abc123"
+each jw-new "the node gets the server's registries.yaml" state_got registries.yaml "$STUB_REGISTRIES"
+
+# A tenant's node: its own robot in place of the platform's. Plain, and from the encrypted copy.
+TENANT_PW="LEAKtenant$ODD"
+tenant_file() { printf 'stringData:\n  registry: harbor.fake.example.com\n  username: robot$acme\n  password: '; printf '%s' "$1" | jq -Rs .; }
+tenant_registries() { # <tag>: the mirrors, the tenant's robot, nothing of the platform's
+  [[ "$(yq -o=json -I=0 . "$WORK/$1.state/registries.yaml")" == "$(jq -cn --arg p "$TENANT_PW" '{mirrors: {"docker.io": {endpoint: ["https://harbor.fake.example.com"]}},
+    configs: {"harbor.fake.example.com": {auth: {username: "robot$acme", password: $p}}}}')" ]]; }
+tenant_file "$TENANT_PW" >"$FAKE/secrets.plain/registry-tenant-acme.yaml"
+both jw-tenant bash "$JW" fake acme-1 --ssh-user admin --tenant acme
+each jw-tenant "the node gets the mirrors and the tenant's robot" tenant_registries
+each jw-tenant "the installer gets the bootstrap token" state_has ssh.stdin "export K3S_TOKEN=\"$STUB_BOOT_TOKEN\""
+each jw-tenant "the secret part is nowhere" part_hidden
+mkdir -p "$FAKE/secrets.sops"; mv "$FAKE/secrets.plain/registry-tenant-acme.yaml" "$FAKE/secrets.sops/"
+printf '#!/bin/bash\n[[ -z ${STUB_SOPS_FAILS:-} ]] || exit 1\ncat "${!#}"\n' >"$WORK/bin/sops"; chmod +x "$WORK/bin/sops"
+both jw-sops bash "$JW" fake acme-1 --ssh-user admin --tenant acme
+each jw-sops "the node gets the mirrors and the tenant's robot" tenant_registries
+
+# A run that stops: nothing is shown, the exit code stays, and the bootstrap token is deleted, with the trace back.
+jw_stops() { # jw_stops <tag> <text> <exit code> <argument...>
+  local t=$1 text=$2 rc=$3; shift 3
+  run "$t" bash -x "$JW" fake "$@"
+  check "$t: the run stops" rc_is "$t" "$rc"
+  check "$t: says why" out_has "$t" "$text"
+  check "$t: no secret in an argument" no_secret "$WORK/$t.args"
+  check "$t: no secret in the output" no_secret "$WORK/$t.out"
+}
+token_deleted() {
+  check "$1: the bootstrap token is deleted" args_have "$1" "sudo k3s token delete abc123"
+  check "$1: the trace is back for that" traced "$1" delete_bootstrap_token
+  check "$1: the secret part is nowhere" part_hidden "$1"
+}
+STUB_SOPS_FAILS=1 jw_stops jw-nosops "Cannot decrypt" 1 acme-1 --ssh-user admin --tenant acme
+token_deleted jw-nosops
+tenant_file '' >"$FAKE/secrets.sops/registry-tenant-acme.yaml"
+jw_stops jw-nopass "needs stringData.registry, .username and .password" 1 acme-1 --ssh-user admin --tenant acme
+token_deleted jw-nopass
+rm -r "$FAKE/secrets.sops" "$WORK/bin/sops"
+STUB_SSH_REFUSES='*cat > /etc/rancher/k3s/registries.yaml*' jw_stops jw-noregistries "deleted" 255 w1 --ssh-user admin --token bootstrap
+token_deleted jw-noregistries
+STUB_SSH_REFUSES='*sed -i*' BEFORE=old_server STUB_NODE=1 jw_stops jw-noswitch "Switching the agent" 255 w1 --ssh-user admin --token bootstrap
+token_deleted jw-noswitch
+STUB_BOOT_TOKEN='K10LEAKboot::nothing' jw_stops jw-badtoken "Could not create a bootstrap token" 1 w1 --ssh-user admin --token bootstrap
+STUB_NODE_TOKEN='' jw_stops jw-notoken "Could not read the server token" 1 w1 --ssh-user admin --token server
+STUB_TOKEN_STATE=separate STUB_AGENT_TOKEN=$STUB_NODE_TOKEN jw_stops jw-wrongtoken "holds a server token; refusing" 1 w1 --ssh-user admin --token agent
+rm -r "$FAKE/w1" "$FAKE/acme-1" "$FAKE/kubeconfig.yaml"; unset STUB_REGISTRIES
+
+# migrate-apps.sh: a rewritten value, the comparison with a Secret that is there, the roles' passwords, the logins.
+REWRITE_PW="LEAKrewrite$ODD"$'\n  two: lines # "'
+{ printf 'secretRewrites:\n  - {namespace: app, secret: app-db, key: tls.conf, value: '; printf '%s' "$REWRITE_PW" | jq -Rs . | tr -d '\n'; printf '}\n'
+  printf '  - {namespace: app, secret: app-db, key: number, value: "007"}\n'; } >"$WORK/plan-values.yaml"
+printf 'secrets:\n  - {from: app, to: app, names: [app-db]}\n' >"$WORK/plan-same.yaml"
+printf 'secrets:\n  - {from: nexus, to: app, names: [nexus-deployment-credentials]}\n' >"$WORK/plan-differs.yaml"
+printf 'databases:\n  - {name: appdb, passwordFrom: {namespace: app, secret: app-db, key: password}}\n' >"$WORK/plan-roles.yaml"
+app_db() { secret app app-db password "$PG_PW"; secret app app-db tls.conf LEAKbefore; secret app nexus-deployment-credentials password LEAKof-the-target; }
+{ echo 'SRC_ENV=old DST_ENV=fake PLAN=$1 DBS=appdb YES=true; confirm() { :; }; pg_pods() { :; }; ks() { kubectl "$@"; }; kd() { kubectl "$@"; }'
+  echo 'sx() { if [[ $* == *datdba* ]]; then echo app-owner; fi; }; dx() { kubectl -n postgres exec -i pod-0 -c postgres -- "$@"; }'
+  grep '^p() ' "$T/migrate-apps.sh"; fn "$T/migrate-apps.sh" same_secret_data phase_secrets phase_roles registry_login
+  echo '"${@:2}"; echo went-on'; } | piece mg
+for t in docker helm; do printf '#!/bin/bash\nprintf "%s %%s\\n" "$*" >>"$STUB_LOG"; cat >"$STUB_STATE/%s.stdin"\n' "$t" "$t" >"$WORK/bin/$t"; chmod +x "$WORK/bin/$t"; done
+BEFORE=app_db both mg-rewrite bash "$WORK/mg.sh" "$WORK/plan-values.yaml" phase_secrets
+each mg-rewrite "the Secret gets exactly the value" state_got secrets/app/app-db/tls.conf "$REWRITE_PW"
+each mg-rewrite "a value that looks like a number too" state_got secrets/app/app-db/number 007
+each mg-rewrite "the other key stays" state_got secrets/app/app-db/password "$PG_PW"
+check "mg-rewrite-x: the trace comes back" traced mg-rewrite-x 'echo went-on'
+BEFORE=app_db both mg-same bash "$WORK/mg.sh" "$WORK/plan-same.yaml" phase_secrets
+each mg-same "the same data is seen" out_has "exists on fake with identical data"
+check "mg-same-x: the trace comes back" traced mg-same-x 'echo went-on'
+BEFORE=app_db both mg-differs bash "$WORK/mg.sh" "$WORK/plan-differs.yaml" phase_secrets
+each mg-differs "other data is seen" out_has "exists on fake with different data"
+each mg-differs "and is left alone" state_got secrets/app/nexus-deployment-credentials/password LEAKof-the-target
+# The statement as psql must read it: a quote in the password is doubled.
+BEFORE=app_db both mg-roles bash "$WORK/mg.sh" "$WORK/plan-roles.yaml" phase_roles
+each mg-roles "psql gets exactly the password" state_has exec.stdin "ALTER ROLE \"app-owner\" LOGIN PASSWORD '$(printf '%s' "$PG_PW" | sed "s/'/''/g")';"
+each mg-roles "an error of psql does not quote the statement" args_have "VERBOSITY=terse"
+check "mg-roles-x: the trace comes back" traced mg-roles-x 'echo went-on'
+both mg-login bash "$WORK/mg.sh" - registry_login kubeconfig harbor.fake.example.com
+each mg-login "docker gets the password on stdin" state_got docker.stdin "$HARBOR_PW"
+each mg-login "helm too" state_got helm.stdin "$HARBOR_PW"
+rm "$WORK/bin/docker" "$WORK/bin/helm"
+STUB_APPLY_FAILS=1 BEFORE=app_db run mg-refused-x bash -x "$WORK/mg.sh" "$WORK/plan-values.yaml" phase_secrets
+check "mg-refused-x: the run fails" rc_is mg-refused-x 1
+check "mg-refused-x: no secret in an argument" no_secret "$WORK/mg-refused-x.args"
+check "mg-refused-x: no secret in the output" no_secret "$WORK/mg-refused-x.out"
+check "mg-refused-x: names the Secret and the key" out_has mg-refused-x "secret app/app-db on fake: tls.conf could not be rewritten"
+check "mg-refused-x: goes on with the next one" out_has mg-refused-x "number could not be rewritten"
+
 for f in baremetal cloud; do
   { fn "$T/provision-hetzner-$f.sh" cloudflare::read_token cloudflare::api cloudflare::create_or_update_dns_record
     echo 'DEBUG=true; cloudflare::read_token; cloudflare::create_or_update_dns_record z1 app.example.com 192.0.2.10'; } | piece "cf-$f"
@@ -738,7 +863,7 @@ printf 'kind: Secret\nmetadata: {name: sec-1, namespace: vpn}\nstringData: {key:
 { echo 'PLAIN=$ENVS_ROOT/fake/secrets.plain/wireguard.yaml NS=vpn TO_SECRET=sec-1 TO_ENV=fake; kto() { kubectl "$@"; }'
   awk '/^ *kto apply -f "\$PLAIN"/ { on = 1 } on { print } on && /exit 1; }/ { exit }' "$T/k3s/grafana-remote-prometheus.sh"; echo 'echo applied'; } | piece apply-grafana
 { echo 'SRC_ENV=old DST_ENV=fake PLAN=$1; confirm() { :; }; ks() { kubectl "$@"; }; kd() { kubectl "$@"; }'
-  grep '^p() ' "$T/migrate-apps.sh"; fn "$T/migrate-apps.sh" phase_secrets; echo 'phase_secrets; echo applied'; } | piece apply-migrate
+  grep '^p() ' "$T/migrate-apps.sh"; fn "$T/migrate-apps.sh" same_secret_data phase_secrets; echo 'phase_secrets; echo applied'; } | piece apply-migrate
 printf 'secrets:\n  - {from: nexus, to: app, names: [nexus-deployment-credentials, nexus-admin-credentials]}\n' >"$WORK/plan-copy.yaml"
 printf 'secretRewrites:\n  - {namespace: nexus, secret: nexus-admin-credentials, key: username, value: LEAKrewritten}\n' >"$WORK/plan-rewrite.yaml"
 apply_ok() { run "$1" bash "$WORK/$2.sh" ${3:-}; check "$1: applied" out_has "$1" applied; check "$1: $4" state_got "$1" "$5" "$6"; }
