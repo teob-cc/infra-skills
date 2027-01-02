@@ -95,7 +95,9 @@ NAMESPACE_SSO="${NAMESPACE_SSO:-sso}"
 log "Applying Pomerium routes for environment: ${ENV_NAME}"
 
 # Check if Pomerium is installed
-if ! kubectl -n "$NAMESPACE_SSO" get deploy pomerium-proxy >/dev/null 2>&1; then
+live_proxy=$(provision::read_live "Deployment ${NAMESPACE_SSO}/pomerium-proxy" \
+  -n "$NAMESPACE_SSO" get deploy pomerium-proxy -o name) || exit 1
+if [[ -z "$live_proxy" ]]; then
   err "Pomerium is not installed in namespace: ${NAMESPACE_SSO}"
   err "Please run: tools/k3s/identity.sh ${ENV_NAME}"
   exit 1
@@ -128,7 +130,8 @@ info "Loading Pomerium routes from: ${env_routes_file}"
 log "Retrieving current Pomerium configuration..."
 helm_release="pomerium"
 
-if ! helm list -n "$NAMESPACE_SSO" 2>/dev/null | grep -q "^${helm_release}"; then
+release_status=$(provision::read_helm_release "$NAMESPACE_SSO" "$helm_release") || exit 1
+if [[ -z "$release_status" ]]; then
   err "Pomerium Helm release '${helm_release}' not found in namespace: ${NAMESPACE_SSO}"
   err "Please run: tools/k3s/identity.sh ${ENV_NAME}"
   exit 1

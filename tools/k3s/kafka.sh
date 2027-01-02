@@ -329,14 +329,16 @@ kafka_admin() {
 CLUSTER_ID_CM="${KAFKA_CLUSTER_NAME}-cluster-id"
 : "${KAFKA_CLUSTER_ID:=}"
 
+# A failed read returns 1: --force-cleanup deletes the Kafka CR next, and an ID that was not
+# recorded is then gone.
 remember_cluster_id() {
-  local ready id recorded
-  ready=$(kubectl -n "$NAMESPACE_KAFKA" get kafka.kafka.strimzi.io "$KAFKA_CLUSTER_NAME" \
-    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
-  id=$(kubectl -n "$NAMESPACE_KAFKA" get kafka.kafka.strimzi.io "$KAFKA_CLUSTER_NAME" \
-    -o jsonpath='{.status.clusterId}' 2>/dev/null || true)
+  local crd ready id recorded
+  crd=$(provision::read_live "CRD kafkas.kafka.strimzi.io" get crd kafkas.kafka.strimzi.io -o name) || return 1
+  [[ -n "$crd" ]] || return 0
+  ready=$(live_kafka '{.status.conditions[?(@.type=="Ready")].status}') || return 1
+  id=$(live_kafka '{.status.clusterId}') || return 1
   [[ -n "$id" ]] || return 0
-  recorded=$(recorded_cluster_id)
+  recorded=$(recorded_cluster_id) || return 1
   [[ "$id" == "$recorded" ]] && return 0
   # The first ID is recorded as soon as the status carries one. A different ID replaces
   # the record only once the cluster is Ready, which proves it matches the data: a CR
@@ -351,7 +353,14 @@ remember_cluster_id() {
 }
 
 recorded_cluster_id() {
-  kubectl -n "$NAMESPACE_KAFKA" get configmap "$CLUSTER_ID_CM" -o jsonpath='{.data.clusterId}' 2>/dev/null || true
+  provision::read_live "ConfigMap ${NAMESPACE_KAFKA}/${CLUSTER_ID_CM}" \
+    -n "$NAMESPACE_KAFKA" get configmap "$CLUSTER_ID_CM" -o jsonpath='{.data.clusterId}'
+}
+
+# One field of the Kafka CR (a jsonpath), empty when the CR or the field is not there
+live_kafka() {
+  provision::read_live "Kafka ${NAMESPACE_KAFKA}/${KAFKA_CLUSTER_NAME}" \
+    -n "$NAMESPACE_KAFKA" get kafka.kafka.strimzi.io "$KAFKA_CLUSTER_NAME" -o jsonpath="$1"
 }
 
 # The number of Ready broker pods of the pool
@@ -562,7 +571,12 @@ provision_credentials() {
   # secrets.plain), so it does not break a running app. --rotate-password makes a new one.
   local app_password="" pw_source=""
   if [[ "$ROTATE_PASSWORD" != "true" ]]; then
-    app_password=$(secret_field "$NAMESPACE_KAFKA" "${app_id}-kafka-password" password)
+    app_password=$(set -o pipefail
+      provision::read_live "Secret ${NAMESPACE_KAFKA}/${app_id}-kafka-password" -n "$NAMESPACE_KAFKA" \
+        get secret "${app_id}-kafka-password" -o jsonpath='{.data.password}' | base64 -d) || {
+      err "Could not read the app's password, so the run stops before it writes another one"
+      exit 1
+    }
     pw_source="Secret ${NAMESPACE_KAFKA}/${app_id}-kafka-password"
     if [[ -z "$app_password" && -f "$secret_file" ]]; then
       app_password=$(NAME="${app_id}-kafka-password" yq -r \
@@ -728,9 +742,22 @@ log "Starting Kafka provisioning for environment: ${ENV_NAME}"
 # Phase 1: Strimzi cluster operator
 # ============================================================================
 # The operator release's current watch list, sorted, one per line (empty when not installed).
+# A release that is there but cannot be read returns 1: the upgrade would drop the namespaces of the
+# other scopes.
 strimzi_current_watch_list() {
-  helm get values strimzi-cluster-operator -n "$STRIMZI_OPERATOR_NAMESPACE" -o json 2>/dev/null |
-    jq -r '(.watchNamespaces // []) | if type == "array" then .[] else empty end' 2>/dev/null | sort -u || true
+  local release values
+  release=$(provision::read_helm_release "$STRIMZI_OPERATOR_NAMESPACE" strimzi-cluster-operator) || return 1
+  [[ -n "$release" ]] || return 0
+  # null: a release without values of its own. Anything but a list of names is no answer either.
+  # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
+  values=$(helm get values strimzi-cluster-operator -n "$STRIMZI_OPERATOR_NAMESPACE" -o json) &&
+    values=$(jq -rs 'if length == 1 and (.[0] | type == "null" or type == "object") then .[0].watchNamespaces else error("no values") end
+      | if . == null then empty elif type == "array" and all(.[]; type == "string") then .[] else error("no list") end' <<<"$values") || {
+    err "Could not read the values of the Strimzi release in ${STRIMZI_OPERATOR_NAMESPACE} (the error is above);"
+    err "stopping before an upgrade that could drop a namespace from its watch list"
+    return 1
+  }
+  [[ -z "$values" ]] || sort -u <<<"$values"
 }
 
 # strimzi_watch_list <current list>: the list the release should carry, the current list plus
@@ -767,7 +794,7 @@ install_operator() {
     # operator. CRDs, the namespace, KafkaUsers/KafkaTopics and the PV/PVC stay
     # (deleteClaim: false, Retain), so topics and data survive a reinstall; the cluster
     # ID is recorded first so the new Kafka CR can take it over (see remember_cluster_id).
-    remember_cluster_id
+    remember_cluster_id || exit 1
     kubectl -n "$NAMESPACE_KAFKA" delete kafka.kafka.strimzi.io "$KAFKA_CLUSTER_NAME" --ignore-not-found=true --timeout=120s || true
     kubectl -n "$NAMESPACE_KAFKA" delete kafkanodepool "$KAFKA_POOL_NAME" --ignore-not-found=true --timeout=120s || true
     if [[ "$shared" != "true" ]]; then
@@ -776,12 +803,18 @@ install_operator() {
     info "✓ Force cleanup completed"
   fi
 
+  # What is installed, before the first change: a failed read must not lead to an upgrade.
+  local installed operator
+  installed=$(provision::read_helm_release "$STRIMZI_OPERATOR_NAMESPACE" strimzi-cluster-operator chart) || exit 1
+  operator=$(provision::read_live "Deployment ${STRIMZI_OPERATOR_NAMESPACE}/strimzi-cluster-operator" \
+    -n "$STRIMZI_OPERATOR_NAMESPACE" get deploy strimzi-cluster-operator -o name) || exit 1
+
   kubectl get ns "$NAMESPACE_KAFKA" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_KAFKA"
 
   # The watched namespaces must exist before the chart puts its RoleBindings in them.
   local watch_list="" current_list="" ns
   if [[ "$shared" == "true" ]]; then
-    current_list=$(strimzi_current_watch_list)
+    current_list=$(strimzi_current_watch_list) || exit 1
     watch_list=$(strimzi_watch_list "$current_list")
     for ns in "$STRIMZI_OPERATOR_NAMESPACE" $watch_list; do
       kubectl get ns "$ns" >/dev/null 2>&1 || kubectl create ns "$ns"
@@ -796,11 +829,7 @@ install_operator() {
     kubectl apply --server-side --force-conflicts --field-manager=infra-skills-strimzi-crds -f - >/dev/null
   info "✓ CRDs applied"
 
-  local installed=""
-  installed=$(helm list -n "$STRIMZI_OPERATOR_NAMESPACE" -o json 2>/dev/null | \
-    jq -r '.[] | select(.name=="strimzi-cluster-operator") | .chart' || true)
-  if [[ "$installed" == "strimzi-kafka-operator-${STRIMZI_VERSION}" && "$current_list" == "$watch_list" ]] && \
-     kubectl -n "$STRIMZI_OPERATOR_NAMESPACE" get deploy strimzi-cluster-operator >/dev/null 2>&1; then
+  if [[ "$installed" == "strimzi-kafka-operator-${STRIMZI_VERSION}" && "$current_list" == "$watch_list" && -n "$operator" ]]; then
     info "Strimzi operator ${STRIMZI_VERSION} already installed"
     return 0
   fi
@@ -946,8 +975,7 @@ create_kafka_cluster() {
   # (KAFKA_CLUSTER_ID, else the recorded one): when the CR is missing, or has no cluster ID
   # yet (also a restore that stopped halfway).
   local restore_id="" pause_block="" current_id="" id_source
-  current_id=$(kubectl -n "$NAMESPACE_KAFKA" get kafka.kafka.strimzi.io "$KAFKA_CLUSTER_NAME" \
-    -o jsonpath='{.status.clusterId}' 2>/dev/null || true)
+  current_id=$(live_kafka '{.status.clusterId}') || exit 1
   if [[ -n "$KAFKA_CLUSTER_ID" && -n "$current_id" && "$current_id" != "$KAFKA_CLUSTER_ID" ]]; then
     err "KAFKA_CLUSTER_ID=${KAFKA_CLUSTER_ID}, but Kafka CR ${KAFKA_CLUSTER_NAME} already has cluster ID ${current_id}."
     err "A running CR's ID is not changed in place: delete the Kafka CR (the PV/PVC stay), then rerun with KAFKA_CLUSTER_ID."
@@ -957,7 +985,7 @@ create_kafka_cluster() {
     if [[ -n "$KAFKA_CLUSTER_ID" ]]; then
       restore_id="$KAFKA_CLUSTER_ID"; id_source="KAFKA_CLUSTER_ID"
     else
-      restore_id=$(recorded_cluster_id); id_source="ConfigMap ${CLUSTER_ID_CM}"
+      restore_id=$(recorded_cluster_id) || exit 1; id_source="ConfigMap ${CLUSTER_ID_CM}"
     fi
   fi
   if [[ -n "$restore_id" ]]; then
@@ -1165,12 +1193,12 @@ YAML
     kubectl -n "$NAMESPACE_KAFKA" get pods,pvc 2>/dev/null || true
     kubectl -n "$NAMESPACE_KAFKA" get events --sort-by='.lastTimestamp' 2>/dev/null | tail -15 || true
     # Record the ID the status already carries (first install), so a later recreate can restore it.
-    remember_cluster_id
+    remember_cluster_id || warn "The cluster ID was not recorded; re-run this script before a reinstall of Kafka"
     warn "Continuing; the broker may still be initializing."
     return 0
   fi
   info "✓ Kafka CR Ready"
-  remember_cluster_id
+  remember_cluster_id || warn "The cluster ID was not recorded; re-run this script before a reinstall of Kafka"
 
   if kubectl -n "$NAMESPACE_KAFKA" wait "kafkauser/${KAFKA_SUPERUSER}" --for=condition=Ready --timeout=120s >/dev/null 2>&1; then
     info "✓ Superuser ${KAFKA_SUPERUSER} Ready"

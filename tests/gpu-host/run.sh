@@ -23,7 +23,8 @@
 #      anything is changed, but not with --skip-ufw; Tailscale SSH, which does not say, is known by its
 #      process; a login is over the tailnet when it comes in on the address of tailscale0, whatever the
 #      network; a login that the SSH configuration sends elsewhere proves nothing about Tailscale; the
-#      host's name and addresses come from env.properties only.
+#      host's name and addresses come from env.properties only;
+#   9. the command that asks how the login came in is one line that tcsh, bash, dash and zsh accept.
 # Usage: tests/gpu-host/run.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -355,6 +356,27 @@ check "VLAN_IP only in the shell: not used, no login" bash -c \
 fresh noname; envfile EXTERNAL_IP=192.0.2.20 TAILSCALE_TAG=tag:gpu-worker; HOSTNAME=operator.example.com run noname
 check "HOSTNAME only in the shell: stops, names the file" bash -c \
   '[[ $1 != 0 && ! -s "$2/events" ]] && grep -q "HOSTNAME is not set in .*gpu-worker/env.properties" "$3"' _ "$(rc noname)" "$STUB_HOST" "$WORK/noname.out"
+
+echo "== 9. the question to the login shell"
+# The login shell of the host reads LOGIN_PATH_CMD first, whichever shell that is.
+# shellcheck disable=SC2016
+( eval "$(sed -n '/^LOGIN_PATH_CMD=/,/^$/p' "$SCRIPT")"; printf '%s' "$LOGIN_PATH_CMD" ) >"$WORK/question"
+check "the command is one line" bash -c '[[ -s "$1" && "$(wc -l <"$1" | tr -d " ")" == 0 ]]' _ "$WORK/question"
+check "the command has no exclamation mark (history in tcsh)" hasnt '!' "$WORK/question"
+answers() { # answers <shell>: it runs the command and prints the connection; tcsh can loop on a command it cannot read
+  local pid i
+  SSH_CONNECTION="192.0.2.9 50000 192.0.2.20 22" "$1" -f -c "$(cat "$WORK/question")" >"$WORK/answer" 2>&1 </dev/null & pid=$!
+  for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; /bin/sleep 0.5; done
+  kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+  [[ "$(cat "$WORK/answer")" == "192.0.2.9 50000 192.0.2.20 22" ]]
+}
+tried=0
+for shell in tcsh bash dash zsh; do
+  path=$(PATH=/bin:/usr/bin:/usr/local/bin:/opt/homebrew/bin command -v "$shell") || { echo "skip  $shell is not installed"; continue; }
+  tried=$((tried+1))
+  check "$shell -c: answers with the connection" answers "$path"
+done
+check "at least one shell was tried" test "$tried" -gt 0
 
 echo
 if (( fails )); then echo "$fails check(s) failed" >&2; exit 1; fi

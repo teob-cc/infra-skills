@@ -263,27 +263,12 @@ apply_mysql_secret() {
   }
 }
 
-# read_live <what> <kubectl get args...>: one object as kubectl prints it. Empty output means the
-# API server answered that the object is not there. A read that fails for any other reason (a
-# timeout, no permission, an unknown resource type) returns 1 after an error, so call it as
-# x=$(read_live ...) || exit 1: a failed read must never pass for "not installed".
-# (postgres.sh has the same helper.)
-read_live() {
-  local what="$1" out; shift
-  if ! out=$(kubectl "$@" --ignore-not-found); then
-    err "Could not read ${what} (kubectl's error is above), so this script cannot tell whether it is there."
-    err "Stopping before anything is installed or changed on that guess; re-run when the cluster answers."
-    return 1
-  fi
-  printf '%s' "$out"
-}
-
 # live_mysql_pod: the name of the MySQL pod, empty when the API server says that there is none.
 # Returns 1 when the pods cannot be read (get_mysql_pod gives an empty name for that too).
 live_mysql_pod() {
   local pods
   # {.items[*]} and not {.items[0]}: the latter is an error on an empty list.
-  pods=$(read_live "the MySQL pods in ${NAMESPACE_MYSQL}" -n "$NAMESPACE_MYSQL" get pods \
+  pods=$(provision::read_live "the MySQL pods in ${NAMESPACE_MYSQL}" -n "$NAMESPACE_MYSQL" get pods \
     -l "app.kubernetes.io/instance=${MYSQL_CLUSTER_NAME},app.kubernetes.io/component=database" \
     -o jsonpath='{.items[*].metadata.name}') || return 1
   printf '%s' "${pods%% *}"
@@ -595,7 +580,7 @@ provision_credentials() {
 
   # The root password itself stays in the pod (mysql_root); only its Secret has to be there.
   local root_secret
-  root_secret=$(read_live "Secret ${namespace}/${MYSQL_CLUSTER_NAME}-secrets" \
+  root_secret=$(provision::read_live "Secret ${namespace}/${MYSQL_CLUSTER_NAME}-secrets" \
     -n "$namespace" get secret "${MYSQL_CLUSTER_NAME}-secrets" -o name) || exit 1
   if [[ -z "$root_secret" ]]; then
     err "MySQL root password not found"
@@ -863,13 +848,13 @@ install_percona_operator() {
   # Already there? The Deployment decides; the install below runs only once the API server has said
   # that there is none.
   local live_operator live_crd
-  live_operator=$(read_live "Deployment ${PERCONA_NAMESPACE}/ps-operator" \
+  live_operator=$(provision::read_live "Deployment ${PERCONA_NAMESPACE}/ps-operator" \
     -n "$PERCONA_NAMESPACE" get deploy ps-operator -o name) || exit 1
   if [[ -n "$live_operator" ]]; then
     info "Percona PS operator already installed"
     return 0
   fi
-  live_crd=$(read_live "CRD perconaservermysqls.ps.percona.com" get crd perconaservermysqls.ps.percona.com -o name) || exit 1
+  live_crd=$(provision::read_live "CRD perconaservermysqls.ps.percona.com" get crd perconaservermysqls.ps.percona.com -o name) || exit 1
   if [[ -n "$live_crd" ]]; then
     warn "Percona PS CRDs exist but operator deployment not found"
     warn "This might indicate an incomplete installation"
@@ -915,9 +900,9 @@ create_mysql_instance() {
   # Create namespace
   kubectl get ns "$NAMESPACE_MYSQL" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_MYSQL"
 
-  # Check if cluster already exists. For a new one this writes fresh passwords into its Secret.
+  # Check if cluster already exists. For a new one this writes fresh passwords, unless its Secret is there.
   local live_cluster
-  live_cluster=$(read_live "PerconaServerMySQL ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}" \
+  live_cluster=$(provision::read_live "PerconaServerMySQL ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}" \
     -n "$NAMESPACE_MYSQL" get perconaservermysql "$MYSQL_CLUSTER_NAME" -o name) || exit 1
   if [[ -n "$live_cluster" ]]; then
     info "MySQL cluster already exists"
@@ -940,17 +925,36 @@ create_mysql_instance() {
     # If only root is provided, the internal secret gets partially populated and
     # the bootstrap sidecar fails (missing operator/heartbeat keys). The operator
     # auto-generates missing keys in secretsName but does NOT re-sync to internal secret.
-    info "Generating MySQL credentials (all required keys)..."
-    provision::xtrace_off
-    local root_pass
-    root_pass=$(openssl rand -base64 24 | tr -d '\n')
+    # A Secret without its cluster is kept: a run that stopped between the two left it, or the cluster
+    # was deleted and its volume still has these passwords. Only the names of its keys are read.
+    local live_secret k missing=''
+    live_secret=$(provision::read_live "Secret ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}-secrets" \
+      -n "$NAMESPACE_MYSQL" get secret "${MYSQL_CLUSTER_NAME}-secrets" \
+      -o go-template='{{.metadata.name}}:{{range $k, $v := .data}}{{if $v}} {{$k}}{{end}}{{end}} ') || exit 1
+    if [[ -n "$live_secret" ]]; then
+      for k in root operator monitor replication orchestrator heartbeat xtrabackup; do
+        [[ "$live_secret" == *" $k "* ]] || missing+=" $k"
+      done
+      if [[ -n "$missing" ]]; then
+        err "Secret ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}-secrets is there without the cluster, and lacks:${missing}"
+        err "The cluster does not start with a part of them, and this script does not overwrite the others."
+        err "Add the missing keys, or delete the Secret when no data needs its passwords; then re-run."
+        exit 1
+      fi
+      info "Secret ${MYSQL_CLUSTER_NAME}-secrets is already there: the new cluster gets its passwords"
+    else
+      info "Generating MySQL credentials (all required keys)..."
+      provision::xtrace_off
+      local root_pass
+      root_pass=$(openssl rand -base64 24 | tr -d '\n')
 
-    local k extra=()
-    for k in operator monitor replication orchestrator heartbeat xtrabackup; do
-      extra+=("$k" "$(openssl rand -base64 24 | tr -d '\n')")
-    done
-    apply_mysql_secret "${MYSQL_CLUSTER_NAME}-secrets" root "$root_pass" "${extra[@]}"
-    provision::xtrace_restore
+      local extra=()
+      for k in operator monitor replication orchestrator heartbeat xtrabackup; do
+        extra+=("$k" "$(openssl rand -base64 24 | tr -d '\n')")
+      done
+      apply_mysql_secret "${MYSQL_CLUSTER_NAME}-secrets" root "$root_pass" "${extra[@]}"
+      provision::xtrace_restore
+    fi
 
     # Create the MySQL cluster
     info "Creating single-instance MySQL cluster..."
@@ -1055,7 +1059,7 @@ YAML
   if [[ "$ready" != "true" ]]; then
     # The loop shows a failed read as "Unknown". Not ready yet may go on to Adminer; a cluster that
     # cannot be read, or is gone, may not.
-    live_cluster=$(read_live "PerconaServerMySQL ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}" \
+    live_cluster=$(provision::read_live "PerconaServerMySQL ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}" \
       -n "$NAMESPACE_MYSQL" get perconaservermysql "$MYSQL_CLUSTER_NAME" -o name) || exit 1
     [[ -n "$live_cluster" ]] || {
       err "PerconaServerMySQL ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME} is not there after it was applied"
@@ -1125,7 +1129,7 @@ deploy_mysql_exporter() {
 
   # mysql_root needs the cluster's Secret in the pod; here it only has to be there.
   local root_secret
-  root_secret=$(read_live "Secret ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}-secrets" \
+  root_secret=$(provision::read_live "Secret ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}-secrets" \
     -n "$NAMESPACE_MYSQL" get secret "${MYSQL_CLUSTER_NAME}-secrets" -o name) || exit 1
   if [[ -z "$root_secret" ]]; then
     warn "MySQL root credentials not found - skipping mysqld-exporter deployment"
@@ -1152,7 +1156,7 @@ deploy_mysql_exporter() {
   # The Secret's password when there is a Secret; a new one only when the API server says that there
   # is none. The name comes with the field, because a missing field reads as empty too.
   local exporter_pass live_exporter login=1 sql=""
-  live_exporter=$(read_live "Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials" \
+  live_exporter=$(provision::read_live "Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials" \
     -n "$NAMESPACE_MYSQL" get secret mysql-exporter-credentials \
     -o jsonpath='{.metadata.name}/{.data.MYSQL_PASSWORD}' 2>/dev/null) || {
     err "Could not read Secret ${NAMESPACE_MYSQL}/mysql-exporter-credentials (kubectl's error is not shown, it can hold the password)."
@@ -1348,7 +1352,7 @@ deploy_mysql_dashboard() {
 
   # Check if Grafana is deployed (skip if observability stack not present)
   local live_ns
-  live_ns=$(read_live "namespace ${namespace}" get ns "$namespace" -o name) || exit 1
+  live_ns=$(provision::read_live "namespace ${namespace}" get ns "$namespace" -o name) || exit 1
   if [[ -z "$live_ns" ]]; then
     info "Observability namespace '${namespace}' not found - skipping dashboard deployment"
     info "Deploy observability stack first: tools/k3s/observability.sh ${ENV_NAME}"

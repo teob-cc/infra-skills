@@ -5,11 +5,17 @@ import subprocess
 import unittest
 from pathlib import Path
 
-SOURCE = (Path(__file__).resolve().parents[1] / 'k3s/harbor.sh').read_text()
+TOOLS = Path(__file__).resolve().parents[1]
+SOURCE = (TOOLS / 'k3s/harbor.sh').read_text()
+COMMON = (TOOLS / 'provision-common.sh').read_text()
 
 
-def function(name):
-    return re.search(r'^' + name + r'\(\) \{.*?^\}', SOURCE, re.M | re.S).group()
+def function(name, source=SOURCE):
+    return re.search(r'^' + name + r'\(\) \{(?:[^\n]*\}$|.*?^\})', source, re.M | re.S).group()
+
+
+# How harbor.sh reads the cluster: only these functions of provision-common.sh, not the file.
+READS = '\n'.join(function('provision::' + name, COMMON) for name in ('without_xtrace', 'read_live', '_read_live'))
 
 
 class PrivacyTests(unittest.TestCase):
@@ -31,19 +37,34 @@ NODE_PULL_PASS=dummy
 http_code() { printf '%s' "${1##*$'\\n'}"; }
 http_body() { printf '%s' "${1%$'\\n'*}"; }
 '''
-        return subprocess.run(['bash', '-c', common + function(name) + '\n' + setup + '\n' + name + ' ' + argument], capture_output=True, text=True)
+        return subprocess.run(['bash', '-c', common + READS + '\nprovision::error() { :; }\n' + function(name) + '\n' + setup + '\n' + name + ' ' + argument], capture_output=True, text=True)
 
     def test_missing_node_credentials_fail(self):
         result = self.run_function('ensure_private_projects', '', '1')
         self.assertNotEqual(result.returncode, 0)
 
     def test_missing_argo_credentials_fail(self):
-        result = self.run_function('ensure_private_projects', 'kubectl() { [[ "$*" == "get ns argocd" ]]; }', '0')
+        setup = 'harbor_api() { echo touched; }\nkubectl() { if [[ "$*" == "get ns argocd "* ]]; then echo namespace/argocd; fi; }'
+        result = self.run_function('ensure_private_projects', setup, '0')
         self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+
+    def test_unreadable_argo_state_changes_no_project(self):
+        for failing in ('get ns argocd', 'repo-harbor-charts'):
+            with self.subTest(failing=failing):
+                setup = f'''
+kubectl() {{
+  case "$*" in *"{failing}"*) return 1 ;; "get ns argocd "*) echo namespace/argocd ;; *) echo secret/repo-harbor-charts ;; esac
+}}
+harbor_api() {{ echo touched; }}
+'''
+                result = self.run_function('ensure_private_projects', setup, '0')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
 
     def test_failed_pull_never_reopens(self):
         setup = '''
-kubectl() { return 1; }
+kubectl() { [[ "$*" == *" --ignore-not-found" ]]; }
 harbor_api() { printf '{"metadata":{"public":"true"}}\\n200'; }
 set_project_private() { echo private; }
 node_probe_image() { echo unused.invalid/library/probe:tag; }
@@ -140,22 +161,27 @@ kubectl() {{
         self.assertEqual(result.stdout.strip(), 'dockerhub-proxy/library/hello-world latest')
 
     def test_argocd_chart_credential_must_match_and_be_accepted(self):
+        import base64
+        import json
         for ns, user, pass_, valid, expected in [
-            (False, '', '', 1, 0),            # no ArgoCD: nothing to check
-            (True, 'pull', 'dummy', 0, 0),    # same robot, Harbor accepts it
-            (True, 'pull', 'stale', 0, 1),    # stale password
-            (True, '', '', 0, 1),             # Secret missing
-            (True, 'pull', 'dummy', 1, 1),    # Harbor refuses it
+            ('absent', '', '', 1, 0),            # no ArgoCD: nothing to check
+            ('unreadable', '', '', 1, 1),        # not known whether there is one
+            ('there', 'pull', 'dummy', 0, 0),    # same robot, Harbor accepts it
+            ('there', 'pull', 'stale', 0, 1),    # stale password
+            ('there', '', '', 0, 1),             # Secret missing
+            ('there', 'pull', 'dummy', 1, 1),    # Harbor refuses it
         ]:
             with self.subTest(ns=ns, user=user, password=pass_, valid=valid):
+                data = {key: base64.b64encode(value.encode()).decode() for key, value in (('username', user), ('password', pass_))}
+                secret = json.dumps({'kind': 'Secret', 'data': data}) if user else ''
+                namespace = {'absent': ':', 'unreadable': 'return 1', 'there': 'echo namespace/argocd'}[ns]
                 setup = f'''
 NAMESPACE_HARBOR=harbor
 NODE_PULL_SECRET=harbor-node-pull
 kubectl() {{
   case "$*" in
-    "get ns argocd") return {0 if ns else 1} ;;
-    *username*) printf '%s' '{user}' | base64 ;;
-    *password*) printf '%s' '{pass_}' | base64 ;;
+    "get ns argocd "*) {namespace} ;;
+    *" get secret repo-harbor-charts "*) printf '%s' '{secret}' ;;
   esac
 }}
 pull_credential_valid() {{ return {valid}; }}

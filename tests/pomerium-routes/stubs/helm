@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # Stand-in for helm in tests/pomerium-routes/run.sh: logs the call and touches no cluster.
-#   helm list [-o json]          the release "pomerium" exists, with status STUB_HELM_STATUS (deployed);
-#                                "none": the JSON list is empty
+#   helm list [-o json]          the release "pomerium" exists in sso, with status STUB_HELM_STATUS (deployed;
+#                                "none": the JSON list is empty); the flags count, as in tests/stub-helm-list.sh
 #   helm upgrade --help          mentions --reset-then-reuse-values
 #   helm get values ... -o json  the live routes in ${STUB_LOG}.helm-values (none yet: none)
 #   helm get manifest            what the last upgrade rendered (none yet: another manifest)
-#   helm upgrade ... --values F  F (a file, or - for stdin) becomes the release's values, manifest and
+#   helm upgrade ... --values F  F (a file, or - for stdin; the last one) becomes the release's values, manifest and
 #                                live pomerium-config; --set image.tag=T the Deployment's image. The
 #                                Secret gets the annotation infra-skills/restart-pending when the
 #                                chart it is called with has it (${STUB_LOG}.pending, see stubs/kubectl)
+#   helm upgrade ... --values /dev/fd/N  is kept nowhere but in ${STUB_LOG}.credentials, which gets what all
+#                                values files together set for Pomerium's three credentials: as in Helm, the
+#                                last file that sets one wins
 #   ... --dry-run=client -o json prints {"manifest": ...} and changes nothing
 # STUB_HELM_FAIL_QUOTING=1: the upgrade fails with an error that quotes the values, as they are and
 # JSON-escaped, as a template error can. STUB_HELM_EXIT: its exit status (1).
 # STUB_FAIL_GET_VALUES=1: `get values` fails; =quoting: it also quotes a value on stderr.
-# STUB_FAIL_HELM: the call that fails: list-json, dry-run, manifest; =<call>-garbage: it prints no JSON
-# or YAML and exits with 0.
+# STUB_FAIL_HELM: the call that fails: list-release (the first list of a run, the one that asks whether there
+# is a release), list-json (the second, the comparison's), dry-run, manifest; =<call>-garbage: it prints no
+# JSON or YAML and exits with 0.
 # STUB_WAIT_AT=helm: the upgrade says it waits (${STUB_LOG}.waiting) until ${STUB_LOG}.go exists.
 set -uo pipefail
 printf "helm %s\n" "$*" >> "${STUB_LOG:?}"
@@ -28,9 +32,11 @@ injected() {
 }
 case "${1:-}" in
   list)
-    [[ "$args" == *" -o json "* ]] && injected list-json
+    if [[ "$(grep -c '^helm list ' "$STUB_LOG")" == 1 ]]; then injected list-release; else injected list-json; fi
     [[ "$args" == *" -o json "* && "${STUB_HELM_STATUS:-}" == none ]] && { echo '[]'; exit 0; }
-    if [[ "$args" == *" -o json "* ]]; then printf '[{"name":"pomerium","status":"%s"}]\n' "${STUB_HELM_STATUS:-deployed}"
+    if [[ "$args" == *" -o json "* ]]; then
+      exec "$(dirname "$0")/../../stub-helm-list.sh" \
+        "[{\"name\":\"pomerium\",\"namespace\":\"sso\",\"status\":\"${STUB_HELM_STATUS:-deployed}\",\"chart\":\"pomerium-1.0.0\"}]" "$@"
     else printf 'NAME\tNAMESPACE\npomerium\tsso\n'; fi
     exit 0 ;;
   get)
@@ -47,14 +53,21 @@ case "${1:-}" in
     exit 0 ;;
   upgrade)
     if [[ "$args" == *" --help "* ]]; then echo "      --reset-then-reuse-values   reset to chart defaults"; exit 0; fi
-    values=""; prev=""; tag=chart-default; have=0; chart_dir=""
+    values=""; prev=""; tag=chart-default; have=0; chart_dir=""; credentials="{}"
     [[ "$args" == *" --dry-run"* ]] && injected dry-run
     for a in "$@"; do
-      if [[ "$prev" == --values ]]; then have=1; values=$(cat "${a/#-//dev/stdin}"); fi
+      if [[ "$prev" == --values ]]; then
+        one=$(cat "${a/#-//dev/stdin}")
+        [[ "$a" == /dev/fd/* ]] || { have=1; values=$one; }
+        # On stdin: the suite records the arguments and the environment of every jq.
+        credentials=$({ printf '%s\n' "$credentials"; printf '%s\n' "$one" | yq -o=json -I=0 'explode(.)'; } | jq -cs \
+          '.[0] * ((.[1].config // {}) | {config: with_entries(select(.key | IN("idpClientSecret", "cookieSecret", "sharedSecret")))})')
+      fi
       [[ "$prev" == --set && "$a" == image.tag=* ]] && tag="${a#image.tag=}"
       [[ -d "$a/templates" ]] && chart_dir="$a"
       prev="$a"
     done
+    [[ "$args" == *" --dry-run"* || "$credentials" != *Secret* ]] || printf '%s\n' "$credentials" > "${STUB_LOG}.credentials"
     if [[ "${STUB_HELM_FAIL_QUOTING:-0}" == 1 ]]; then
       echo "Error: UPGRADE FAILED: template: pomerium/templates/configsecret.yaml: values were:" >&2
       printf '%s\n' "$values" >&2

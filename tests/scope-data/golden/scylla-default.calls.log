@@ -1,7 +1,7 @@
 kubectl config current-context
 kubectl get crd certificates.cert-manager.io
-kubectl get crd scyllaclusters.scylla.scylladb.com
-kubectl -n scylla-operator get deploy scylla-operator
+kubectl get crd scyllaclusters.scylla.scylladb.com -o name --ignore-not-found
+kubectl -n scylla-operator get deploy scylla-operator -o name --ignore-not-found
 helm repo list
 helm repo add scylla https://scylla-operator-charts.storage.googleapis.com/stable
 helm repo update scylla
@@ -22,3 +22,5 @@ kubectl apply -f -
 kubectl -n sso get secret pomerium-config --ignore-not-found -o json
 kubectl -n sso apply -f -
 kubectl -n sso get deploy pomerium-proxy --ignore-not-found -o name
+kubectl -n sso get deploy pomerium --ignore-not-found -o name
+kubectl -n sso annotate secret pomerium-config infra-skills/restart-pending-

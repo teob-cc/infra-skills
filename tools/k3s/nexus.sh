@@ -205,15 +205,17 @@ prepare_values() {
   kubectl get ns "$NAMESPACE_NEXUS" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE_NEXUS"
 
   # Determine PVC behavior: reuse existing if present
-  local existing_pvc=""
-  if kubectl -n "$NAMESPACE_NEXUS" get pvc nexus-data >/dev/null 2>&1; then
-    existing_pvc="nexus-data"
-    info "Found existing PVC '${existing_pvc}' - will reuse it"
-  elif kubectl -n "$NAMESPACE_NEXUS" get pvc nexus-nexus-data >/dev/null 2>&1; then
-    # In case release name affects PVC name
-    existing_pvc="nexus-nexus-data"
-    info "Found existing PVC '${existing_pvc}' - will reuse it"
-  fi
+  # (nexus-nexus-data: in case the release name affects the PVC name). Without existingClaim the
+  # chart brings a claim of its own, so a failed read must not pass for "no PVC".
+  local existing_pvc="" pvc live_pvc
+  for pvc in nexus-data nexus-nexus-data; do
+    live_pvc=$(provision::read_live "PVC ${NAMESPACE_NEXUS}/${pvc}" -n "$NAMESPACE_NEXUS" get pvc "$pvc" -o name) || exit 1
+    if [[ -n "$live_pvc" ]]; then
+      existing_pvc="$pvc"
+      info "Found existing PVC '${existing_pvc}' - will reuse it"
+      break
+    fi
+  done
 
   # Build temporary values override file
   VALUES_TMP=$(mktemp)
@@ -358,8 +360,12 @@ create_pomerium_ingress
 store_admin_password() {
   log "=== Phase 3: Admin password handling ==="
 
-  # If secret already exists, keep it (idempotent)
-  if kubectl -n "$NAMESPACE_NEXUS" get secret nexus-admin-credentials >/dev/null 2>&1; then
+  # If secret already exists, keep it (idempotent): the password may have been changed since the
+  # first start, and the file read below holds only the initial one.
+  local live_secret
+  live_secret=$(provision::read_live "Secret ${NAMESPACE_NEXUS}/nexus-admin-credentials" \
+    -n "$NAMESPACE_NEXUS" get secret nexus-admin-credentials -o name) || exit 1
+  if [[ -n "$live_secret" ]]; then
     info "Admin credentials secret already exists - skipping retrieval"
     return 0
   fi
@@ -385,8 +391,7 @@ store_admin_password() {
 
   kubectl -n "$NAMESPACE_NEXUS" create secret generic nexus-admin-credentials \
     --from-literal=username=admin \
-    --from-literal=password="$admin_pass" \
-    --dry-run=client -o yaml | kubectl apply -f -
+    --from-literal=password="$admin_pass"
 
   info "✓ Stored initial admin credentials in secret: nexus/${NAMESPACE_NEXUS}/nexus-admin-credentials"
 }

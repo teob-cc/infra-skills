@@ -103,16 +103,27 @@ ensure_account() {
   echo "$id"
 }
 
-# Does Grafana accept the token the cluster's Secret holds? The token goes to the pod
-# on stdin, not in argv here.
+# Does Grafana accept the token the cluster's Secret holds? 0 yes; 1 no Secret, no token in it, or
+# refused by Grafana (401, 403); 2 it could not be found out, which is no reason to replace the token.
+# The token goes to the pod on stdin, not in argv here.
 cluster_token_valid() {
-  local pod
-  kubectl -n "$ns" get secret "$SECRET" >/dev/null 2>&1 || return 1
-  pod=$(provision::grafana_pod "$ns") || return 1
+  local pod live answer
+  live=$(provision::read_live "Secret ${ns}/${SECRET}" -n "$ns" get secret "$SECRET" \
+    -o go-template='{{if .data.token}}token{{end}}') || return 2
+  [[ -n "$live" ]] || return 1
+  pod=$(provision::grafana_pod "$ns") || return 2
   # shellcheck disable=SC2016  # expanded by the pod's shell
-  kubectl -n "$ns" get secret "$SECRET" -o jsonpath='{.data.token}' | base64 -d | \
+  answer=$(kubectl -n "$ns" get secret "$SECRET" -o jsonpath='{.data.token}' | base64 -d | \
     kubectl -n "$ns" exec -i "$pod" -c grafana -- sh -c \
-      'read -r t; wget -q -O /dev/null --header "Authorization: Bearer $t" http://localhost:3000/api/org' >/dev/null 2>&1
+      'read -r t; if e=$(wget -q -O /dev/null --header "Authorization: Bearer $t" http://localhost:3000/api/org 2>&1)
+       then echo accepted; else case "$e" in *" 401"*|*" 403"*) echo refused ;; esac; fi') || answer=""
+  case "$answer" in
+    accepted) return 0 ;;
+    refused) return 1 ;;
+  esac
+  err "Could not ask Grafana whether it accepts the token in Secret ${ns}/${SECRET}; the token was not replaced."
+  err "Re-run when Grafana answers, or mint a new one with --rotate."
+  return 2
 }
 
 mint_token() { # <account id> -> token on stdout (captured, never printed)
@@ -164,7 +175,12 @@ TOKEN=""
 case "$MODE" in
   --ensure|--rotate)
     account_id=$(ensure_account)
-    if [[ "$MODE" == "--ensure" ]] && cluster_token_valid; then
+    token_state=1
+    if [[ "$MODE" == "--ensure" ]]; then
+      token_state=0; cluster_token_valid || token_state=$?
+      (( token_state < 2 )) || exit 1
+    fi
+    if (( token_state == 0 )); then
       info "✓ Secret ${ns}/${SECRET} holds a token Grafana accepts - nothing to do"
       if [[ ! -f "$SOPS_FILE" ]]; then
         warn "No SOPS copy at ${SOPS_FILE#"${ENVS_ROOT}/"}; keep one with: $0 ${ENV_NAME} --from-cluster"

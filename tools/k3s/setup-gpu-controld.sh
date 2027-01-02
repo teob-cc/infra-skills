@@ -72,7 +72,9 @@ if $REMOVE; then
 fi
 
 # --- Token: reuse the cluster Secret's if present, else mint one ---
-TOKEN="$(kubectl -n "$NAMESPACE" get secret "$SECRET_NAME" -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+# A read that fails stops the run: a new token would replace the one the app uses.
+TOKEN=$(provision::read_live "Secret ${NAMESPACE}/${SECRET_NAME}" -n "$NAMESPACE" get secret "$SECRET_NAME" \
+  -o jsonpath='{.data.token}' | base64 -d) || { err "No control token was read or written"; exit 1; }
 if [[ -z "$TOKEN" ]]; then
   TOKEN="$(openssl rand -hex 32)"
   info "Minted a new control token"

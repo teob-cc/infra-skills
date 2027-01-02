@@ -119,12 +119,39 @@ check "up: nodes, then namespace, kafka.sh, scylla.sh, NetworkPolicies" \
   in_order up '^cloud .*primary-3' 'applied Namespace/scope-primary' '^kafka.sh ' '^scylla.sh ' 'applied NetworkPolicy/scope-default-deny-ingress'
 NP=$(jq -s '[.[].items[] | select(.kind == "NetworkPolicy")]' "$WORK/up"/applied-*.json)
 state strimzi
-STUB_HELM_LIST='[{"name":"strimzi-cluster-operator","namespace":"kafka","chart":"strimzi-kafka-operator-1.3.1"}]' scope strimzi up --yes
+STUB_HELM_LIST='[{"name":"strimzi-cluster-operator","namespace":"kafka","status":"deployed","chart":"strimzi-kafka-operator-1.3.1"}]' scope strimzi up --yes
 check "up: a Strimzi release outside strimzi-operator (kafka.sh's default Kafka) stops the run before any node" \
   bash -c '[[ "$1" != 0 ]] && grep -q "kafka/strimzi-cluster-operator" "$2" && ! grep -q "^cloud " "$3"' _ "$(rc strimzi)" "$WORK/strimzi.err" "$WORK/strimzi.log"
 state strimzi-own
-STUB_HELM_LIST='[{"name":"strimzi-cluster-operator","namespace":"strimzi-operator","chart":"strimzi-kafka-operator-1.3.1"}]' scope strimzi-own up --yes
+STUB_HELM_LIST='[{"name":"strimzi-cluster-operator","namespace":"strimzi-operator","status":"deployed","chart":"strimzi-kafka-operator-1.3.1"}]' scope strimzi-own up --yes
 check "up: the scopes' own Strimzi release in strimzi-operator is fine" bash -c '[[ "$1" == 0 ]]' _ "$(rc strimzi-own)"
+for how in timeout forbidden; do
+  state "strimzi-$how"
+  STUB_HELM_LIST=$how scope "strimzi-$how" up --yes
+  check "up: the Helm releases cannot be read ($how) -> the run stops before any node" \
+    bash -c '[[ "$1" != 0 ]] && grep -q "could not read the Helm releases" "$2" && ! grep -q "^cloud " "$3"' _ "$(rc "strimzi-$how")" "$WORK/strimzi-$how.err" "$WORK/strimzi-$how.log"
+done
+# A release counts in every state it can be left in, and behind any number of others.
+for status in failed pending-install pending-upgrade pending-rollback uninstalling; do
+  state "strimzi-$status"
+  STUB_HELM_LIST='[{"name":"strimzi-cluster-operator","namespace":"kafka","status":"'$status'","chart":"strimzi-kafka-operator-1.3.1"}]' scope "strimzi-$status" up --yes
+  check "up: a Strimzi release elsewhere that is $status stops the run before any node" \
+    bash -c '[[ "$1" != 0 ]] && grep -q "kafka/strimzi-cluster-operator" "$2" && ! grep -q "^cloud " "$3"' _ "$(rc "strimzi-$status")" "$WORK/strimzi-$status.err" "$WORK/strimzi-$status.log"
+done
+state strimzi-many
+STUB_HELM_LIST=$(jq -nc '[range(300) | {name: "app-\(.)", namespace: "apps", status: "deployed", chart: "app-1.0.0"}]
+  + [{name: "strimzi-cluster-operator", namespace: "kafka", status: "deployed", chart: "strimzi-kafka-operator-1.3.1"}]') scope strimzi-many up --yes
+check "up: a Strimzi release behind 300 others stops the run before any node" \
+  bash -c '[[ "$1" != 0 ]] && grep -q "kafka/strimzi-cluster-operator" "$2" && ! grep -q "^cloud " "$3"' _ "$(rc strimzi-many)" "$WORK/strimzi-many.err" "$WORK/strimzi-many.log"
+n=0
+for bad in 'not JSON' '[{"name":"strimzi-cluster-operator","namespace":"kafka"' '{"message":"busy"}' \
+  '[{"name":"strimzi-cluster-operator","namespace":"kafka","status":"deployed"}]' \
+  '[{"name":"strimzi-cluster-operator","status":"deployed","chart":"strimzi-kafka-operator-1.3.1"}]'; do
+  n=$((n + 1)); state "strimzi-bad$n"
+  STUB_HELM_LIST=$bad scope "strimzi-bad$n" up --yes
+  check "up: Helm answers $bad -> the run stops before any node" \
+    bash -c '[[ "$1" != 0 ]] && grep -q "could not read the Helm releases" "$2" && ! grep -q "^cloud " "$3"' _ "$(rc "strimzi-bad$n")" "$WORK/strimzi-bad$n.err" "$WORK/strimzi-bad$n.log"
+done
 check "up: five NetworkPolicies in scope-primary, managed by infra-skills-scope" \
   jq -e 'length == 5 and all(.[]; .metadata.namespace == "scope-primary" and .metadata.labels["app.kubernetes.io/managed-by"] == "infra-skills-scope")' <<<"$NP"
 check "up: default deny ingress selects every pod" \

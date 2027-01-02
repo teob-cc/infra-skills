@@ -2580,27 +2580,12 @@ ensure_dns_records() {
 
 ensure_dns_records
 
-# read_live <what> <kubectl get args...>: one object as kubectl prints it. Empty output means the
-# API server answered that the object is not there. A read that fails for any other reason (a
-# timeout, no permission, an unknown resource type) returns 1 after an error, so call it as
-# x=$(read_live ...) || exit 1: a failed read must never pass for "not installed".
-# (mysql.sh has the same helper.)
-read_live() {
-  local what="$1" out; shift
-  if ! out=$(kubectl "$@" --ignore-not-found); then
-    err "Could not read ${what} (kubectl's error is above), so this script cannot tell whether it is there."
-    err "Stopping before anything is installed or changed on that guess; re-run when the cluster answers."
-    return 1
-  fi
-  printf '%s' "$out"
-}
-
 # live_primary_pod: the primary instance of postgres-cluster, empty when the API server says that
 # there is none. Returns 1 when the pods cannot be read.
 live_primary_pod() {
   local pods
   # {.items[*]} and not {.items[0]}: the latter is an error on an empty list.
-  pods=$(read_live "the primary pod of postgres-cluster" -n "$NAMESPACE_POSTGRES" get pods \
+  pods=$(provision::read_live "the primary pod of postgres-cluster" -n "$NAMESPACE_POSTGRES" get pods \
     -l cnpg.io/cluster=postgres-cluster,cnpg.io/instanceRole=primary \
     -o jsonpath='{.items[*].metadata.name}') || return 1
   printf '%s' "${pods%% *}"
@@ -2614,7 +2599,7 @@ live_primary_pod() {
 # jq reads them as one input (-s): else only the last document decides its exit code.
 yaml_objects() {
   local docs
-  docs=$(yq eval -o=json -I=0 '[., [... | select(tag == "!!merge") | tag], [.. | select(tag == "!!map") |
+  docs=$(yq eval -o=json -I=0 '[., [... | select(tag == "!!merge") | tag], [.. | select(kind == "map") |
     [to_entries | .[] | [.key, (.key | tag), (.value | tag)]]]]' - 2>/dev/null) || return 1
   printf '%s\n' "$docs" | jq -c -s 'def flat: if type != "object" then empty
       elif (.items | type) == "array" then .items[] | flat else . end;
@@ -2717,7 +2702,7 @@ ensure_generated_secret() {
   local ns="$NAMESPACE_POSTGRES" dir="${ENVS_ROOT}/${ENV_NAME}" live sops_copy other manifest tmp
   local plain="${dir}/secrets.plain/${file}"
 
-  live=$(read_live "Secret ${ns}/${secret}" -n "$ns" get secret "$secret" -o name) || return 1
+  live=$(provision::read_live "Secret ${ns}/${secret}" -n "$ns" get secret "$secret" -o name) || return 1
   if [[ -n "$live" ]]; then
     info "${label}: keeping the existing secret ${ns}/${secret}"
     if [[ -f "$plain" ]]; then
@@ -2803,7 +2788,7 @@ ensure_generated_secret() {
 # Returns 1 on every failure. Call it through provision::without_xtrace.
 ensure_cluster_login_secret() {
   local name="$1" user="$2" ns="$NAMESPACE_POSTGRES" live pw manifest; shift 2
-  live=$(read_live "Secret ${ns}/${name}" -n "$ns" get secret "$name" -o name) || return 1
+  live=$(provision::read_live "Secret ${ns}/${name}" -n "$ns" get secret "$name" -o name) || return 1
   [[ -z "$live" ]] || return 0
   warn "Secret ${ns}/${name} missing - creating it manually"
   pw=$(openssl rand -base64 24 | tr -d '\n') && [[ -n "$pw" ]] || { err "Could not generate a password for ${ns}/${name}"; return 1; }
@@ -2822,9 +2807,9 @@ ensure_cluster_login_secret() {
 # not a side effect of re-running this script. Say so when the live chart or image differs.
 warn_cnpg_chart_drift() {
   local live_chart live_image live_tag live_digest="" pin_digest="" set_tag=""
-  live_chart=$(read_live "the operator's chart label" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
+  live_chart=$(provision::read_live "the operator's chart label" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
     -o jsonpath='{.metadata.labels.helm\.sh/chart}') || exit 1
-  live_image=$(read_live "the operator's image" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
+  live_image=$(provision::read_live "the operator's image" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
     -o jsonpath='{.spec.template.spec.containers[0].image}') || exit 1
   # The tag without registry, repository and digest: a registry port has a colon too.
   live_tag="${live_image%%@*}"
@@ -2864,14 +2849,14 @@ install_cnpg_operator() {
   # Already there? The Deployment decides. An upgrade restarts every instance, so the install below
   # runs only once the API server has said that there is none.
   local live_operator live_crd
-  live_operator=$(read_live "Deployment ${CNPG_NAMESPACE}/cnpg-cloudnative-pg" \
+  live_operator=$(provision::read_live "Deployment ${CNPG_NAMESPACE}/cnpg-cloudnative-pg" \
     -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg -o name) || exit 1
   if [[ -n "$live_operator" ]]; then
     info "CloudNativePG operator already installed"
     warn_cnpg_chart_drift
     return 0
   fi
-  live_crd=$(read_live "CRD clusters.postgresql.cnpg.io" get crd clusters.postgresql.cnpg.io -o name) || exit 1
+  live_crd=$(provision::read_live "CRD clusters.postgresql.cnpg.io" get crd clusters.postgresql.cnpg.io -o name) || exit 1
   if [[ -n "$live_crd" ]]; then
     warn "CloudNativePG CRDs exist but there is no Deployment ${CNPG_NAMESPACE}/cnpg-cloudnative-pg (an incomplete"
     warn "  installation, or --force-cleanup). Installing the operator restarts the instances of Clusters that exist."
@@ -2921,7 +2906,7 @@ wal_archive_enabled() { [[ "$PG_WAL_ARCHIVE" == "minio" ]]; }
 # Deployment or its tag is no version; returns 1 when the read fails.
 cnpg_operator_minor() {
   local image tag
-  image=$(read_live "the operator's image" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
+  image=$(provision::read_live "the operator's image" -n "$CNPG_NAMESPACE" get deploy cnpg-cloudnative-pg \
             -o jsonpath='{.spec.template.spec.containers[0].image}') || return 1
   tag="${image%%@*}"
   tag="${tag##*:}"
@@ -2933,7 +2918,7 @@ install_barman_plugin() {
   log "=== Phase 1b: Barman Cloud plugin ==="
 
   local cert_manager
-  cert_manager=$(read_live "CRD certificates.cert-manager.io" get crd certificates.cert-manager.io -o name) || exit 1
+  cert_manager=$(provision::read_live "CRD certificates.cert-manager.io" get crd certificates.cert-manager.io -o name) || exit 1
   if [[ -z "$cert_manager" ]]; then
     err "cert-manager is not installed; the Barman Cloud plugin needs it for its operator TLS."
     err "Run tools/k3s/identity.sh ${ENV_NAME} first."
@@ -2942,10 +2927,10 @@ install_barman_plugin() {
 
   # The Deployment decides, not its chart label: one without the label is installed all the same.
   local live_plugin live_chart
-  live_plugin=$(read_live "Deployment ${CNPG_NAMESPACE}/plugin-barman-cloud" \
+  live_plugin=$(provision::read_live "Deployment ${CNPG_NAMESPACE}/plugin-barman-cloud" \
                   -n "$CNPG_NAMESPACE" get deploy plugin-barman-cloud -o name) || exit 1
   if [[ -n "$live_plugin" ]]; then
-    live_chart=$(read_live "the Barman Cloud plugin's chart label" -n "$CNPG_NAMESPACE" get deploy plugin-barman-cloud \
+    live_chart=$(provision::read_live "the Barman Cloud plugin's chart label" -n "$CNPG_NAMESPACE" get deploy plugin-barman-cloud \
                    -o jsonpath='{.metadata.labels.helm\.sh/chart}') || exit 1
     live_chart="${live_chart:-an unknown chart}"
     info "Barman Cloud plugin already installed (${live_chart})"
@@ -3014,10 +2999,12 @@ ensure_backup_s3_secret() {
 # Every step is a no-op when it is already in place (user add re-sets the same key).
 ensure_minio_bucket_and_user() {
   local ns="$NAMESPACE_MINIO" access secret_key
-  access=$(kubectl -n "$NAMESPACE_POSTGRES" get secret "$PG_BACKUP_S3_SECRET" \
-             -o jsonpath='{.data.ACCESS_KEY_ID}' | base64 -d)
-  secret_key=$(kubectl -n "$NAMESPACE_POSTGRES" get secret "$PG_BACKUP_S3_SECRET" \
-             -o jsonpath='{.data.ACCESS_SECRET_KEY}' | base64 -d)
+  access=$(provision::read_live "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET}" -n "$NAMESPACE_POSTGRES" \
+             get secret "$PG_BACKUP_S3_SECRET" -o jsonpath='{.data.ACCESS_KEY_ID}') || return 1
+  secret_key=$(provision::read_live "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET}" -n "$NAMESPACE_POSTGRES" \
+             get secret "$PG_BACKUP_S3_SECRET" -o jsonpath='{.data.ACCESS_SECRET_KEY}') || return 1
+  access=$(printf '%s' "$access" | base64 -d) && secret_key=$(printf '%s' "$secret_key" | base64 -d) || {
+    err "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET}: a value is not valid base64"; return 1; }
   if [[ -z "$access" || -z "$secret_key" ]]; then
     err "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET} lacks ACCESS_KEY_ID or ACCESS_SECRET_KEY"
     return 1
@@ -3066,7 +3053,9 @@ ensure_backup_object_store() {
   wal_archive_enabled || return 0
   log "=== Phase 1c: Backup object store (MinIO) ==="
 
-  if ! kubectl -n "$NAMESPACE_MINIO" get deploy minio >/dev/null 2>&1; then
+  local live_minio
+  live_minio=$(provision::read_live "Deployment ${NAMESPACE_MINIO}/minio" -n "$NAMESPACE_MINIO" get deploy minio -o name) || exit 1
+  if [[ -z "$live_minio" ]]; then
     err "PG_WAL_ARCHIVE=minio, but there is no MinIO in namespace ${NAMESPACE_MINIO}."
     err "Run tools/k3s/minio.sh ${ENV_NAME} first (tools/up.sh: add minio to UP_OPTIONAL_STEPS)."
     exit 1
@@ -3206,7 +3195,7 @@ ensure_pg_readonly_role() {
 
   ensure_pg_readonly_secret || { err "Read-only login: no password secret, so the role ${role} was not set up"; exit 1; }
 
-  cluster_json=$(read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o json) || exit 1
+  cluster_json=$(provision::read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o json) || exit 1
   if [[ -z "$cluster_json" ]]; then
     warn "No CNPG cluster postgres-cluster in ${ns} - read-only login skipped"
     return 0
@@ -3239,7 +3228,7 @@ ensure_pg_readonly_role() {
   done
   if [[ "$reconciled" != "true" ]]; then
     # The loop takes a failed read for "not yet".
-    read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o name >/dev/null || exit 1
+    provision::read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o name >/dev/null || exit 1
     warn "CNPG has not reconciled ${role} within 2 minutes (kubectl -n ${ns} get cluster postgres-cluster"
     warn "  -o jsonpath='{.status.managedRolesStatus}'); re-run this script to set its session settings."
     return 0
@@ -3285,7 +3274,7 @@ SQL
 # longer log in afterwards: check first (docs/POSTGRES-BACKUP.md, "md5 to SCRAM").
 warn_pg_hba_md5() {
   local cluster_json hba
-  cluster_json=$(read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
+  cluster_json=$(provision::read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
     -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o json) || exit 1
   [[ -n "$cluster_json" ]] || return 0
   hba=$(jq -c '.spec.postgresql.pg_hba // []' <<< "$cluster_json")
@@ -3304,7 +3293,7 @@ warn_pg_hba_md5() {
 # is not patched; the patch is printed, as for image drift.
 ensure_cluster_backup() {
   local ns="$NAMESPACE_POSTGRES" cluster_json
-  cluster_json=$(read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o json) || exit 1
+  cluster_json=$(provision::read_live "Cluster ${ns}/postgres-cluster" -n "$ns" get cluster postgres-cluster -o json) || exit 1
   [[ -n "$cluster_json" ]] || return 0
 
   if ! wal_archive_enabled; then
@@ -3406,7 +3395,7 @@ create_postgres_cluster() {
   # Check if cluster already exists. The manifest below on a running cluster would change its image
   # and sizes and so restart it.
   local live_cluster
-  live_cluster=$(read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
+  live_cluster=$(provision::read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
     -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o name) || exit 1
   if [[ -n "$live_cluster" ]]; then
     info "PostgreSQL cluster already exists"
@@ -3418,7 +3407,7 @@ create_postgres_cluster() {
 
     # The image is never changed here: a new imageName restarts the instance. Say so.
     local live_image
-    live_image=$(read_live "the image of postgres-cluster" -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.imageName}') || exit 1
+    live_image=$(provision::read_live "the image of postgres-cluster" -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.imageName}') || exit 1
     if [[ -n "$live_image" && "$live_image" != "$POSTGRES_IMAGE" ]]; then
       warn "postgres-cluster runs ${live_image}; POSTGRES_IMAGE is ${POSTGRES_IMAGE}. Not changing it here."
       warn "  Back up, then (restarts the instance; same major only, a major upgrade needs its own plan):"
@@ -3428,7 +3417,7 @@ create_postgres_cluster() {
     # instance). Compared as written, so "8" and "8000m" count as different: keep the live
     # patch and env.properties in the same notation.
     local live_sizing want_sizing
-    live_sizing=$(read_live "the sizes of postgres-cluster" -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.resources.limits.cpu}/{.spec.resources.limits.memory}/{.spec.postgresql.parameters.shared_buffers}') || exit 1
+    live_sizing=$(provision::read_live "the sizes of postgres-cluster" -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o jsonpath='{.spec.resources.limits.cpu}/{.spec.resources.limits.memory}/{.spec.postgresql.parameters.shared_buffers}') || exit 1
     want_sizing="${POSTGRES_CPU_LIMIT}/${POSTGRES_MEMORY_LIMIT}/${POSTGRES_SHARED_BUFFERS}"
     if [[ -n "$live_sizing" && "$live_sizing" != "$want_sizing" ]]; then
       warn "postgres-cluster limits cpu/memory/shared_buffers are ${live_sizing}; env.properties says ${want_sizing}. Not changing it here."
@@ -3603,7 +3592,7 @@ YAML
   if [[ "$ready" != "true" ]]; then
     # The loop shows a failed read as "Unknown". Not ready yet may go on to pgweb; a cluster that
     # cannot be read, or is gone, may not.
-    live_cluster=$(read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
+    live_cluster=$(provision::read_live "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster" \
       -n "$NAMESPACE_POSTGRES" get cluster postgres-cluster -o name) || exit 1
     [[ -n "$live_cluster" ]] || { err "Cluster ${NAMESPACE_POSTGRES}/postgres-cluster is not there after it was applied"; exit 1; }
     warn "PostgreSQL cluster did not become ready in time (15 minutes)"
@@ -3645,7 +3634,7 @@ deploy_postgres_exporter() {
 
   # Wait for cluster to be ready and get credentials
   local app_secret
-  app_secret=$(read_live "Secret ${NAMESPACE_POSTGRES}/postgres-cluster-app" \
+  app_secret=$(provision::read_live "Secret ${NAMESPACE_POSTGRES}/postgres-cluster-app" \
     -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o name) || exit 1
   if [[ -z "$app_secret" ]]; then
     warn "PostgreSQL app credentials not found - skipping postgres_exporter deployment"

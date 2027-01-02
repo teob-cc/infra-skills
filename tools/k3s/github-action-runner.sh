@@ -65,6 +65,7 @@ fi
 # Parse optional flags
 BOOTSTRAP_MODE=false
 CUSTOM_RUNNER_IMAGE=false
+KEPT_RUNNER_IMAGE="" KEPT_RUNNER_PULL_POLICY="" # of the runners that are there, when they keep it
 ALLOW_RUNNER_REPO_REMOVAL=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -123,6 +124,46 @@ log "Starting CI provisioning for environment: ${ENV_NAME}"
 # Phase 0: Prerequisites Validation
 # ============================================================================
 
+# Apply Secret NAME in the runner namespace with the string values that COMMAND prints as one JSON
+# object, when COMMAND succeeds. The values stay in pipes and variables: in no argument, no trace, and no
+# message (kubectl's can quote the Secret).
+apply_runner_secret() { # NAME COMMAND...
+  provision::without_xtrace _apply_runner_secret "$@"
+}
+_apply_runner_secret() {
+  local name="$1" manifest answer rc=0
+  shift
+  manifest=$(set -o pipefail; "$@" | jq -c --arg name "$name" --arg ns "$NAMESPACE_RUNNER" '
+      if length > 0 and all(.[]; type == "string" and length > 0) then . else error("incomplete") end
+      | {apiVersion: "v1", kind: "Secret", metadata: {name: $name, namespace: $ns}, type: "Opaque", data: map_values(@base64)}' 2>/dev/null) &&
+    [[ -n "$manifest" ]] || {
+    err "Could not make Secret ${NAMESPACE_RUNNER}/${name}: a value is missing or unreadable - not applied"
+    return 1
+  }
+  answer=$(printf '%s\n' "$manifest" | kubectl apply -f - 2>&1) || rc=$?
+  [[ $rc == 0 ]] || { provision::_secret_write_error "Secret '${name}'" "$NAMESPACE_RUNNER" "$rc" "$answer"; return 1; }
+}
+# The values of the GitHub App file under the key names of ARC, or those of the runner pods.
+github_app_values() { # APP_FILE arc|pods
+  yq -o=json '.stringData' "$1" | jq --arg for "$2" '
+    (.githubAppID // "" | tostring) as $id | (.githubAppInstallationID // "" | tostring) as $installation
+    | (.githubAppPrivateKey // "" | sub("\n+$"; "")) as $key
+    | if $for == "arc" then {github_app_id: $id, github_app_installation_id: $installation, github_app_private_key: $key}
+      else {githubAppID: $id, githubAppInstallationID: $installation, githubAppPrivateKey: $key} end'
+}
+# The data of a Secret another script made, decoded, as one JSON object. Empty output: the API server
+# says that it is not there. The caller keeps xtrace off.
+secret_values() { # NAMESPACE SECRET
+  local doc
+  doc=$(provision::_read_live "Secret $1/$2" -n "$1" get secret "$2" -o json) || return 1
+  [[ -n "$doc" ]] || return 0
+  printf '%s' "$doc" | jq -ce 'if .kind != "Secret" then error("no Secret") else .data // {} end
+    | map_values(@base64d | sub("\n+$"; ""))' 2>/dev/null || {
+    err "Could not read Secret $1/$2: kubectl's answer is not a Secret, or a value is not base64"
+    return 1
+  }
+}
+
 validate_prerequisites() {
   log "=== Phase 0: Prerequisites Validation ==="
   
@@ -144,12 +185,7 @@ validate_prerequisites() {
     err "  ✗ GitHub App credentials file not found: $app_file"
     validation_failed=true
   else
-    local github_app_id github_app_installation_id github_app_private_key
-    github_app_id=$(provision::yaml_get "$app_file" .stringData.githubAppID)
-    github_app_installation_id=$(provision::yaml_get "$app_file" .stringData.githubAppInstallationID)
-    github_app_private_key=$(provision::yaml_get "$app_file" .stringData.githubAppPrivateKey)
-    
-    if [[ -n "$github_app_id" && -n "$github_app_installation_id" && -n "$github_app_private_key" ]]; then
+    if github_app_values "$app_file" pods 2>/dev/null | jq -e 'all(.[]; length > 0)' >/dev/null 2>&1; then
       info "  ✓ GitHub App credentials found"
     else
       err "  ✗ GitHub App credentials incomplete"
@@ -188,6 +224,148 @@ validate_prerequisites() {
 validate_prerequisites
 
 # ============================================================================
+# Phase 0b: Detect Custom Runner Image
+# ============================================================================
+# Before anything is changed: it only reads, and it stops the run when nobody can say which image new
+# runners get.
+
+detect_custom_runner_image() {
+  log "=== Phase 0b: Detect Custom Runner Image ==="
+
+  # Skip detection in bootstrap mode
+  if [[ "$BOOTSTRAP_MODE" == "true" ]]; then
+    info "Bootstrap mode: Skipping custom runner image detection"
+    return 0
+  fi
+
+  # If --custom-runner was explicitly passed, skip auto-detection
+  # (We check if CUSTOM_RUNNER_IMAGE was set to true before this function runs)
+  # Actually, we can't distinguish, so we'll always check and update if needed
+
+  local harbor_host="harbor.${HOSTNAME}"
+  local custom_runner_image="${RUNNER_IMAGE_REF:-${harbor_host}/library/github-runner:latest}"
+  if [[ -n "${RUNNER_IMAGE_REF:-}" ]]; then
+    # A source-controlled digest is an explicit operator choice; never silently
+    # replace it with latest or a bootstrap image during subsequent provisioning.
+    if [[ ! "$RUNNER_IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]]; then
+      provision::error "RUNNER_IMAGE_REF must be pinned by sha256 digest"
+      return 1
+    fi
+    CUSTOM_RUNNER_IMAGE=true
+    return 0
+  fi
+
+  info "Checking if custom runner image exists in Harbor..."
+
+  # The image the runners have now and its pull policy, empty without a runner deployment. Before the first
+  # installation of ARC (Phase 2) there is no CRD, and the API server does not know the kind.
+  local arc_crd live_runners="" current_image="" current_policy="" answer image_state
+  arc_crd=$(provision::read_live "CRD runnerdeployments.actions.summerwind.dev" \
+    get crd runnerdeployments.actions.summerwind.dev -o name) || exit 1
+  if [[ -n "$arc_crd" ]]; then
+    live_runners=$(provision::read_live "RunnerDeployment ${NAMESPACE_RUNNER}/${ENV_NAME}-runners" -n "$NAMESPACE_RUNNER" \
+      get runnerdeployment "${ENV_NAME}-runners" -o jsonpath='{.spec.template.spec.image} {.spec.template.spec.imagePullPolicy}') || exit 1
+    read -r current_image current_policy <<<"$live_runners"
+  fi
+
+  # Check if Harbor credentials are available
+  # (a failed read stops the run: without the detection the vanilla image replaces the custom one)
+  local live_robot
+  live_robot=$(provision::read_live "Secret harbor/harbor-robot-runner" \
+    -n harbor get secret harbor-robot-runner -o name) || exit 1
+  if [[ -z "$live_robot" ]]; then
+    info "  Harbor credentials not found, skipping custom runner image detection"
+    if [[ "$CUSTOM_RUNNER_IMAGE" != "true" && -n "$current_image" && "$current_image" != summerwind/actions-runner* ]]; then
+      warn "  The runners keep the custom image they have: ${current_image}"
+      KEPT_RUNNER_IMAGE=$current_image KEPT_RUNNER_PULL_POLICY=$current_policy
+    fi
+    return 0
+  fi
+
+  answer=$(provision::without_xtrace runner_image_in_harbor "$harbor_host") || exit 1
+  image_state=${answer%% *}
+
+  if [[ "$image_state" == found ]]; then
+    info "  ✓ Custom runner image found in Harbor: ${custom_runner_image}"
+    if [[ -z "$current_image" ]]; then
+      info "  ✓ Custom runner image found but no runner deployment exists"
+      info "  Will create deployment with custom runner image"
+      CUSTOM_RUNNER_IMAGE=true
+    elif [[ "$current_image" == summerwind/actions-runner* ]]; then
+      warn "  ⚠ Runner deployment exists but is using vanilla image"
+      warn "  Current image: ${current_image}"
+      warn "  Custom image available: ${custom_runner_image}"
+      warn "  Auto-correcting: Will update deployment to use custom runner image"
+      CUSTOM_RUNNER_IMAGE=true
+    elif [[ "$current_image" == "${custom_runner_image}" ]]; then
+      info "  ✓ Runner deployment already using custom runner image"
+      # Ensure flag is set if not already
+      CUSTOM_RUNNER_IMAGE=true
+    else
+      info "  ℹ Runner deployment using image: ${current_image}"
+      info "  Custom runner image available but not being used"
+      if [[ "$CUSTOM_RUNNER_IMAGE" != "true" ]]; then
+        info "  The runners keep it. To switch to custom image, run: $0 ${ENV_NAME} --custom-runner"
+        KEPT_RUNNER_IMAGE=$current_image KEPT_RUNNER_PULL_POLICY=$current_policy
+      fi
+    fi
+  elif [[ "$image_state" == unknown && "$CUSTOM_RUNNER_IMAGE" != "true" ]]; then
+    # No answer about the image. Runners that are there keep the one they have; new ones would get a guess.
+    warn "  Harbor did not say whether ${custom_runner_image} exists (${answer#* })"
+    if [[ -n "$current_image" ]]; then
+      warn "  The runners keep the image they have: ${current_image}"
+      KEPT_RUNNER_IMAGE=$current_image KEPT_RUNNER_PULL_POLICY=$current_policy
+    else
+      err "Harbor (${harbor_host}) did not say whether the custom runner image exists, and there is no RunnerDeployment"
+      err "  ${NAMESPACE_RUNNER}/${ENV_NAME}-runners whose image could be kept. Nothing was changed. Either"
+      err "  run this again when Harbor answers, or pass --custom-runner to use ${custom_runner_image} without its answer"
+      exit 1
+    fi
+  else
+    if [[ "$image_state" == unknown ]]; then
+      info "  Harbor did not say whether ${custom_runner_image} exists (${answer#* })"
+    else
+      info "  Custom runner image not found in Harbor: ${custom_runner_image}"
+    fi
+    if [[ "$CUSTOM_RUNNER_IMAGE" == "true" ]]; then
+      warn "  ⚠ --custom-runner flag was set but the custom image was not confirmed in Harbor"
+      warn "  Will attempt to use custom image anyway (may fail if image doesn't exist)"
+    elif [[ -n "$current_image" && "$current_image" != "$custom_runner_image" && "$current_image" != summerwind/actions-runner* ]]; then
+      warn "  The runners use another image, and keep it: ${current_image}"
+      KEPT_RUNNER_IMAGE=$current_image KEPT_RUNNER_PULL_POLICY=$current_policy
+    else
+      info "  Will use vanilla runner image (summerwind/actions-runner:v2.336.0-ubuntu-24.04)"
+      info "  To build custom runner image, run:"
+      info "    gh workflow run build-runner-image.yml -f environment=${ENV_NAME}"
+    fi
+  fi
+}
+
+# Whether Harbor has the runner image: "found", "absent" or "unknown", then what it answered. Through its
+# API (works from any machine, unlike docker pull). Harbor returns HTTP 200 with an empty JSON array for a
+# repository that does not exist (observed on a fresh registry), so the status code alone is a false
+# positive: require at least one artifact in the response body. A body that is no list of artifacts is no answer.
+# The caller keeps xtrace off.
+runner_image_in_harbor() { # HARBOR_HOST
+  local robot user pass answer code
+  robot=$(provision::_read_secret harbor harbor-robot-runner username password) || return 1
+  user=$(printf '%s' "$robot" | jq -r .username) && pass=$(printf '%s' "$robot" | jq -r .password) || return 1
+  answer=$(curl -sS --max-time 20 -w '\n%{http_code}' -K <(provision::curl_user_cfg "$user" "$pass") \
+    "https://$1/api/v2.0/projects/library/repositories/github-runner/artifacts?page_size=1" 2>/dev/null) || answer=$'\n000'
+  code=${answer##*$'\n'}
+  case "$code" in
+    200) printf '%s' "${answer%$'\n'*}" | jq -rs 'if length != 1 or (.[0] | type) != "array" then error("no list")
+           elif .[0] == [] then "absent HTTP 200"
+           elif all(.[0][]; type == "object" and (.digest | type == "string" and . != "")) then "found HTTP 200"
+           else error("no artifacts") end' 2>/dev/null || echo "unknown HTTP 200, without a list of artifacts" ;;
+    404) echo "absent HTTP 404" ;;
+    *) echo "unknown HTTP ${code}" ;;
+  esac
+}
+
+detect_custom_runner_image
+
+# ============================================================================
 # Phase 1: GitHub Credentials
 # ============================================================================
 
@@ -200,109 +378,71 @@ apply_github_credentials() {
   # Apply GitHub App credentials with ARC-expected key names
   info "Configuring GitHub App credentials for ARC..."
   local app_file="$ENVS_ROOT/shared/secrets.plain/github-app-credentials.yaml"
-  
-  local github_app_id github_app_installation_id github_app_private_key
-  github_app_id=$(provision::yaml_get "$app_file" .stringData.githubAppID)
-  github_app_installation_id=$(provision::yaml_get "$app_file" .stringData.githubAppInstallationID)
-  github_app_private_key=$(provision::yaml_get "$app_file" .stringData.githubAppPrivateKey)
-  
-  # Create secret with ARC-expected key names
-  kubectl -n "$NAMESPACE_RUNNER" create secret generic github-credentials \
-    --from-literal=github_app_id="$github_app_id" \
-    --from-literal=github_app_installation_id="$github_app_installation_id" \
-    --from-literal=github_app_private_key="$github_app_private_key" \
-    --dry-run=client -o yaml | kubectl apply -f -
+  apply_runner_secret github-credentials github_app_values "$app_file" arc || exit 1
   
   info "✓ GitHub App credentials configured for ARC"
   
   # Also create github-app-credentials secret for runner pods
-  kubectl -n "$NAMESPACE_RUNNER" create secret generic github-app-credentials \
-    --from-literal=githubAppID="$github_app_id" \
-    --from-literal=githubAppInstallationID="$github_app_installation_id" \
-    --from-literal=githubAppPrivateKey="$github_app_private_key" \
-    --dry-run=client -o yaml | kubectl apply -f -
+  apply_runner_secret github-app-credentials github_app_values "$app_file" pods || exit 1
   
   info "✓ GitHub App credentials configured for runner pods"
   
-  # Copy Nexus deployment credentials if available
+  provision::without_xtrace copy_nexus_credentials || exit 1
+  provision::without_xtrace copy_postgres_credentials || exit 1
+}
+
+# Both copies: a Secret that could not be read stops the run, and the runners keep what they have.
+copy_nexus_credentials() {
   info "Checking for Nexus deployment credentials..."
-  local NAMESPACE_NEXUS="${NAMESPACE_NEXUS:-nexus}"
-  if kubectl get ns "$NAMESPACE_NEXUS" >/dev/null 2>&1 && \
-     kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials >/dev/null 2>&1; then
-    
-    local nexus_user nexus_pass
-    nexus_user=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.username}' | base64 -d)
-    nexus_pass=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' | base64 -d)
-    
-    # Use cluster-internal service URL (no external DNS/Ingress needed)
-    # Runners run inside the cluster and can access services directly
-    local nexus_service_url="http://nexus.${NAMESPACE_NEXUS}.svc.cluster.local:8081"
-    
-    if [[ -n "$nexus_user" && -n "$nexus_pass" ]]; then
-      # NEXUS_REGISTRY is the external hostname used by SBT resolvers for Nexus API access
-      local nexus_registry="nexus-api.${HOSTNAME}"
-
-      kubectl -n "$NAMESPACE_RUNNER" create secret generic nexus-credentials \
-        --from-literal=username="$nexus_user" \
-        --from-literal=password="$nexus_pass" \
-        --from-literal=url="${nexus_service_url}" \
-        --from-literal=registry="${nexus_registry}" \
-        --dry-run=client -o yaml | kubectl apply -f -
-
-      info "✓ Nexus deployment credentials copied to runner namespace"
-      info "  Username: ${nexus_user}"
-      info "  URL: ${nexus_service_url} (cluster-internal)"
-      info "  Registry: ${nexus_registry} (external, for SBT resolvers)"
-      info "  Runners can access via NEXUS_USERNAME, NEXUS_PASSWORD, NEXUS_URL, NEXUS_REGISTRY env vars"
-    else
-      warn "Nexus credentials found but values are empty"
-    fi
-  else
-    info "  Nexus deployment credentials not found in namespace: ${NAMESPACE_NEXUS}"
+  local ns="${NAMESPACE_NEXUS:-nexus}" live copy
+  live=$(secret_values "$ns" nexus-deployment-credentials) || return 1
+  if [[ -z "$live" ]]; then
+    info "  Nexus deployment credentials not found in namespace: ${ns}"
     info "  Run 'tools/k3s/nexus.sh ${ENV_NAME}' to provision Nexus and create credentials"
     info "  Runners will not have NEXUS_USERNAME/NEXUS_PASSWORD environment variables"
+    return 0
   fi
-  
-  # Copy PostgreSQL credentials if available
+  # url: the cluster-internal service (the runners run inside the cluster, no external DNS/Ingress needed).
+  # registry: the external hostname that SBT resolvers use for Nexus API access.
+  copy=$(printf '%s' "$live" | jq -c --arg url "http://nexus.${ns}.svc.cluster.local:8081" --arg registry "nexus-api.${HOSTNAME}" \
+    'select((.username // "") != "" and (.password // "") != "") | {username, password, url: $url, registry: $registry}') || return 1
+  if [[ -z "$copy" ]]; then
+    warn "Nexus credentials found but values are empty"
+    return 0
+  fi
+  apply_runner_secret nexus-credentials printf '%s' "$copy" || return 1
+  info "✓ Nexus deployment credentials copied to runner namespace"
+  info "  Username: $(printf '%s' "$copy" | jq -r .username)"
+  info "  URL: $(printf '%s' "$copy" | jq -r .url) (cluster-internal)"
+  info "  Registry: nexus-api.${HOSTNAME} (external, for SBT resolvers)"
+  info "  Runners can access via NEXUS_USERNAME, NEXUS_PASSWORD, NEXUS_URL, NEXUS_REGISTRY env vars"
+}
+copy_postgres_credentials() {
   info "Checking for PostgreSQL credentials..."
-  local NAMESPACE_POSTGRES="${NAMESPACE_POSTGRES:-postgres}"
-  if kubectl get ns "$NAMESPACE_POSTGRES" >/dev/null 2>&1 && \
-     kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app >/dev/null 2>&1; then
-    
-    local pg_host pg_port pg_user pg_pass pg_db
-    pg_host=$(kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o jsonpath='{.data.host}' 2>/dev/null | base64 -d 2>/dev/null || echo "postgres-cluster-rw.${NAMESPACE_POSTGRES}.svc.cluster.local")
-    pg_port=$(kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o jsonpath='{.data.port}' 2>/dev/null | base64 -d 2>/dev/null || echo "5432")
-    pg_user=$(kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o jsonpath='{.data.username}' | base64 -d)
-    pg_pass=$(kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o jsonpath='{.data.password}' | base64 -d)
-    pg_db=$(kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o jsonpath='{.data.dbname}' 2>/dev/null | base64 -d 2>/dev/null || echo "app")
-    
-    # Ensure host is set (CloudNativePG may not include it in secret)
-    if [[ -z "$pg_host" ]]; then
-      pg_host="postgres-cluster-rw.${NAMESPACE_POSTGRES}.svc.cluster.local"
-    fi
-    
-    if [[ -n "$pg_user" && -n "$pg_pass" ]]; then
-      kubectl -n "$NAMESPACE_RUNNER" create secret generic postgres-credentials \
-        --from-literal=host="$pg_host" \
-        --from-literal=port="$pg_port" \
-        --from-literal=username="$pg_user" \
-        --from-literal=password="$pg_pass" \
-        --from-literal=database="$pg_db" \
-        --from-literal=url="postgresql://${pg_user}:${pg_pass}@${pg_host}:${pg_port}/${pg_db}" \
-        --dry-run=client -o yaml | kubectl apply -f -
-      
-      info "✓ PostgreSQL credentials copied to runner namespace"
-      info "  Host: ${pg_host}"
-      info "  Database: ${pg_db}"
-      info "  Runners can access via POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USERNAME, POSTGRES_PASSWORD, POSTGRES_DATABASE, POSTGRES_URL env vars"
-    else
-      warn "PostgreSQL credentials found but values are empty"
-    fi
-  else
-    info "  PostgreSQL credentials not found in namespace: ${NAMESPACE_POSTGRES}"
+  local ns="${NAMESPACE_POSTGRES:-postgres}" live copy
+  live=$(secret_values "$ns" postgres-cluster-app) || return 1
+  if [[ -z "$live" ]]; then
+    info "  PostgreSQL credentials not found in namespace: ${ns}"
     info "  Run 'tools/k3s/postgres.sh ${ENV_NAME}' to provision PostgreSQL"
     info "  Runners will not have POSTGRES_* environment variables"
+    return 0
   fi
+  # One read of the whole Secret: a default is for a key that is not in it (CloudNativePG may leave
+  # the host out), not for one that could not be read.
+  copy=$(printf '%s' "$live" | jq -c --arg host "postgres-cluster-rw.${ns}.svc.cluster.local" '
+    def key($k; $default): .[$k] // "" | if . == "" then $default else . end;
+    select((.username // "") != "" and (.password // "") != "")
+    | {host: key("host"; $host), port: key("port"; "5432"), username, password, database: key("dbname"; "app")}
+    | .url = "postgresql://\(.username):\(.password)@\(.host):\(.port)/\(.database)"') || return 1
+  if [[ -z "$copy" ]]; then
+    warn "PostgreSQL credentials found but values are empty"
+    return 0
+  fi
+  apply_runner_secret postgres-credentials printf '%s' "$copy" || return 1
+  info "✓ PostgreSQL credentials copied to runner namespace"
+  info "  Host: $(printf '%s' "$copy" | jq -r .host)"
+  info "  Database: $(printf '%s' "$copy" | jq -r .database)"
+  info "  Runners can access via POSTGRES_HOST, POSTGRES_PORT, POSTGRES_USERNAME, POSTGRES_PASSWORD, POSTGRES_DATABASE, POSTGRES_URL env vars"
 }
 
 apply_github_credentials
@@ -321,8 +461,10 @@ provision_postgres_credentials_sync() {
   log "=== Phase 1b: Postgres Credentials Sync CronJob ==="
   local NAMESPACE_POSTGRES="${NAMESPACE_POSTGRES:-postgres}"
 
-  if ! kubectl get ns "$NAMESPACE_POSTGRES" >/dev/null 2>&1 || \
-     ! kubectl -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app >/dev/null 2>&1; then
+  local live
+  live=$(provision::read_live "Secret ${NAMESPACE_POSTGRES}/postgres-cluster-app" \
+    -n "$NAMESPACE_POSTGRES" get secret postgres-cluster-app -o name) || exit 1
+  if [[ -z "$live" ]]; then
     info "PostgreSQL not provisioned — skipping credentials sync CronJob"
     return 0
   fi
@@ -432,27 +574,30 @@ spec:
                 - /bin/sh
                 - -ec
                 - |
-                  src() { kubectl -n "$SRC_NS" get secret "$SRC_SECRET" -o jsonpath="{.data.$1}" 2>/dev/null | base64 -d 2>/dev/null || true; }
-                  dst() { kubectl -n "$DST_NS" get secret "$DST_SECRET" -o jsonpath="{.data.$1}" 2>/dev/null | base64 -d 2>/dev/null || true; }
-                  host=$(src host); [ -n "$host" ] || host="postgres-cluster-rw.${SRC_NS}.svc.cluster.local"
-                  port=$(src port); [ -n "$port" ] || port=5432
-                  user=$(src username); pass=$(src password)
-                  db=$(src dbname); [ -n "$db" ] || db=app
+                  # Each Secret is read once, whole, as key=base64 lines. A failed read ends the job and
+                  # changes nothing; a default is for a key that is not in the Secret that was read.
+                  # kubectl's messages about a write are not logged: they can quote the Secret.
+                  data() { kubectl -n "$1" get secret "$2" --ignore-not-found -o go-template='{{range $k, $v := .data}}{{$k}}={{$v}}{{"\n"}}{{end}}'; }
+                  key() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | base64 -d; }
+                  b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+                  src=$(data "$SRC_NS" "$SRC_SECRET") || { echo "ERROR: could not read ${SRC_NS}/${SRC_SECRET}, nothing changed"; exit 1; }
+                  dst=$(data "$DST_NS" "$DST_SECRET") || { echo "ERROR: could not read ${DST_NS}/${DST_SECRET}, nothing changed"; exit 1; }
+                  host=$(key "$src" host); [ -n "$host" ] || host="postgres-cluster-rw.${SRC_NS}.svc.cluster.local"
+                  port=$(key "$src" port); [ -n "$port" ] || port=5432
+                  user=$(key "$src" username); pass=$(key "$src" password)
+                  db=$(key "$src" dbname); [ -n "$db" ] || db=app
                   if [ -z "$user" ] || [ -z "$pass" ]; then
                     echo "ERROR: source secret ${SRC_NS}/${SRC_SECRET} missing username/password"; exit 1
                   fi
-                  if [ "$(dst username)" = "$user" ] && [ "$(dst password)" = "$pass" ] && [ "$(dst host)" = "$host" ]; then
+                  if [ "$(key "$dst" username)" = "$user" ] && [ "$(key "$dst" password)" = "$pass" ] &&
+                     [ "$(key "$dst" host)" = "$host" ] && [ "$(key "$dst" port)" = "$port" ] && [ "$(key "$dst" database)" = "$db" ]; then
                     echo "postgres-credentials in sync"; exit 0
                   fi
                   echo "drift detected: re-syncing ${DST_NS}/${DST_SECRET} from ${SRC_NS}/${SRC_SECRET}"
-                  kubectl -n "$DST_NS" create secret generic "$DST_SECRET" \
-                    --from-literal=host="$host" \
-                    --from-literal=port="$port" \
-                    --from-literal=username="$user" \
-                    --from-literal=password="$pass" \
-                    --from-literal=database="$db" \
-                    --from-literal=url="postgresql://${user}:${pass}@${host}:${port}/${db}" \
-                    --dry-run=client -o yaml | kubectl apply -f -
+                  printf '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"%s","namespace":"%s"},"type":"Opaque","data":{"host":"%s","port":"%s","username":"%s","password":"%s","database":"%s","url":"%s"}}\n' \
+                    "$DST_SECRET" "$DST_NS" "$(b64 "$host")" "$(b64 "$port")" "$(b64 "$user")" "$(b64 "$pass")" "$(b64 "$db")" \
+                    "$(b64 "postgresql://${user}:${pass}@${host}:${port}/${db}")" |
+                    kubectl apply -f - >/dev/null 2>&1 || { echo "ERROR: could not write ${DST_NS}/${DST_SECRET}"; exit 1; }
                   # Recycle idle runner pods so they pick up the new env.
                   # Busy runners are ephemeral: fresh pod (and env) after their current job.
                   for p in $(kubectl -n "$DST_NS" get pods -l "$RUNNER_POD_SELECTOR" -o name); do
@@ -665,110 +810,6 @@ else
 fi
 
 # ============================================================================
-# Phase 2d: Detect Custom Runner Image
-# ============================================================================
-
-detect_custom_runner_image() {
-  log "=== Phase 2d: Detect Custom Runner Image ==="
-  
-  # Skip detection in bootstrap mode
-  if [[ "$BOOTSTRAP_MODE" == "true" ]]; then
-    info "Bootstrap mode: Skipping custom runner image detection"
-    return 0
-  fi
-  
-  # If --custom-runner was explicitly passed, skip auto-detection
-  # (We check if CUSTOM_RUNNER_IMAGE was set to true before this function runs)
-  # Actually, we can't distinguish, so we'll always check and update if needed
-  
-  local harbor_host="harbor.${HOSTNAME}"
-  local custom_runner_image="${RUNNER_IMAGE_REF:-${harbor_host}/library/github-runner:latest}"
-  if [[ -n "${RUNNER_IMAGE_REF:-}" ]]; then
-    # A source-controlled digest is an explicit operator choice; never silently
-    # replace it with latest or a bootstrap image during subsequent provisioning.
-    if [[ ! "$RUNNER_IMAGE_REF" =~ @sha256:[a-f0-9]{64}$ ]]; then
-      provision::error "RUNNER_IMAGE_REF must be pinned by sha256 digest"
-      return 1
-    fi
-    CUSTOM_RUNNER_IMAGE=true
-    return 0
-  fi
-  
-  info "Checking if custom runner image exists in Harbor..."
-  
-  # Check if Harbor credentials are available
-  if ! kubectl -n harbor get secret harbor-robot-runner >/dev/null 2>&1; then
-    info "  Harbor credentials not found, skipping custom runner image detection"
-    return 0
-  fi
-  
-  local harbor_user harbor_pass
-  harbor_user=$(kubectl -n harbor get secret harbor-robot-runner -o jsonpath='{.data.username}' | base64 -d)
-  harbor_pass=$(kubectl -n harbor get secret harbor-robot-runner -o jsonpath='{.data.password}' | base64 -d)
-  
-  # Check if the image exists via Harbor API (works from any machine, unlike docker pull)
-  # Harbor returns HTTP 200 with an empty JSON array for a repository that does not exist
-  # (observed on a fresh registry), so the status code alone is a false positive: require at
-  # least one artifact in the response body.
-  local api_body api_check artifact_count
-  api_body=$(curl -sS -w '\n%{http_code}' -K <(provision::curl_user_cfg "$harbor_user" "$harbor_pass") \
-    "https://${harbor_host}/api/v2.0/projects/library/repositories/github-runner/artifacts?page_size=1" 2>/dev/null || echo "000")
-  api_check=${api_body##*$'\n'}
-  artifact_count=$(printf '%s' "${api_body%$'\n'*}" | jq 'if type=="array" then length else 0 end' 2>/dev/null || echo 0)
-  if [[ "$api_check" == "200" && "${artifact_count:-0}" -gt 0 ]]; then
-    info "  ✓ Custom runner image found in Harbor: ${custom_runner_image}"
-    
-    # Check if runner deployment exists
-    local runner_name="${ENV_NAME}-runners"
-    if kubectl -n "$NAMESPACE_RUNNER" get runnerdeployment "${runner_name}" >/dev/null 2>&1; then
-      # Get current image from deployment
-      local current_image
-      current_image=$(kubectl -n "$NAMESPACE_RUNNER" get runnerdeployment "${runner_name}" -o jsonpath='{.spec.template.spec.image}' 2>/dev/null || echo "")
-      
-      if [[ -n "$current_image" ]]; then
-        if [[ "$current_image" == summerwind/actions-runner* ]]; then
-          warn "  ⚠ Runner deployment exists but is using vanilla image"
-          warn "  Current image: ${current_image}"
-          warn "  Custom image available: ${custom_runner_image}"
-          warn "  Auto-correcting: Will update deployment to use custom runner image"
-          CUSTOM_RUNNER_IMAGE=true
-        elif [[ "$current_image" == "${custom_runner_image}" ]]; then
-          info "  ✓ Runner deployment already using custom runner image"
-          # Ensure flag is set if not already
-          CUSTOM_RUNNER_IMAGE=true
-        else
-          info "  ℹ Runner deployment using image: ${current_image}"
-          info "  Custom runner image available but not being used"
-          if [[ "$CUSTOM_RUNNER_IMAGE" != "true" ]]; then
-            info "  To switch to custom image, run: $0 ${ENV_NAME} --custom-runner"
-          fi
-        fi
-      else
-        warn "  ⚠ Could not determine current runner image from deployment"
-        warn "  Custom runner image available, will use it"
-        CUSTOM_RUNNER_IMAGE=true
-      fi
-    else
-      info "  ✓ Custom runner image found but no runner deployment exists"
-      info "  Will create deployment with custom runner image"
-      CUSTOM_RUNNER_IMAGE=true
-    fi
-  else
-    info "  Custom runner image not found in Harbor: ${custom_runner_image}"
-    if [[ "$CUSTOM_RUNNER_IMAGE" == "true" ]]; then
-      warn "  ⚠ --custom-runner flag was set but custom image not found in Harbor"
-      warn "  Will attempt to use custom image anyway (may fail if image doesn't exist)"
-    else
-      info "  Will use vanilla runner image (summerwind/actions-runner:v2.336.0-ubuntu-24.04)"
-      info "  To build custom runner image, run:"
-      info "    gh workflow run build-runner-image.yml -f environment=${ENV_NAME}"
-    fi
-  fi
-}
-
-detect_custom_runner_image
-
-# ============================================================================
 # Phase 3: Runner Deployment
 # ============================================================================
 
@@ -795,26 +836,29 @@ create_runner_deployment() {
     info "Creating runner deployment for environment: ${ENV_NAME}..."
     info "  Purpose: Regular CI/CD workflows"
 
-    # Remove bootstrap runners to avoid label overlap (bootstrap labels are a
-    # superset: self-hosted, linux, x64, <env>, bootstrap).  If the bootstrap
-    # deployment is left around, GitHub may schedule jobs on the vanilla runner.
-    local bootstrap_name="${ENV_NAME}-bootstrap-runners"
-    if kubectl -n "$NAMESPACE_RUNNER" get runnerdeployment "${bootstrap_name}" >/dev/null 2>&1; then
-      info "  Removing bootstrap runner deployment '${bootstrap_name}' (superseded by custom runners)..."
-      kubectl -n "$NAMESPACE_RUNNER" delete runnerdeployment "${bootstrap_name}" --wait=false || true
-    fi
   fi
   
   info "  Organization: ${github_org}"
   info "  Labels: ${runner_labels}"
   info "  Replicas: ${runner_replicas}"
   
+  # The bootstrap runners go once the regular ones are applied (below): a read that fails before that
+  # must not leave the environment without a runner.
+  local live bootstrap_live=""
+  if [[ "$BOOTSTRAP_MODE" != "true" ]]; then
+    bootstrap_live=$(provision::read_live "RunnerDeployment ${NAMESPACE_RUNNER}/${ENV_NAME}-bootstrap-runners" \
+      -n "$NAMESPACE_RUNNER" get runnerdeployment "${ENV_NAME}-bootstrap-runners" -o name) || exit 1
+  fi
+
   # Check if Nexus credentials are available
   local nexus_env_vars=""
   local maven_volume_mount=""
   local maven_volume=""
   
-  if kubectl -n "$NAMESPACE_RUNNER" get secret nexus-credentials >/dev/null 2>&1; then
+  # A failed read stops the run: the deployment below would be rewritten without the credentials.
+  live=$(provision::read_live "Secret ${NAMESPACE_RUNNER}/nexus-credentials" \
+    -n "$NAMESPACE_RUNNER" get secret nexus-credentials -o name) || exit 1
+  if [[ -n "$live" ]]; then
     nexus_env_vars="
             - name: NEXUS_USERNAME
               valueFrom:
@@ -839,7 +883,9 @@ create_runner_deployment() {
     info "  Will inject NEXUS_USERNAME, NEXUS_PASSWORD, NEXUS_URL, NEXUS_REGISTRY into runner pods"
     
     # Check if Maven settings ConfigMap exists
-    if kubectl -n "$NAMESPACE_RUNNER" get configmap maven-settings >/dev/null 2>&1; then
+    live=$(provision::read_live "ConfigMap ${NAMESPACE_RUNNER}/maven-settings" \
+      -n "$NAMESPACE_RUNNER" get configmap maven-settings -o name) || exit 1
+    if [[ -n "$live" ]]; then
       maven_volume_mount="
         - name: maven-settings
           mountPath: /root/.m2
@@ -854,7 +900,9 @@ create_runner_deployment() {
   
   # Check if PostgreSQL credentials are available
   local postgres_env_vars=""
-  if kubectl -n "$NAMESPACE_RUNNER" get secret postgres-credentials >/dev/null 2>&1; then
+  live=$(provision::read_live "Secret ${NAMESPACE_RUNNER}/postgres-credentials" \
+    -n "$NAMESPACE_RUNNER" get secret postgres-credentials -o name) || exit 1
+  if [[ -n "$live" ]]; then
     postgres_env_vars="
             - name: POSTGRES_HOST
               valueFrom:
@@ -1068,6 +1116,10 @@ ${docker_store_script}
     runner_image="${RUNNER_IMAGE_REF:-harbor.${HOSTNAME}/library/github-runner:latest}"
     image_pull_policy="Always"
     info "  Using custom runner image: ${runner_image}"
+  elif [[ -n "$KEPT_RUNNER_IMAGE" ]]; then
+    runner_image="$KEPT_RUNNER_IMAGE"
+    image_pull_policy="$KEPT_RUNNER_PULL_POLICY"
+    info "  Keeping the runner image: ${runner_image}"
   else
     # NOT -dind: its entrypoint starts a second dockerd in the runner container that unlinks the
     # sidecar's containerd.sock at boot (see the probe comment in the manifest below).
@@ -1225,6 +1277,15 @@ EOF
   
   info "✓ Runner deployment created"
 
+  # Remove bootstrap runners to avoid label overlap (bootstrap labels are a
+  # superset: self-hosted, linux, x64, <env>, bootstrap).  If the bootstrap
+  # deployment is left around, GitHub may schedule jobs on the vanilla runner.
+  if [[ -n "$bootstrap_live" ]]; then
+    info "  Removing bootstrap runner deployment '${ENV_NAME}-bootstrap-runners' (superseded by the regular runners)..."
+    kubectl -n "$NAMESPACE_RUNNER" delete runnerdeployment "${ENV_NAME}-bootstrap-runners" --ignore-not-found --wait=false ||
+      warn "  It could not be removed: GitHub may still schedule jobs on it. Re-run, or delete it by hand"
+  fi
+
   # Restart ARC controller to force clean reconciliation of runner registrations.
   # Without this, ephemeral runners consumed by cancelled jobs may leave stale
   # Runner CRDs that prevent new runners from registering with GitHub.
@@ -1256,7 +1317,7 @@ github_api() { # METHOD PATH [JSON] -> body, newline, HTTP code
   local args=(-sS --max-time 20 -X "$method" -H "Accept: application/vnd.github+json"
     -H "X-GitHub-Api-Version: 2022-11-28" -w '\n%{http_code}')
   [[ -n "$data" ]] && args+=(-H "Content-Type: application/json" -d "$data")
-  curl "${args[@]}" -K <(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN") \
+  curl "${args[@]}" -K <(provision::curl_auth_cfg Bearer "$GH_TOKEN") \
     "${GITHUB_API_URL:-https://api.github.com}${path}" 2>/dev/null || printf '\n000'
 }
 
@@ -1364,7 +1425,8 @@ restrict_runner_group() {
   return 0
 }
 
-restrict_runner_group || warn "Runner group access not ensured - see above"
+# Without xtrace: the installation token is in variables there.
+provision::without_xtrace restrict_runner_group || warn "Runner group access not ensured - see above"
 
 # ============================================================================
 # Phase 4: Validation
@@ -1491,6 +1553,8 @@ else
 fi
 if [[ "$CUSTOM_RUNNER_IMAGE" == "true" ]]; then
   info "  Runner image: ${RUNNER_IMAGE_REF:-harbor.${HOSTNAME}/library/github-runner:latest} (custom)"
+elif [[ -n "$KEPT_RUNNER_IMAGE" ]]; then
+  info "  Runner image: ${KEPT_RUNNER_IMAGE} (kept)"
 else
   info "  Runner image: summerwind/actions-runner:v2.336.0-ubuntu-24.04 (vanilla)"
 fi

@@ -491,10 +491,12 @@ fi
 # Provision Credentials Mode
 # ============================================================================
 ensure_superuser_secret() {
-  # Rotate the default cassandra/cassandra superuser password into a secret.
-  if kubectl -n "$NAMESPACE_SCYLLA" get secret "$SUPERUSER_SECRET" >/dev/null 2>&1; then
-    return 0
-  fi
+  # Rotate the default cassandra/cassandra superuser password into a secret. Only when the API server
+  # says that there is none: a failed read must not change the password that the Secret holds.
+  local live
+  live=$(provision::read_live "Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET}" \
+    -n "$NAMESPACE_SCYLLA" get secret "$SUPERUSER_SECRET" -o name) || exit 1
+  [[ -z "$live" ]] || return 0
 
   info "Rotating default cassandra superuser password..."
   local new_pass
@@ -657,9 +659,12 @@ install_operator() {
     info "✓ Force cleanup completed"
   fi
 
-  # CRD-existence guard for idempotency
-  if kubectl get crd scyllaclusters.scylla.scylladb.com >/dev/null 2>&1 && \
-     kubectl -n "$NAMESPACE_SCYLLA_OPERATOR" get deploy scylla-operator >/dev/null 2>&1; then
+  # CRD-existence guard for idempotency. A failed read must not lead to an upgrade.
+  local crd operator
+  crd=$(provision::read_live "CRD scyllaclusters.scylla.scylladb.com" get crd scyllaclusters.scylla.scylladb.com -o name) || exit 1
+  operator=$(provision::read_live "Deployment ${NAMESPACE_SCYLLA_OPERATOR}/scylla-operator" \
+    -n "$NAMESPACE_SCYLLA_OPERATOR" get deploy scylla-operator -o name) || exit 1
+  if [[ -n "$crd" && -n "$operator" ]]; then
     info "Scylla operator already installed and CRDs present"
     return 0
   fi

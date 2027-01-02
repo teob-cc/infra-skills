@@ -53,8 +53,24 @@ secret_values() {
 
 apply_target=""
 tmp_dir=""
-cleanup() { [[ -n "$tmp_dir" ]] && rm -rf "$tmp_dir"; }
+manifest_dir=""
+cleanup() {
+  if [[ -n "$tmp_dir" ]]; then rm -rf "$tmp_dir"; fi
+  if [[ -n "$manifest_dir" ]]; then rm -rf "$manifest_dir"; fi
+}
 trap cleanup EXIT
+
+# private_dir: the name of a new folder that only this user can read. The script runs without errexit,
+# and an empty name would send the decrypted files to secrets.plain/ or to the root folder.
+private_dir() {
+  local dir
+  if dir="$(mktemp -d -t sops-apply-XXXXXX)" && [[ -n "$dir" && -d "$dir" ]] && chmod 700 "$dir"; then
+    printf '%s\n' "$dir"
+  else
+    echo "Error: mktemp could not make a private folder for the decrypted secrets; nothing was applied." >&2
+    return 1
+  fi
+}
 
 if [[ "$USE_PLAIN" -eq 1 ]]; then
   [[ -d "$PLAINTEXT_DIR" ]] || { echo "Error: --plain given but $PLAINTEXT_DIR does not exist" >&2; exit 1; }
@@ -69,7 +85,7 @@ if [[ "$USE_PLAIN" -eq 1 ]]; then
 
 elif [[ -d "$ENCRYPTED_DIR" ]] && has_yaml "$ENCRYPTED_DIR"; then
   command -v sops >/dev/null 2>&1 || { echo "Error: sops not installed but encrypted secrets present: $ENCRYPTED_DIR" >&2; exit 1; }
-  tmp_dir="$(mktemp -d -t sops-apply-XXXXXX)"; chmod 700 "$tmp_dir"
+  tmp_dir="$(private_dir)" || exit 1
   if [[ -n "$FILE_NAME" ]]; then
     [[ -f "$ENCRYPTED_DIR/$FILE_NAME" ]] || {
       if [[ -f "$PLAINTEXT_DIR/$FILE_NAME" ]]; then
@@ -139,11 +155,15 @@ done
 # provisioning scripts parse themselves (cloudflare.yaml, *.txt). kubectl rejects those
 # ("apiVersion not set"), so in directory mode apply only files that declare a kind.
 if [[ -d "$apply_target" ]]; then
-  manifest_dir="$(mktemp -d)"
+  manifest_dir="$(private_dir)" || exit 1
   skipped=()
   for f in "$apply_target"/*.y*ml; do
     [[ -f "$f" ]] || continue
-    if yq -e '.kind' "$f" >/dev/null 2>&1; then cp "$f" "$manifest_dir/"; else skipped+=("$(basename "$f")"); fi
+    if yq -e '.kind' "$f" >/dev/null 2>&1; then
+      cp "$f" "$manifest_dir/" || { echo "Error: could not copy $(basename "$f"); nothing was applied." >&2; exit 1; }
+    else
+      skipped+=("$(basename "$f")")
+    fi
   done
   (( ${#skipped[@]} )) && echo "Skipping non-manifest file(s) (no 'kind:'; read directly by the scripts): ${skipped[*]}"
   apply_target="$manifest_dir"

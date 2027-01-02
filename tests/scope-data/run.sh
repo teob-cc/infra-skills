@@ -8,7 +8,8 @@
 #   1. defaults are unchanged: the manifests (stream of everything applied) and the kubectl/helm
 #      calls of a default kafka.sh run, a default kafka.sh --provision-credentials run and a
 #      default scylla.sh run equal golden/, recorded from origin/main fd7a8d8, byte for byte
-#      (the write of pomerium-config, a step of provision-common.sh, is as INFRA-263 made it);
+#      (the write of pomerium-config, a step of provision-common.sh, is as INFRA-263 made it; the
+#      reads that tell "not there" from a failure are as INFRA-315 made them);
 #   2. kafka.sh scope mode (NAMESPACE_KAFKA=scope-a KAFKA_SCOPE=a, 3 brokers, RF 3, min ISR 2,
 #      local-path): the pool's replicas, persistent-claim volumes of the class, no static PV and
 #      no storage Job; every RF / min-ISR setting; required scope node affinity, the scope's
@@ -25,6 +26,8 @@
 #      (node affinity, toleration, anti-affinity), metrics Service in the scope namespace, no
 #      cassandra-web unless --force-web, --snapshot-now refused; credentials with SCYLLA_RF per
 #      datacenter and a per-namespace secret file;
+#      A failed read (timeout, forbidden) of the cluster ID, the Kafka CR, the operator's release
+#      and values, an app's password or Scylla's superuser stops the run before it writes over them;
 #   6. validation stops a run before any call that changes something: KAFKA_MIN_ISR > KAFKA_RF,
 #      KAFKA_RF > KAFKA_REPLICAS, KAFKA_REPLICAS > 1 without KAFKA_STORAGE_CLASS, an operator
 #      namespace without a watch list, a bad KAFKA_TXN_PREFIX, SCYLLA_MEMBERS > 1 without
@@ -53,6 +56,7 @@ unset NAMESPACE_KAFKA NAMESPACE_SCYLLA NAMESPACE_SCYLLA_OPERATOR APP_NAMESPACE K
       KAFKA_NODE KAFKA_CLUSTER_ID KAFKA_CONSOLE_HOST STRIMZI_OPERATOR_NAMESPACE STRIMZI_WATCH_NAMESPACES \
       SCYLLA_MEMBERS SCYLLA_STORAGE_CLASS SCYLLA_SCOPE SCYLLA_RF SCYLLA_NODE CASSANDRA_WEB_HOST \
       STUB_MISSING_NS STUB_READY_PODS STUB_READY_MEMBERS STUB_SCYLLA_MEMBERS STUB_CLUSTER_ID \
+      STUB_READ STUB_READ_IS STUB_NO_KAFKA_CRD STUB_RECORDED_ID \
       STUB_DEPLOYS_FOUND STUB_HELM_LIST STUB_HELM_VALUES STUB_CONTEXT INFRA_ENVS_ROOT
 
 failures=0
@@ -99,6 +103,19 @@ stopped() { # <run> <text>: non-zero exit, <text> in stderr, nothing applied, cr
     ! grep -qE '^kubectl .*( create | delete | exec | patch | annotate )|^helm (upgrade|install|uninstall)' "$WORK/$1.calls"
 }
 
+# same_calls <log> <golden>: the same calls in the same order, but for the two ends of a pipe into
+# `kubectl apply -f -` (helm show crds, kubectl create --dry-run=client), which both log and of which
+# either may come first: in a row of such calls the writing ends are put before the reading ones.
+ordered() {
+  awk '
+    / --dry-run=client / || /^helm show crds / { from = from $0 "\n"; next }
+    /^kubectl .*apply .*-f -$/ { to = to $0 "\n"; next }
+    { printf "%s%s", from, to; from = to = ""; print }
+    END { printf "%s%s", from, to }' "$1"
+}
+same_calls() { cmp -s <(ordered "$1") <(ordered "$2"); }
+differ() { ! same_calls "$1" "$2"; }
+
 # --- 1. defaults unchanged ---------------------------------------------------------------------
 run kafka-default "$KAFKA_SCRIPT"
 run kafka-credentials "$KAFKA_SCRIPT" -- --provision-credentials app
@@ -117,9 +134,23 @@ for r in kafka-default kafka-credentials scylla-default; do
   check "defaults: $r ran" rc_is "$r" 0
   check "defaults: $r applies exactly golden/$r.applied.yaml (origin/main)" \
     cmp -s "$WORK/$r.applied" "$HERE/golden/$r.applied.yaml"
-  check "defaults: $r makes exactly the kubectl and helm calls of golden/$r.calls.log (origin/main)" \
-    cmp -s "$WORK/$r.calls" "$HERE/golden/$r.calls.log"
+  check "defaults: $r makes exactly the kubectl and helm calls of golden/$r.calls.log" \
+    same_calls "$WORK/$r.calls" "$HERE/golden/$r.calls.log"
 done
+G="$HERE/golden/kafka-default.calls.log"
+# swapped <log> <ERE>: the first line that matches it and the line after it change places
+swapped() { awk -v re="$2" 'h != "" { print; print h; h = ""; done = 1; next } !done && $0 ~ re { h = $0; next } { print }' "$1"; }
+ends='^(helm show crds |kubectl apply .*strimzi-crds )'
+swapped "$G" "$ends" >"$WORK/pipe"
+check "calls: the ends of helm show crds | kubectl apply in the other order are the same" \
+  bash -c '! cmp -s "$1" "$2"' _ "$WORK/pipe" "$G"
+check "calls: ... and the comparison takes them as the same" same_calls "$WORK/pipe" "$G"
+swapped "$G" '^kubectl -n kafka delete job ' >"$WORK/kafka-order"; check "calls: another order is noticed (Kafka)" differ "$WORK/kafka-order" "$G"
+sed '1!G;h;$!d' "$HERE/golden/scylla-default.calls.log" >"$WORK/scylla-order"
+check "calls: another order is noticed (Scylla)" differ "$WORK/scylla-order" "$HERE/golden/scylla-default.calls.log"
+sed 1d "$G" >"$WORK/missing"; check "calls: a missing one is noticed" differ "$WORK/missing" "$G"
+sed p "$G" >"$WORK/twice"; check "calls: one more of each is noticed" differ "$WORK/twice" "$G"
+sed '1s/$/ --more/' "$G" >"$WORK/changed"; check "calls: a changed one is noticed" differ "$WORK/changed" "$G"
 check "defaults: the KafkaUser file stays at kafka-users/app.yaml" test -f "$WORK/envs-kafka-credentials/fake/kafka-users/app.yaml"
 
 # --- 2. kafka.sh scope mode --------------------------------------------------------------------
@@ -172,16 +203,17 @@ check "operator: missing namespaces strimzi-operator and scope-b are created, sc
 check "operator: one release in strimzi-operator watching scope-a,scope-b" \
   called kafka-scope "helm upgrade --install strimzi-cluster-operator oci://quay.io/strimzi-helm/strimzi-kafka-operator --namespace strimzi-operator --version 1.3.1 --skip-crds --set resources.requests.cpu=100m --set resources.requests.memory=384Mi --set resources.limits.memory=384Mi --set watchNamespaces={scope-a,scope-b} --wait --timeout 5m"
 check "operator: CRDs still applied server-side" called kafka-scope "kubectl apply --server-side --force-conflicts --field-manager=infra-skills-strimzi-crds -f -"
-run kafka-union "$KAFKA_SCRIPT" "${SCOPE_KAFKA[@]}" STUB_HELM_VALUES='{"watchNamespaces":["scope-c","strimzi-operator"]}' -- --skip-console
+STRIMZI_RELEASE='[{"name":"strimzi-cluster-operator","namespace":"strimzi-operator","status":"deployed","chart":"strimzi-kafka-operator-1.3.1"}]'
+run kafka-union "$KAFKA_SCRIPT" "${SCOPE_KAFKA[@]}" STUB_HELM_LIST="$STRIMZI_RELEASE" STUB_HELM_VALUES='{"watchNamespaces":["scope-c","strimzi-operator"]}' -- --skip-console
 check "operator: the release's current list is kept (scope-c), its own namespace left out" \
   called kafka-union "--set watchNamespaces={scope-a,scope-b,scope-c} --wait"
 run kafka-same "$KAFKA_SCRIPT" "${SCOPE_KAFKA[@]}" STUB_DEPLOYS_FOUND=1 \
-  STUB_HELM_LIST='[{"name":"strimzi-cluster-operator","chart":"strimzi-kafka-operator-1.3.1"}]' \
+  STUB_HELM_LIST="$STRIMZI_RELEASE" \
   STUB_HELM_VALUES='{"watchNamespaces":["scope-b","scope-a"]}' -- --skip-console
 check "operator: same version and list: no helm upgrade" \
   bash -c '[[ "$(cat "$1.rc")" == 0 ]] && grep -qF "already installed" "$1.out" && ! grep -q "^helm upgrade" "$1.calls"' _ "$WORK/kafka-same"
 run kafka-new-scope "$KAFKA_SCRIPT" "${SCOPE_KAFKA[@]}" STUB_DEPLOYS_FOUND=1 \
-  STUB_HELM_LIST='[{"name":"strimzi-cluster-operator","chart":"strimzi-kafka-operator-1.3.1"}]' \
+  STUB_HELM_LIST="$STRIMZI_RELEASE" \
   STUB_HELM_VALUES='{"watchNamespaces":["scope-a"]}' -- --skip-console
 check "operator: a new namespace in the list upgrades the release" called kafka-new-scope "--set watchNamespaces={scope-a,scope-b} --wait"
 run kafka-skip-op "$KAFKA_SCRIPT" "${SCOPE_KAFKA[@]}" -- --skip-console --skip-operator
@@ -256,6 +288,78 @@ check "scylla credentials: secret file app-cassandra-scope-a.secret.yaml, Secret
 run scylla-creds "$SCYLLA_SCRIPT" -- --provision-credentials app
 check "scylla credentials: default RF 1 in dc1, secret file app-cassandra.secret.yaml in default" \
   bash -c 'grep -qF "{'"'"'class'"'"': '"'"'NetworkTopologyStrategy'"'"', '"'"'dc1'"'"': 1}" "$1/scylla-creds.calls" && [[ "$(yq -r .metadata.namespace "$1/envs-scylla-creds/fake/secrets.plain/app-cassandra.secret.yaml")" == default ]]' _ "$WORK"
+
+# --- 5b. a failed read is not "not there" -------------------------------------------------------
+# For each read that decides what the script writes: a timeout and a refusal stop the run with the
+# object's name; "not found" and "found" go their own ways.
+K="$KAFKA_SCRIPT"
+for how in timeout forbidden; do
+  n="read-$how"
+  run "$n-recorded" "$K" STUB_READ="get configmap kafka-cluster-id" STUB_READ_IS=$how -- --skip-operator --skip-console
+  check "the recorded cluster ID cannot be read ($how) -> no Kafka CR with a new ID" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read ConfigMap kafka/kafka-cluster-id" "$1.err" && ! grep -q "^kind: Kafka$" "$1.applied"' _ "$WORK/$n-recorded"
+  run "$n-current" "$K" STUB_READ="get kafka.kafka.strimzi.io kafka " STUB_READ_IS=$how STUB_RECORDED_ID=old -- --skip-operator --skip-console
+  check "the Kafka CR cannot be read ($how) -> it is not applied with another ID" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read Kafka kafka/kafka" "$1.err" && ! grep -q "^kind: Kafka$" "$1.applied"' _ "$WORK/$n-current"
+  for r in "get crd kafkas.kafka.strimzi.io" "get kafka.kafka.strimzi.io kafka " "get configmap kafka-cluster-id"; do
+    run "$n-force" "$K" STUB_READ="$r" STUB_READ_IS=$how STUB_CLUSTER_ID=live -- --force-cleanup --skip-console
+    check "--force-cleanup: ${r#get } cannot be read ($how) -> the Kafka CR is not deleted" \
+      bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read" "$1.err" && ! grep -q "delete kafka" "$1.calls"' _ "$WORK/$n-force"
+  done
+  run "$n-list" "$K" "${SCOPE_KAFKA[@]}" STUB_HELM_LIST=$how -- --skip-console
+  check "operator: the releases cannot be read ($how) -> no upgrade with a shorter watch list" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read the Helm releases in strimzi-operator" "$1.err" && ! grep -q "^helm upgrade" "$1.calls"' _ "$WORK/$n-list"
+  run "$n-list-default" "$K" STUB_HELM_LIST=$how -- --skip-console
+  check "operator, default mode: the releases cannot be read ($how) -> no CRD is applied, no upgrade" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read the Helm releases in" "$1.err" && ! grep -qE "^helm upgrade|^kubectl .*(apply|create)" "$1.calls"' _ "$WORK/$n-list-default"
+  run "$n-strimzi" "$K" STUB_READ="get deploy strimzi-cluster-operator" STUB_READ_IS=$how -- --skip-console
+  check "operator: its Deployment cannot be read ($how) -> no CRD is applied, no upgrade" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -q "Could not read .*strimzi-cluster-operator" "$1.err" && ! grep -qE "^helm upgrade|^kubectl .*(apply|create)" "$1.calls"' _ "$WORK/$n-strimzi"
+  for r in "get crd scyllaclusters.scylla.scylladb.com" "get deploy scylla-operator"; do
+    run "$n-scylla-operator" "$SCYLLA_SCRIPT" STUB_DEPLOYS_FOUND=1 STUB_READ="$r" STUB_READ_IS=$how -- --skip-console
+    check "scylla operator: ${r#get } cannot be read ($how) -> no upgrade" \
+      bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -q "Could not read .*${2##* }" "$1.err" && ! grep -q "^helm upgrade" "$1.calls"' _ "$WORK/$n-scylla-operator" "$r"
+  done
+  run "$n-values" "$K" "${SCOPE_KAFKA[@]}" STUB_HELM_LIST="$STRIMZI_RELEASE" STUB_HELM_VALUES=$how -- --skip-console
+  check "operator: the release's values cannot be read ($how) -> no upgrade with a shorter watch list" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read the values of the Strimzi release" "$1.err" && ! grep -q "^helm upgrade" "$1.calls"' _ "$WORK/$n-values"
+  run "$n-password" "$K" STUB_READ="get secret app-kafka-password" STUB_READ_IS=$how -- --provision-credentials app
+  check "credentials: the app's password cannot be read ($how) -> no new one is written" \
+    bash -c '[[ "$(cat "$1/$2.rc")" != 0 ]] && grep -qF "Could not read Secret kafka/app-kafka-password" "$1/$2.err" && ! test -e "$1/envs-$2/fake/secrets.plain/app-kafka.secret.yaml"' _ "$WORK" "$n-password"
+  run "$n-superuser" "$SCYLLA_SCRIPT" STUB_READ="get secret scylla-superuser" STUB_READ_IS=$how -- --provision-credentials app
+  check "scylla: the superuser's Secret cannot be read ($how) -> the password is not changed" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read Secret scylla/scylla-superuser" "$1.err" && ! grep -qF "ALTER ROLE" "$1.calls"' _ "$WORK/$n-superuser"
+done
+n=0
+for v in '{"watchNamespaces":"scope-c"}' '{"watchNamespaces":{"scope-c":true}}' '{"watchNamespaces":false}' '{"watchNamespaces":[1]}' '[]' '"text"' '{} {}' 'no JSON'; do
+  n=$((n + 1))
+  run "watch-odd-$n" "$K" "${SCOPE_KAFKA[@]}" STUB_HELM_LIST="$STRIMZI_RELEASE" STUB_HELM_VALUES="$v" -- --skip-console
+  check "operator: the release's values are $v -> no upgrade with a shorter watch list" \
+    bash -c '[[ "$(cat "$1.rc")" != 0 ]] && grep -qF "Could not read the values of the Strimzi release" "$1.err" && ! grep -q "^helm upgrade" "$1.calls"' _ "$WORK/watch-odd-$n"
+done
+for v in null '{}' '{"watchNamespaces":null}' '{"watchNamespaces":[]}'; do
+  n=$((n + 1))
+  run "watch-none-$n" "$K" "${SCOPE_KAFKA[@]}" STUB_HELM_LIST="$STRIMZI_RELEASE" STUB_HELM_VALUES="$v" -- --skip-console
+  check "operator: the release's values are $v -> no other namespaces, the upgrade goes on" \
+    bash -c '[[ "$(cat "$1.rc")" == 0 ]] && grep -q "^helm upgrade" "$1.calls"' _ "$WORK/watch-none-$n"
+done
+run read-none "$K" STUB_READ="get kafka.kafka.strimzi.io kafka " STUB_READ_IS=absent STUB_RECORDED_ID=old -- --skip-operator --skip-console
+check "no Kafka CR, an ID is recorded -> the run restores that ID" grep -qF "gives old: applying it paused to restore the ID" "$WORK/read-none.out"
+run read-found "$K" STUB_CLUSTER_ID=live STUB_RECORDED_ID=live -- --skip-operator --skip-console
+check "the Kafka CR has the recorded ID -> nothing is restored or recorded" \
+  bash -c '[[ "$(cat "$1.rc")" == 0 ]] && ! grep -q "create configmap kafka-cluster-id" "$1.calls"' _ "$WORK/read-found"
+run read-no-crd "$K" STUB_NO_KAFKA_CRD=1 STUB_READ="get kafka.kafka.strimzi.io kafka " STUB_READ_IS=absent -- --force-cleanup --skip-console
+check "--force-cleanup without the Kafka CRD -> goes on" called read-no-crd "delete kafka.kafka.strimzi.io kafka"
+run read-force "$K" STUB_CLUSTER_ID=live -- --force-cleanup --skip-console
+check "--force-cleanup with a Kafka CR -> its ID is recorded before the CR is deleted" \
+  bash -c 'a=$(grep -n "create configmap kafka-cluster-id --from-literal=clusterId=live" "$1" | head -1); b=$(grep -n "delete kafka.kafka.strimzi.io" "$1" | head -1); [[ -n "$a" && -n "$b" && "${a%%:*}" -lt "${b%%:*}" ]]' _ "$WORK/read-force.calls"
+run read-no-password "$K" STUB_READ="get secret app-kafka-password" STUB_READ_IS=absent -- --provision-credentials app
+check "credentials: the app has no password -> a new one" grep -qF "Generated a new password" "$WORK/read-no-password.out"
+check "credentials: the app has a password -> it is kept" grep -qF "Keeping the existing password" "$WORK/kafka-credentials.out"
+run read-no-superuser "$SCYLLA_SCRIPT" STUB_READ="get secret scylla-superuser" STUB_READ_IS=absent -- --provision-credentials app
+check "scylla: no superuser Secret -> the default password is changed" called read-no-superuser "ALTER ROLE cassandra"
+check "scylla: the superuser Secret is there -> the password stays" \
+  bash -c '! grep -qF "ALTER ROLE cassandra" "$1"' _ "$WORK/scylla-creds.calls"
 
 # --- 6. validation ------------------------------------------------------------------------------
 run v-isr "$KAFKA_SCRIPT" KAFKA_REPLICAS=3 KAFKA_RF=2 KAFKA_MIN_ISR=3 KAFKA_STORAGE_CLASS=local-path
