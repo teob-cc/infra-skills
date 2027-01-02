@@ -235,13 +235,18 @@ require_cluster() {
   fi
 }
 
+# Puts the superuser's password in the variable VAR, empty when there is none. Exactly as the Secret has
+# it: $(...) would drop a line break at the end, and the check in cqlsh_stdin would not see it.
+# Usage: superuser_pass VAR   (with xtrace off)
 superuser_pass() {
-  kubectl -n "$NAMESPACE_SCYLLA" get secret "$SUPERUSER_SECRET" \
-    -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true
+  local _raw
+  _raw=$({ kubectl -n "$NAMESPACE_SCYLLA" get secret "$SUPERUSER_SECRET" \
+    -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true; } && echo .)
+  printf -v "$1" '%s' "${_raw%.}"
 }
 
 has_superuser_pass() { provision::without_xtrace _has_superuser_pass; }
-_has_superuser_pass() { [[ -n "$(superuser_pass)" ]]; }
+_has_superuser_pass() { local pass; superuser_pass pass; [[ -n "$pass" ]]; }
 
 # One CQL statement with cqlsh as the cassandra user inside the scylla container. The password (first
 # line) and the statement (the rest) go in on stdin; the container keeps them in files that only its
@@ -269,7 +274,7 @@ exit $?'
 cql() { provision::without_xtrace _cql "$1"; }
 _cql() {
   local pass
-  pass=$(superuser_pass)
+  superuser_pass pass
   if [[ -z "$pass" ]]; then
     pass="cassandra"
   fi
@@ -322,7 +327,7 @@ show_credentials() {
   fi
 
   local pass
-  pass=$(superuser_pass)
+  superuser_pass pass
   if [[ -z "$pass" ]]; then
     err "Superuser secret ${SUPERUSER_SECRET} not found in namespace: $NAMESPACE_SCYLLA"
     err "Run provisioning first: tools/k3s/scylla.sh ${ENV_NAME}"
@@ -536,15 +541,35 @@ _ensure_superuser_secret() {
   info "Rotating default cassandra superuser password..."
   local new_pass
   new_pass=$(openssl rand -base64 24 | tr -d '\n' | tr '/+' '_-')
-  cqlsh_stdin cassandra "ALTER ROLE cassandra WITH PASSWORD = '${new_pass}';" 2>/dev/null || {
+  # The Secret first, then the role: whatever fails or stops in between, the role has the default
+  # password or the one in the Secret, never one that is written nowhere.
+  local probe="SELECT release_version FROM system.local;"
+  cqlsh_stdin cassandra "$probe" >/dev/null 2>&1 || {
     err "Failed to rotate cassandra password (is PasswordAuthenticator active and the default password still in place?)"
     exit 1
   }
   printf '%s' "$new_pass" | kubectl -n "$NAMESPACE_SCYLLA" create secret generic "$SUPERUSER_SECRET" \
     --from-literal=username=cassandra --from-file=password=/dev/stdin 2>/dev/null || {
     err "Could not create Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET} (kubectl's error is not shown, it can hold the password)"
+    err "The password of cassandra was not changed: it is still the default one."
     exit 1
   }
+  # A failed ALTER ROLE can still have arrived (a lost connection), so ask which password works. The
+  # Secret goes only when it is sure that the role still has the default password.
+  if ! cqlsh_stdin cassandra "ALTER ROLE cassandra WITH PASSWORD = '${new_pass}';" 2>/dev/null &&
+     ! cqlsh_stdin "$new_pass" "$probe" >/dev/null 2>&1; then
+    err "Failed to rotate cassandra password (cqlsh's error is not shown, it can hold the password)"
+    if ! cqlsh_stdin cassandra "$probe" >/dev/null 2>&1; then
+      err "Scylla does not say which password cassandra has now: the one in Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET}, or still the default one."
+      err "  Re-run when Scylla answers. If that run cannot log in, the default one is still in place: delete the Secret and re-run."
+    elif kubectl -n "$NAMESPACE_SCYLLA" delete secret "$SUPERUSER_SECRET" >/dev/null 2>&1; then
+      err "The password of cassandra is still the default one, and the new Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET} is removed. Re-run to try again."
+    else
+      err "The password of cassandra is still the default one, but Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET} holds another one and could not be removed."
+      err "  Delete it by hand, then re-run."
+    fi
+    exit 1
+  fi
   info "✓ Superuser password rotated and stored in secret ${SUPERUSER_SECRET}"
 }
 
@@ -556,6 +581,10 @@ _provision_credentials() {
   if [[ ! "$app_id" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
     err "Invalid app-id: ${app_id}"
     err "App ID must be lowercase alphanumeric with hyphens (e.g., 'myapp')"
+    exit 1
+  fi
+  if [[ "$app_id" == cassandra ]]; then
+    err "Invalid app-id: cassandra is the superuser, an application cannot have that role"
     exit 1
   fi
 
@@ -587,7 +616,11 @@ _provision_credentials() {
     exit 1
   }
   # Refresh the password in case the role pre-existed
-  cql_private "ALTER ROLE ${app_username} WITH PASSWORD = '${app_password}';" || true
+  cql_private "ALTER ROLE ${app_username} WITH PASSWORD = '${app_password}';" || {
+    err "Failed to set the password of role '${app_username}'. Nothing was written: the secret file and the Secret are as they were."
+    err "  If the application cannot log in now (Scylla took the change, but its answer was lost), a re-run sets a new password."
+    exit 1
+  }
 
   # Explicit keyspace creation — do not rely on kafka-journal auto-create defaults.
   # Tablets are disabled: the 2025.1 tablets default drops LWT support, and the
@@ -617,6 +650,8 @@ _provision_credentials() {
   mkdir -p "$secrets_dir"
 
   info "Creating secret file: ${secret_file}"
+  local password_yaml
+  password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}"; exit 1; }
   cat > "$secret_file" <<YAML
 apiVersion: v1
 kind: Secret
@@ -629,10 +664,10 @@ stringData:
   CASSANDRA_CONTACT_POINTS: ${CONTACT_POINTS}
 
   # Cassandra role
-  CASSANDRA_USERNAME: ${app_username}
+  CASSANDRA_USERNAME: "${app_username}"
 
   # Cassandra password
-  CASSANDRA_PASSWORD: ${app_password}
+  CASSANDRA_PASSWORD: ${password_yaml}
 
   # Journal keyspace (pre-created, NetworkTopologyStrategy rf=${SCYLLA_RF})
   CASSANDRA_KEYSPACE: ${app_keyspace}
