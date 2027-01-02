@@ -136,6 +136,9 @@ ensure_nexus_reader() {
   [[ -n "$NEXUS_POD" ]] || { err "No Nexus pod in namespace $NAMESPACE_NEXUS; run nexus.sh first"; return 1; }
   NEXUS_ADMIN_PASSWORD=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-admin-credentials -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
   [[ -n "$NEXUS_ADMIN_PASSWORD" ]] || { err "Secret nexus-admin-credentials not found in $NAMESPACE_NEXUS"; return 1; }
+  provision::random_base64 NEXUS_READER_PASSWORD 30 || { err "No password for ${NEXUS_READER_USER}; nothing was changed in Nexus"; return 1; }
+  NEXUS_READER_PASSWORD=${NEXUS_READER_PASSWORD//[+\/=]/}
+  NEXUS_READER_PASSWORD=${NEXUS_READER_PASSWORD:0:32}
 
   local code role_json
   role_json=$(jq -cn --arg id "$NEXUS_READER_ROLE" \
@@ -150,7 +153,6 @@ ensure_nexus_reader() {
     info "✓ Nexus role ${NEXUS_READER_ROLE} created (read + browse)"
   fi
 
-  NEXUS_READER_PASSWORD=$(openssl rand -base64 30 | tr -d '\n/+=' | cut -c1-32)
   local exists
   code=$(nexus_api GET "/security/users?userId=${NEXUS_READER_USER}")
   [[ "$code" == "200" ]] || { err "Listing Nexus users failed (HTTP ${code})"; return 1; }
