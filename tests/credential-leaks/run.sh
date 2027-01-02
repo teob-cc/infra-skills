@@ -329,6 +329,19 @@ STUB_CURL_FAILS=18 both harbor-fails bash "$WORK/harbor.sh"
 each harbor-fails "says that it failed" out_has "Failed to create robot account (HTTP 000)"
 each harbor-fails "curl's message is shown" out_has "curl: (18) transfer closed"
 
+# The registry credential on the server node, while another run writes the same file through a fixed name.
+{ echo 'SKIP_NODE_AUTH=false NODE_SSH_HOST=192.0.2.10 NODE_SSH_USER=root HARBOR_HOST=harbor.fake.example.com NODE_PULL_USER="robot\$pull"'
+  echo 'ssh() { local c=${!#}; case $c in *systemctl*) ;; *"cat > "*) PATH=$REAL_PATH sh -c "${c//\/etc\/rancher\/k3s/$STUB_STATE/k3s}" ;; esac; }
+    mkdir "$STUB_STATE/k3s"; echo other >"$STUB_STATE/k3s/registries.yaml.tmp"'
+  fn "$T/k3s/harbor.sh" ensure_node_registry_auth; echo 'provision::without_xtrace ensure_node_registry_auth || :'; } | piece node-auth
+NODE_PULL_PASS=$ROBOT_PW both node-auth bash "$WORK/node-auth.sh"
+for t in node-auth node-auth-x; do
+  check "$t: the node gets the credential" test "$(yq -r '.configs."harbor.fake.example.com".auth.password' "$WORK/$t.state/k3s/registries.yaml")" = "$ROBOT_PW"
+  check "$t: only root can read it" test "$(ls -l "$WORK/$t.state/k3s/registries.yaml" | cut -c1-10)" = -rw-------
+  check "$t: the other run's file is not touched, and none is left" \
+    test "$(ls "$WORK/$t.state/k3s" | tr '\n' ' ')$(cat "$WORK/$t.state/k3s/registries.yaml.tmp")" = "registries.yaml registries.yaml.tmp other"
+done
+
 # The two values that a Hetzner script reads from a server: the kubeconfig, and the token that joins a worker.
 export STUB_KUBECONFIG=$'apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: default\nusers:\n- user:\n    client-key-data: LEAKkubeconfig\n' STUB_NODE_TOKEN='K10LEAKnode::server:x'
 mkdir -p "$WORK/root/tools/sops"; echo 'exit 0' >"$WORK/root/tools/sops/kubeconfig.sh"; chmod +x "$WORK/root/tools/sops/kubeconfig.sh"
@@ -343,6 +356,16 @@ for f in baremetal cloud; do
   check "kubeconfig-$f: the file has the key" has "$WORK/$f-env/kubeconfig.yaml" "client-key-data: LEAKkubeconfig"
   check "kubeconfig-$f: only the operator can read it" test "$(ls -l "$WORK/$f-env/kubeconfig.yaml" | cut -c1-10)" = -rw-------
   check "kubeconfig-$f-x: the trace comes back" traced "kubeconfig-$f-x" 'the trace is back'
+  # Merged into the operator's own file, through a file of this run, while another run has its own.
+  mkdir -p "$HOME/.kube"; echo old >"$HOME/.kube/config"; chmod 644 "$HOME/.kube/config"
+  echo 'echo LEAKother >"$HOME/.kube/config.tmp"' >"$WORK/other-merge.sh"
+  STUB_MEANWHILE="$WORK/other-merge.sh" run "kubeconfig-$f-merge" bash "$WORK/kubeconfig-$f.sh"
+  check "kubeconfig-$f-merge: ends well" rc_is "kubeconfig-$f-merge" 0
+  check "kubeconfig-$f-merge: the operator's file has the merged answer" has "$HOME/.kube/config" "https://192.0.2.10:6443"
+  check "kubeconfig-$f-merge: only the operator can read it" test "$(ls -l "$HOME/.kube/config" | cut -c1-10)" = -rw-------
+  check "kubeconfig-$f-merge: the other run's file is not touched" got "$HOME/.kube/config.tmp" $'LEAKother\n'
+  check "kubeconfig-$f-merge: no file of this run is left" test "$(ls -A "$HOME/.kube" | tr '\n' ' ')" = "config config.tmp "
+  rm -r "$HOME/.kube"
   STUB_SSH_FAILS=1 run "kubeconfig-$f-fails" bash -x "$WORK/kubeconfig-$f.sh"
   check "kubeconfig-$f-fails: the run stops" rc_is "kubeconfig-$f-fails" 1
   check "kubeconfig-$f-fails: says why" out_has "kubeconfig-$f-fails" "cannot be read or is empty"
@@ -705,7 +728,7 @@ check "grafana-values-x: the trace comes back" traced grafana-values-x 'the trac
 DIGITS=01234567890123456789012345678901
 { echo 'NAMESPACE_SCYLLA=scylla SCYLLA_POD=scylla-0 SUPERUSER_SECRET=scylla-superuser SCYLLA_CLUSTER_NAME=scylla SCYLLA_MEMBERS=1 SCYLLA_RF=1 SCYLLA_DC=dc1'
   echo 'CONTACT_POINTS=scylla-client.scylla:9042; require_cluster() { :; }'
-  fn "$T/k3s/scylla.sh" superuser_pass has_superuser_pass cqlsh_stdin cql cql_private ensure_superuser_secret provision_credentials; echo 'provision_credentials "$1"'; } | piece scylla-app
+  fn "$T/k3s/scylla.sh" superuser_pass has_superuser_pass cqlsh_stdin cql cql_private ensure_superuser_secret provision_credentials; echo 'echo $$ >"$STUB_STATE/pid"; provision_credentials "$1"'; } | piece scylla-app
 app_file="$FAKE/secrets.plain/app1-cassandra.secret.yaml"
 BEFORE=cql_secret
 both scylla-app bash "$WORK/scylla-app.sh" app1
@@ -716,7 +739,8 @@ check "scylla-digits: the Secret is written" state_got scylla-digits secrets/def
 check "scylla-digits: the file has a string" yaml_is "$app_file" .stringData.CASSANDRA_PASSWORD "$DIGITS"
 unset BEFORE
 { echo 'NAMESPACE_MYSQL=mysql MYSQL_CLUSTER_NAME=mysql-cluster; get_mysql_host() { echo mysql.fake; }; live_mysql_pod() { echo pod-0; }'
-  echo 'mysql_root() { cat >>"$STUB_STATE/mysql.sql"; [[ -z ${STUB_SQL_FAILS:-} ]]; }'; fn "$T/k3s/mysql.sh" provision_credentials; echo 'provision_credentials "$1"'; } | piece mysql-app
+  echo 'mysql_root() { local sql; sql=$(cat); printf "%s\n" "$sql" >>"$STUB_STATE/mysql.sql"; [[ $sql != *"ALTER USER"* || -z ${STUB_MEANWHILE:-} ]] || bash "$STUB_MEANWHILE"; [[ -z ${STUB_SQL_FAILS:-} ]]; }'
+  fn "$T/k3s/mysql.sh" provision_credentials; echo 'echo $$ >"$STUB_STATE/pid"; provision_credentials "$1"'; } | piece mysql-app
 mysql_root_secret() { secret mysql mysql-cluster-secrets root LEAKroot; }
 BEFORE=mysql_root_secret
 both mysql-app bash "$WORK/mysql-app.sh" app1
@@ -820,6 +844,7 @@ BEFORE=cql_break run cql-break bash "$WORK/cql.sh" "$statement"
 check "cql-break: refused" bash -c '[[ "$1" != 0 ]]' _ "$(cat "$WORK/cql-break.rc")"
 check "cql-break: cqlsh is not started" test ! -e "$WORK/cql-break.state/cql.statement"
 # The application's role.
+others() { find "$FAKE" -name '*.new' -o -name '.app1*'; }   # what a run has beside the secret file
 BEFORE=cql_secret
 rm -f "$app_file"
 STUB_CQL_REFUSES='ALTER ROLE app1*' run app-refused bash -x "$WORK/scylla-app.sh" app1
@@ -866,7 +891,7 @@ rm "$app_file"; : >"$WORK/mode-of-a-new-file"; run app-new bash "$WORK/scylla-ap
 check "app-new: the password is the last statement" state_got app-new cql.statement "ALTER ROLE app1 WITH PASSWORD = '$rotated';"$'\n'
 check "app-new: a new file has the usual mode" test "$(ls -l "$app_file" | cut -c1-10)" = "$(ls -l "$WORK/mode-of-a-new-file" | cut -c1-10)"
 for t in norole nokeyspace nogrant nopassword nons nofile badfile noapply; do check "app-$t: no secret in the output" no_secret "$WORK/app-$t.out"; done
-check "app: no other file is left" test -z "$(find "$FAKE" -name '*.new')"
+check "app: no other file is left" test -z "$(others)"
 BEFORE=cql_secret
 run app-cassandra bash "$WORK/scylla-app.sh" cassandra
 check "app-cassandra: refused" rc_is app-cassandra 1
@@ -905,8 +930,38 @@ check "db-noapply: the file keeps its mode" test -n "$(find "$db_file" -perm 640
 rm "$db_file"; : >"$WORK/mode-of-a-new-file"; run db-new bash "$WORK/mysql-app.sh" app1
 check "db-new: a new file has the usual mode" test "$(ls -l "$db_file" | cut -c1-10)" = "$(ls -l "$WORK/mode-of-a-new-file" | cut -c1-10)"
 for t in refused nons nofile badfile noapply; do check "db-$t: no secret in the output" no_secret "$WORK/db-$t.out"; done
-check "db: no other file is left" test -z "$(find "$FAKE" -name '*.new')"
+check "db: no other file is left" test -z "$(others)"
 unset BEFORE
+
+# Another run for the same application, while this one changes the password and again before it writes the Secret:
+# it replaces the secret file, and a file with a fixed name beside it. This run's file is its own, only the operator
+# can read it, and no *.yaml, `git add` or encrypt.sh (a plain `*`) picks it up.
+other_run() { # other_run <secret file>: writes the scripts of the other run
+  printf 'kind: Secret\nmetadata: {name: other, namespace: default}\nstringData: {password: LEAKother}\n' >"$WORK/other.yaml"
+  printf 'cp %q %q; cp %q %q\n' "$WORK/other.yaml" "$1" "$WORK/other.yaml" "$1.new" >"$WORK/other-before.sh"
+  { cat "$WORK/other-before.sh"; printf 'ls %q >"$STUB_STATE/seen"; ls -lA %q | grep " \\.app1" >"$STUB_STATE/own"\n' "$FAKE/secrets.plain" "$FAKE/secrets.plain"; } >"$WORK/other-run.sh"
+  printf 'kill -TERM "$(cat "$STUB_STATE/pid")"\n' >"$WORK/other-kill.sh"
+}
+for v in "app|scylla-app|$app_file|cql_secret|app1-cassandra/CASSANDRA_PASSWORD|$rotated" "db|mysql-app|$db_file|mysql_root_secret|app1-db/MYSQL_PASSWORD|$STUB_RAND"; do
+  IFS='|' read -r t p f before key want <<<"$v"
+  other_run "$f"; rm -f "$f" "$f.new"; files=$(ls "$FAKE/secrets.plain")
+  BEFORE=$before STUB_MEANWHILE="$WORK/other-run.sh" run "$t-other" bash "$WORK/$p.sh" app1
+  check "$t-other: ends well" rc_is "$t-other" 0
+  check "$t-other: the secret file has this run's password" yaml_is "$f" ".stringData.${key#*/}" "$want"
+  check "$t-other: the Secret too" state_got "$t-other" "secrets/default/$key" "$want"
+  check "$t-other: the other run's file is not touched" cmp "$f.new" "$WORK/other.yaml"
+  check "$t-other: a file of its own, which only the operator can read" test "$(cut -c1-10 "$WORK/$t-other.state/own")" = -rw-------
+  rm -f "$f" "$f.new"
+  check "$t-other: that file is hidden from a * and from *.yaml" \
+    test "$(sort "$WORK/$t-other.state/seen")" = "$( { echo "$files"; echo "${f##*/}"; echo "${f##*/}.new"; } | sort)"
+  BEFORE=$before STUB_BEFORE_APPLY="$WORK/other-before.sh" run "$t-replaced" bash "$WORK/$p.sh" app1
+  check "$t-replaced: ends well" rc_is "$t-replaced" 0
+  check "$t-replaced: the Secret has this run's password" state_got "$t-replaced" "secrets/default/$key" "$want"
+  rm -f "$f" "$f.new"
+  BEFORE=$before STUB_MEANWHILE="$WORK/other-kill.sh" run "$t-killed" bash -c 'bash "$1" app1; exit $?' _ "$WORK/$p.sh"
+  check "$t-killed: the run ends with the signal" rc_is "$t-killed" 143
+  check "$t-killed: no file is left" test -z "$(others)$(ls "$f" 2>/dev/null)"
+done
 
 # No usable answer of `openssl rand`, empty or cut off: the run stops before it changes anything.
 { echo 'NAMESPACE_MYSQL=mysql MYSQL_CLUSTER_NAME=mysql-cluster'

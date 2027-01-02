@@ -622,7 +622,8 @@ _provision_credentials() {
   ensure_superuser_secret
 
   # The secret file is written first, under another name: a disk that is full or a folder that cannot be
-  # written must not be found out after the old password stopped working.
+  # written must not be found out after the old password stopped working. The name is this run's own (two
+  # runs can work on one application) and no *.yaml; the file is removed however the run ends.
   local secrets_dir="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
   # Outside the default namespace the file name carries the namespace: the same app id may
   # have credentials in several scopes' Scyllas.
@@ -631,13 +632,15 @@ _provision_credentials() {
     secret_base="${app_id}-cassandra-${NAMESPACE_SCYLLA}"
   fi
   local secret_file="${secrets_dir}/${secret_base}.secret.yaml"
-  local new_file="${secret_file}.new"
+  local new_file
   local unchanged="nothing was changed for role '${app_username}' in Scylla"
   mkdir -p "$secrets_dir" || { err "Could not create ${secrets_dir}; ${unchanged}"; exit 1; }
   local password_yaml
   password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}; ${unchanged}"; exit 1; }
   [[ ! -e "$secret_file" || ( -f "$secret_file" && -w "$secret_file" ) ]] || { err "Cannot write ${secret_file}; ${unchanged}"; exit 1; }
-  (umask 077; cat > "$new_file") <<YAML || { err "Could not write ${new_file}; ${unchanged}"; rm -f "$new_file"; exit 1; }
+  new_file=$(mktemp "${secrets_dir}/.${secret_base}.XXXXXX") || { err "Could not write in ${secrets_dir}; ${unchanged}"; exit 1; }
+  provision::_guard_add "$new_file"
+  cat > "$new_file" <<YAML || { err "Could not write ${new_file}; ${unchanged}"; exit 1; }
 apiVersion: v1
 kind: Secret
 metadata:
@@ -659,14 +662,13 @@ stringData:
 YAML
 
   kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace" || {
-    err "No namespace ${app_namespace}; ${unchanged}"; rm -f "$new_file"; exit 1; }
+    err "No namespace ${app_namespace}; ${unchanged}"; exit 1; }
 
   # The role, the keyspace and the grant first, the password of a role that exists last: when one of them
   # fails, the password that the application uses is still the old one.
   info "Creating role '${app_username}' and keyspace '${app_keyspace}'..."
   local kept="The password of a role that existed is as it was, and so are the secret file and the Secret."
   cql_private "CREATE ROLE IF NOT EXISTS ${app_username} WITH PASSWORD = '${app_password}' AND LOGIN = true;" || {
-    rm -f "$new_file"
     err "Failed to create role '${app_username}'. ${kept}"
     exit 1
   }
@@ -677,17 +679,14 @@ YAML
   # Replication per datacenter by name (SCYLLA_RF). An existing keyspace keeps its replication:
   # IF NOT EXISTS changes nothing (raising it needs ALTER KEYSPACE and a repair).
   cql "CREATE KEYSPACE IF NOT EXISTS ${app_keyspace} WITH replication = {'class': 'NetworkTopologyStrategy', '${SCYLLA_DC}': ${SCYLLA_RF}} AND TABLETS = {'enabled': false};" || {
-    rm -f "$new_file"
     err "Failed to create keyspace '${app_keyspace}'. ${kept}"
     exit 1
   }
   cql "GRANT ALL PERMISSIONS ON KEYSPACE ${app_keyspace} TO ${app_username};" || {
-    rm -f "$new_file"
     err "Failed to grant permissions on '${app_keyspace}' to '${app_username}'. ${kept}"
     exit 1
   }
   cql_private "ALTER ROLE ${app_username} WITH PASSWORD = '${app_password}';" || {
-    rm -f "$new_file"
     err "Failed to set the password of role '${app_username}'. Nothing was written: the secret file and the Secret are as they were."
     err "  If the application cannot log in now (Scylla took the change, but its answer was lost), a re-run sets a new password."
     exit 1
@@ -698,16 +697,17 @@ YAML
   # From here on the old password is gone, so a failure says so.
   local gone="Scylla has the new password of '${app_username}' already: the old one no longer works. A re-run sets a new one."
   # Copied, not moved: the file keeps the mode it has.
-  cat "$new_file" > "$secret_file" || { err "Could not write ${secret_file}"; err "  ${gone}"; rm -f "$new_file"; exit 1; }
-  rm -f "$new_file"
+  cat "$new_file" > "$secret_file" || { err "Could not write ${secret_file}"; err "  ${gone}"; exit 1; }
   info "✓ Secret file created: ${secret_file}"
 
   info "Applying secret to Kubernetes..."
-  kubectl apply -f "$secret_file" 2>/dev/null || {
+  # What this run wrote, not the secret file: another run may have replaced that by now.
+  kubectl apply -f - <"$new_file" 2>/dev/null || {
     err "Failed to apply secret ${app_namespace}/${app_id}-cassandra to Kubernetes (kubectl's error is not shown, it can hold the password)"
     err "  ${gone}"
     exit 1
   }
+  provision::_guard_drop "$new_file"
   info "✓ Secret applied to namespace: ${app_namespace}"
 
   echo ""

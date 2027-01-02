@@ -3176,12 +3176,19 @@ function fetch_kubeconfig(){
   "${REPO_ROOT}/tools/sops/kubeconfig.sh" save "${ENV_NAME}" \
     || warn "Could not save an encrypted copy; run: tools/sops/kubeconfig.sh save ${ENV_NAME}"
   # Try to merge into ~/.kube/config if kubectl is available locally
-  local kube_home="${HOME}/.kube"
+  local kube_home="${HOME}/.kube" merged=""
   mkdir -p "${kube_home}"
   if command -v kubectl >/dev/null 2>&1; then
     if [[ -f "${kube_home}/config" ]]; then
       # Prefer the freshly fetched kubeconfig to override any stale entries with the same names
-      KUBECONFIG="${out_dir}/kubeconfig.yaml:${kube_home}/config" kubectl config view --flatten >"${kube_home}/config.tmp" 2>/dev/null && mv "${kube_home}/config.tmp" "${kube_home}/config" && ok "Merged ${env_name} context into ${kube_home}/config (new takes precedence)" || warn "Failed to merge kubeconfig into ${kube_home}/config"
+      # The name is this run's own, and only the operator can read it: it holds the key of every cluster.
+      if merged=$(mktemp "${kube_home}/.config.XXXXXX") && provision::_guard_add "$merged" &&
+          KUBECONFIG="${out_dir}/kubeconfig.yaml:${kube_home}/config" kubectl config view --flatten >"$merged" 2>/dev/null && mv "$merged" "${kube_home}/config"; then
+        ok "Merged ${env_name} context into ${kube_home}/config (new takes precedence)"
+      else
+        warn "Failed to merge kubeconfig into ${kube_home}/config"
+      fi
+      provision::_guard_drop "$merged"
     else
       cp "${out_dir}/kubeconfig.yaml" "${kube_home}/config"
       ok "Created ${kube_home}/config with ${env_name} context"

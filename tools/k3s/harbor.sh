@@ -1130,7 +1130,7 @@ ensure_node_registry_auth() {
       desired=$(H="$HARBOR_HOST" U="$NODE_PULL_USER" P="$NODE_PULL_PASS" \
         yq eval -n '.configs[strenv(H)].auth = {"username": strenv(U), "password": strenv(P)}')
     fi
-    printf '%s\n' "$desired" | node_ssh "$sudo sh -c 'umask 077; mkdir -p /etc/rancher/k3s && cat > $f.tmp && mv $f.tmp $f'" \
+    printf '%s\n' "$desired" | node_ssh "$sudo sh -c 'umask 077; mkdir -p /etc/rancher/k3s && t=\$(mktemp $f.XXXXXX) && { cat > \$t && mv \$t $f || { rm -f \$t; exit 1; }; }'" \
       || { err "Could not write ${f} on ${target}"; return 1; }
     info "✓ Wrote the ${HARBOR_HOST} credential to ${f} on ${NODE_SSH_HOST}"
     restart=true

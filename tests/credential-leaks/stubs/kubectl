@@ -4,7 +4,8 @@
 # removes them, `patch secret` changes one. As the API server does, `apply` refuses a value that is not a string. STUB_APPLY_FAILS,
 # STUB_CREATE_FAILS and STUB_DELETE_FAILS make these fail, with the Secret in the error; STUB_NS_FAILS is a namespace that cannot be made. `exec` of curl and cqlsh goes to their
 # stand-ins and of `sh -c` to a real sh (in a container: the arguments there are logged as well); of another
-# command its stdin is kept in STUB_STATE/exec.stdin and STUB_EXEC_OUT is printed.
+# command its stdin is kept in STUB_STATE/exec.stdin and STUB_EXEC_OUT is printed. STUB_BEFORE_APPLY is a script
+# that runs before `apply` reads its file.
 printf 'kubectl %s\n' "$*" >>"${STUB_LOG:?}"
 STUBS_PATH=$PATH PATH=$REAL_PATH
 line=" $* " ns=default kc=""
@@ -34,7 +35,8 @@ store() { # a Secret document, JSON on stdin
 }
 case "$1 $2" in
   "config current-context") echo stub-fake ;;
-  "config view") echo "https://192.0.2.10:6443${kc:+/${kc##*/}}" ;;   # every kubeconfig is of another cluster
+  "config view") [[ -z ${STUB_MEANWHILE:-} ]] || bash "$STUB_MEANWHILE"
+    echo "https://192.0.2.10:6443${kc:+/${kc##*/}}" ;;   # every kubeconfig is of another cluster
   "get secret")
     dir="$STUB_STATE/secrets/$ns/$3"
     if [[ $line == *" -o json "* && -d $dir ]]; then
@@ -70,6 +72,7 @@ case "$1 $2" in
     [[ -z ${STUB_DELETE_FAILS:-} ]] || { echo "Error from server (Forbidden)" >&2; exit 1; }
     rm -r "$STUB_STATE/secrets/$ns/$3" ;;
   "apply --dry-run=client"|"apply -f")
+    [[ -z ${STUB_BEFORE_APPLY:-} ]] || bash "$STUB_BEFORE_APPLY"
     [[ -z ${STUB_APPLY_WARNS:-} ]] || echo "Warning: $STUB_APPLY_WARNS" >&2
     [[ $2 == -f ]] || { echo "secret/x configured (dry run)"; exit; }
     if [[ -d $3 ]]; then cat "$3"/* >/dev/null; echo "secret configured"; exit; fi

@@ -618,16 +618,19 @@ provision_credentials() {
   fi
 
   # The secret file is written first, under another name: a disk that is full or a folder that cannot be
-  # written must not be found out after the old password stopped working.
+  # written must not be found out after the old password stopped working. The name is this run's own (two
+  # runs can work on one application) and no *.yaml; the file is removed however the run ends.
   local secrets_dir="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
   local secret_file="${secrets_dir}/${app_id}-db.secret.yaml"
-  local new_file="${secret_file}.new"
+  local new_file
 
   mkdir -p "$secrets_dir" || { err "Could not create ${secrets_dir}; nothing was changed in MySQL"; exit 1; }
   local password_yaml
   password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}; nothing was changed in MySQL"; exit 1; }
   [[ ! -e "$secret_file" || ( -f "$secret_file" && -w "$secret_file" ) ]] || { err "Cannot write ${secret_file}; nothing was changed in MySQL"; exit 1; }
-  (umask 077; cat > "$new_file") <<YAML || { err "Could not write ${new_file}; nothing was changed in MySQL"; rm -f "$new_file"; exit 1; }
+  new_file=$(mktemp "${secrets_dir}/.${app_id}-db.XXXXXX") || { err "Could not write in ${secrets_dir}; nothing was changed in MySQL"; exit 1; }
+  provision::_guard_add "$new_file"
+  cat > "$new_file" <<YAML || { err "Could not write ${new_file}; nothing was changed in MySQL"; exit 1; }
 apiVersion: v1
 kind: Secret
 metadata:
@@ -652,14 +655,13 @@ stringData:
 YAML
 
   kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace" || {
-    err "No namespace ${app_namespace}; nothing was changed in MySQL"; rm -f "$new_file"; exit 1; }
+    err "No namespace ${app_namespace}; nothing was changed in MySQL"; exit 1; }
 
   # Create database and user
   info "Creating database '${app_database}' and user '${app_username}'..."
 
   # Create database if not exists
   printf '%s\n' "CREATE DATABASE IF NOT EXISTS \`${app_database}\`;" | mysql_root "$mysql_pod" || {
-    rm -f "$new_file"
     err "Failed to create database"
     exit 1
   }
@@ -670,7 +672,6 @@ YAML
   # The new password is in the SQL, so the SQL goes in on stdin and mysql's error, which can quote it,
   # is hidden.
   printf '%s\n' "CREATE USER IF NOT EXISTS '${app_username}'@'%' IDENTIFIED BY '${first_password}'; GRANT ALL PRIVILEGES ON \`${app_database}\`.* TO '${app_username}'@'%'; FLUSH PRIVILEGES; ALTER USER '${app_username}'@'%' IDENTIFIED BY '${app_password}';" | mysql_root "$mysql_pod" 2>/dev/null || {
-    rm -f "$new_file"
     err "Failed to create the database user, to grant its privileges or to set its password (mysql's error is not shown, it can quote the password)"
     err "  If the application cannot log in now (MySQL took the change, but its answer was lost), a re-run sets a new password."
     exit 1
@@ -681,18 +682,19 @@ YAML
   # From here on the old password is gone, so a failure says so.
   local gone="MySQL has the new password of '${app_username}' already: the old one no longer works. A re-run sets a new one."
   # Copied, not moved: the file keeps the mode it has.
-  cat "$new_file" > "$secret_file" || { err "Could not write ${secret_file}"; err "  ${gone}"; rm -f "$new_file"; exit 1; }
-  rm -f "$new_file"
+  cat "$new_file" > "$secret_file" || { err "Could not write ${secret_file}"; err "  ${gone}"; exit 1; }
   info "Secret file created: ${secret_file}"
 
   # Apply to kubectl
   info "Applying secret to Kubernetes..."
+  # What this run wrote, not the secret file: another run may have replaced that by now.
   # kubectl's error can hold the password: a refused update prints the patch.
-  kubectl apply -f "$secret_file" 2>/dev/null || {
+  kubectl apply -f - <"$new_file" 2>/dev/null || {
     err "Failed to apply secret ${app_namespace}/${app_id}-db to Kubernetes (kubectl's error is not shown, it can hold the password)"
     err "  ${gone}"
     exit 1
   }
+  provision::_guard_drop "$new_file"
 
   provision::xtrace_restore
 
