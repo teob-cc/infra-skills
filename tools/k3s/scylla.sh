@@ -240,15 +240,49 @@ superuser_pass() {
     -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true
 }
 
+has_superuser_pass() { provision::without_xtrace _has_superuser_pass; }
+_has_superuser_pass() { [[ -n "$(superuser_pass)" ]]; }
+
+# One CQL statement with cqlsh as the cassandra user inside the scylla container. The password (first
+# line) and the statement (the rest) go in on stdin; the container keeps them in files that only its
+# user can read, and removes them also on failure. So neither is in an argument, here or there.
+# Usage: cqlsh_stdin PASSWORD STATEMENT   (with xtrace off)
+# Returns cqlsh's code (1: no connection or login, 2: statement refused), 3 without a place for the files.
+cqlsh_stdin() {
+  # shellcheck disable=SC2016  # expands in the container
+  local script='umask 077
+d=$(mktemp -d 2>/dev/null) || d=$(mktemp -d -p /dev/shm) || exit 3
+trap "rm -rf \"$d\"" EXIT
+trap "exit 1" HUP INT TERM
+IFS= read -r p
+printf "[plain_text_auth]\nusername = cassandra\npassword = %s\n" "$p" >"$d/credentials" || exit 3
+cat >"$d/statement" || exit 3
+cqlsh -u cassandra --credentials "$d/credentials" -f "$d/statement"
+exit $?'
+  case "$1" in
+    *$'\n'*|[[:space:]]*|*[[:space:]]) err "The cassandra password has a line break, or a blank at an end: cqlsh cannot read it from a file"; return 1 ;;
+  esac
+  printf '%s\n%s\n' "$1" "$2" | kubectl -n "$NAMESPACE_SCYLLA" exec -i "$SCYLLA_POD" -c scylla -- sh -c "$script"
+}
+
 # cqlsh as the cassandra superuser inside the scylla container
-cql() {
+cql() { provision::without_xtrace _cql "$1"; }
+_cql() {
   local pass
   pass=$(superuser_pass)
   if [[ -z "$pass" ]]; then
     pass="cassandra"
   fi
-  kubectl -n "$NAMESPACE_SCYLLA" exec "$SCYLLA_POD" -c scylla -- \
-    cqlsh -u cassandra -p "$pass" -e "$1"
+  cqlsh_stdin "$pass" "$1"
+}
+
+# The same for a statement that holds a password: cqlsh's error can quote the statement
+# Usage: cql_private STATEMENT   (with xtrace off)
+cql_private() {
+  local rc=0
+  _cql "$1" 2>/dev/null || rc=$?
+  (( rc == 0 )) || err "cqlsh failed with code ${rc} (1: no connection or login, 2: statement refused; its error is not shown, it can hold the password)"
+  return "$rc"
 }
 
 # ============================================================================
@@ -365,7 +399,7 @@ Run one of:
 Useful one-liners:
   kubectl -n ${NAMESPACE_SCYLLA} get scyllacluster ${SCYLLA_CLUSTER_NAME} -o yaml | sed -n '/^status:/,\$p'
   kubectl -n ${NAMESPACE_SCYLLA} get pods -o wide
-  kubectl -n ${NAMESPACE_SCYLLA} exec ${SCYLLA_POD} -c scylla -- cqlsh -u cassandra -p '<pass>' -e 'DESCRIBE KEYSPACES'
+  kubectl -n ${NAMESPACE_SCYLLA} exec -it ${SCYLLA_POD} -c scylla -- cqlsh -u cassandra   # asks for the password
   Metrics endpoint:
     kubectl -n ${NAMESPACE_SCYLLA} exec ${SCYLLA_POD} -c scylla -- curl -s localhost:9180/metrics | head
 EOF
@@ -490,7 +524,8 @@ fi
 # ============================================================================
 # Provision Credentials Mode
 # ============================================================================
-ensure_superuser_secret() {
+ensure_superuser_secret() { provision::without_xtrace _ensure_superuser_secret; }
+_ensure_superuser_secret() {
   # Rotate the default cassandra/cassandra superuser password into a secret. Only when the API server
   # says that there is none: a failed read must not change the password that the Secret holds.
   local live
@@ -501,18 +536,20 @@ ensure_superuser_secret() {
   info "Rotating default cassandra superuser password..."
   local new_pass
   new_pass=$(openssl rand -base64 24 | tr -d '\n' | tr '/+' '_-')
-  kubectl -n "$NAMESPACE_SCYLLA" exec "$SCYLLA_POD" -c scylla -- \
-    cqlsh -u cassandra -p cassandra -e "ALTER ROLE cassandra WITH PASSWORD = '${new_pass}';" || {
+  cqlsh_stdin cassandra "ALTER ROLE cassandra WITH PASSWORD = '${new_pass}';" 2>/dev/null || {
     err "Failed to rotate cassandra password (is PasswordAuthenticator active and the default password still in place?)"
     exit 1
   }
-  kubectl -n "$NAMESPACE_SCYLLA" create secret generic "$SUPERUSER_SECRET" \
-    --from-literal=username=cassandra \
-    --from-literal=password="$new_pass"
+  printf '%s' "$new_pass" | kubectl -n "$NAMESPACE_SCYLLA" create secret generic "$SUPERUSER_SECRET" \
+    --from-literal=username=cassandra --from-file=password=/dev/stdin 2>/dev/null || {
+    err "Could not create Secret ${NAMESPACE_SCYLLA}/${SUPERUSER_SECRET} (kubectl's error is not shown, it can hold the password)"
+    exit 1
+  }
   info "✓ Superuser password rotated and stored in secret ${SUPERUSER_SECRET}"
 }
 
-provision_credentials() {
+provision_credentials() { provision::without_xtrace _provision_credentials "$@"; }
+_provision_credentials() {
   local app_id="$1"
   local app_namespace="${APP_NAMESPACE:-default}"
 
@@ -545,12 +582,12 @@ provision_credentials() {
   app_password=$(openssl rand -base64 24 | tr -d '\n' | tr '/+' '_-')
 
   info "Creating role '${app_username}' and keyspace '${app_keyspace}'..."
-  cql "CREATE ROLE IF NOT EXISTS ${app_username} WITH PASSWORD = '${app_password}' AND LOGIN = true;" || {
+  cql_private "CREATE ROLE IF NOT EXISTS ${app_username} WITH PASSWORD = '${app_password}' AND LOGIN = true;" || {
     err "Failed to create role"
     exit 1
   }
   # Refresh the password in case the role pre-existed
-  cql "ALTER ROLE ${app_username} WITH PASSWORD = '${app_password}';" || true
+  cql_private "ALTER ROLE ${app_username} WITH PASSWORD = '${app_password}';" || true
 
   # Explicit keyspace creation — do not rely on kafka-journal auto-create defaults.
   # Tablets are disabled: the 2025.1 tablets default drops LWT support, and the
@@ -606,8 +643,8 @@ YAML
   kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace"
 
   info "Applying secret to Kubernetes..."
-  kubectl apply -f "$secret_file" || {
-    err "Failed to apply secret to Kubernetes"
+  kubectl apply -f "$secret_file" 2>/dev/null || {
+    err "Failed to apply secret ${app_namespace}/${app_id}-cassandra to Kubernetes (kubectl's error is not shown, it can hold the password)"
     exit 1
   }
   info "✓ Secret applied to namespace: ${app_namespace}"
@@ -936,9 +973,7 @@ deploy_cassandra_web() {
 
   # Connects with the cassandra superuser (like pgweb) so all keyspaces are visible.
   # The secret exists once --provision-credentials has rotated the default password.
-  local pass
-  pass=$(superuser_pass)
-  if [[ -z "$pass" ]]; then
+  if ! has_superuser_pass; then
     warn "Superuser secret ${SUPERUSER_SECRET} not found - run --provision-credentials once first; skipping cassandra-web"
     return 0
   fi

@@ -44,6 +44,8 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=tests/no-network.sh
+source "$REPO/tests/no-network.sh"
 KAFKA_SCRIPT="${SD_KAFKA_SCRIPT:-$REPO/tools/k3s/kafka.sh}"
 SCYLLA_SCRIPT="${SD_SCYLLA_SCRIPT:-$REPO/tools/k3s/scylla.sh}"
 for t in jq yq openssl shasum; do command -v "$t" >/dev/null 2>&1 || { echo "Missing: $t" >&2; exit 1; }; done
@@ -283,6 +285,11 @@ run scylla-scope-creds "$SCYLLA_SCRIPT" NAMESPACE_SCYLLA=scope-a SCYLLA_SCOPE=a 
 check "scylla credentials: ran" rc_is scylla-scope-creds 0
 check "scylla credentials: keyspace with {'dc1': 3}" \
   called scylla-scope-creds "CREATE KEYSPACE IF NOT EXISTS app_journal WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3} AND TABLETS = {'enabled': false};"
+check "scylla credentials: the superuser password is in no argument, and cqlsh gets it on stdin" \
+  bash -c '! grep -v "^stdin: " "$1" | grep -qF stub-password && grep -qxF "stdin: stub-password" "$1"' _ "$WORK/scylla-scope-creds.calls"
+check "scylla credentials: nor is the application's new password" \
+  bash -c 'p=$(yq -r .stringData.CASSANDRA_PASSWORD "$2/fake/secrets.plain/app-cassandra-scope-a.secret.yaml") && [[ ${#p} -ge 20 ]] && ! grep -v "^stdin: " "$1" | grep -qF -e "$p" && grep "^stdin: " "$1" | grep -qF -e "PASSWORD = '"'"'$p'"'"'"' _ \
+  "$WORK/scylla-scope-creds.calls" "$WORK/envs-scylla-scope-creds"
 check "scylla credentials: secret file app-cassandra-scope-a.secret.yaml, Secret in scope-a" \
   bash -c 'f="$1/fake/secrets.plain/app-cassandra-scope-a.secret.yaml"; test -f "$f" && [[ "$(yq -r .metadata.namespace "$f")" == scope-a ]]' _ "$WORK/envs-scylla-scope-creds"
 run scylla-creds "$SCYLLA_SCRIPT" -- --provision-credentials app

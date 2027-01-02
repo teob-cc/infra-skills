@@ -299,7 +299,8 @@ secret_field() {
   kubectl -n "$1" get secret "$2" -o json 2>/dev/null | jq -r --arg k "$3" '.data[$k] // empty' | base64 -d 2>/dev/null || true
 }
 
-superuser_creds() {
+superuser_creds() { provision::without_xtrace _superuser_creds; }
+_superuser_creds() {
   SUPERUSER_PASS="$(secret_field "$NAMESPACE_KAFKA" "$SUPERUSER_SECRET" password)"
   [[ -n "$SUPERUSER_PASS" ]]
 }
@@ -308,7 +309,8 @@ superuser_creds() {
 # on stdin (--command-config /dev/stdin), so the password never lands in a file or argv.
 # The container's KAFKA_HEAP_OPTS is the broker's heap (-Xms=-Xmx); a CLI JVM started with
 # it inside the broker's memory limit could get the broker OOM-killed, hence 256m.
-kafka_admin() {
+kafka_admin() { provision::without_xtrace _kafka_admin "$@"; }
+_kafka_admin() {
   local tool="$1"; shift
   superuser_creds || { err "Superuser secret ${SUPERUSER_SECRET} not found in ${NAMESPACE_KAFKA}"; exit 1; }
   printf '%s\n' \
@@ -380,7 +382,8 @@ require_broker() {
 # ============================================================================
 # Show Credentials Mode
 # ============================================================================
-show_credentials() {
+show_credentials() { provision::without_xtrace _show_credentials "$@"; }
+_show_credentials() {
   local app_id="${1:-}"
 
   if [[ -n "$app_id" ]]; then
@@ -534,7 +537,9 @@ fi
 #   secrets.plain/<app>-kafka-<namespace>.secret.yaml and kafka-users/<namespace>/<app>.yaml.
 # The KafkaUser is kept out of secrets.plain on purpose: tools/sops/apply.sh runs before
 # this script and would fail on a kind whose CRD is not installed yet.
-provision_credentials() {
+# Without xtrace: it prints the password.
+provision_credentials() { provision::without_xtrace _provision_credentials "$@"; }
+_provision_credentials() {
   local app_id="$1"
   local app_namespace="${APP_NAMESPACE:-default}"
   # Topics, groups and transactional ids the app may use start with this prefix. The
@@ -673,7 +678,10 @@ YAML
   kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace"
 
   info "Applying secrets and KafkaUser..."
-  kubectl apply -f "$secret_file" || { err "Failed to apply ${secret_file}"; exit 1; }
+  kubectl apply -f "$secret_file" 2>/dev/null || {
+    err "Failed to apply ${secret_file} (kubectl's error is not shown, it can hold the password)"
+    exit 1
+  }
   kubectl apply -f "$user_file" || { err "Failed to apply ${user_file}"; exit 1; }
 
   info "Waiting for KafkaUser ${app_id} to be Ready..."
