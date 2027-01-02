@@ -823,7 +823,7 @@ check "db-nofile: nothing is changed in MySQL" test ! -e "$WORK/db-nofile.state/
 check "db-nofile: says so" out_has db-nofile "nothing was changed in MySQL"
 mv "$db_file" "$WORK/db.kept"; mkdir "$db_file"   # the file itself cannot be written
 run db-badfile bash -x "$WORK/mysql-app.sh" app1
-rmdir "$db_file"; mv "$WORK/db.kept" "$db_file"
+rm -r "$db_file"; mv "$WORK/db.kept" "$db_file"
 check "db-badfile: the run fails" rc_is db-badfile 1
 check "db-badfile: nothing is changed in MySQL" test ! -e "$WORK/db-badfile.state/mysql.sql"
 chmod 640 "$db_file"
