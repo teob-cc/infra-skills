@@ -28,6 +28,8 @@ export LC_ALL=C # bash 3.2 fills in the placeholders twelve times slower with a 
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=tests/no-network.sh
+source "$REPO/tests/no-network.sh"
 for tool in jq yq ssh-keygen; do command -v "$tool" >/dev/null 2>&1 || { echo "Missing: $tool" >&2; exit 1; }; done
 WORK="$(mktemp -d -t host-hardening-test-XXXX)"
 mkdir -p "$WORK/home"
@@ -1703,9 +1705,11 @@ case "$*" in *" admin@192.0.2.20 "*node-token) echo token; exit ;; esac # the ma
 case "$*" in *ConnectTimeout=5*|*PreferredAuthentications*) ;; *" admin@"*" true") interrupt ssh ;; esac
 ssh "$@"
 PROGRAM
-cat > "$OUT/bin/xargs" <<'PROGRAM'
+# The reading of a credential file ends in provision::trim, which is this awk program. Every other awk is the real one.
+cat > "$OUT/bin/awk" <<'PROGRAM'
 #!/bin/bash
-source "$OUT/interrupt.sh"; interrupt xargs; cat
+[[ "$*" != *'$1 = $1; print'* ]] || { source "$OUT/interrupt.sh"; interrupt trim; }
+exec "$OUT/tools/awk" "$@"
 PROGRAM
 cat > "$OUT/bin/curl" <<'PROGRAM'
 #!/bin/bash
@@ -1735,7 +1739,7 @@ SHIPPED
       "(tailscale::(api|read_api_token|validate_api_key|get_tailnet|create_authkey|server_authkey)(__impl)?|info|ok|warn|err|dbg|with_deadline)"
   } > "$OUT/$f.sh"
 done
-check "the shipped functions are cut out (sanity)" bash -c 'for f in "$1" "$2"; do bash -n "$f" && grep -q "xargs)$" "$f" && grep -q "curl -sS" "$f" || exit 1; done
+check "the shipped functions are cut out (sanity)" bash -c 'for f in "$1" "$2"; do bash -n "$f" && grep -q "provision::trim)$" "$f" && grep -q "curl -sS" "$f" || exit 1; done
   grep -q "^function with_deadline" "$1" && grep -q "perl -e .alarm shift" "$1" && ! PATH="$3/bin:$3/tools" command -v timeout gtimeout' _ "$OUT/bm.sh" "$OUT/cloud.sh" "$OUT"
 redirected() { # <bm|cloud> <worker mode>
   local TS=100.64.0.1 NEW=100.64.0.2 PUBLIC=192.0.2.10 run=rerun what="cloud" off="[warn] NOT FINISHED: the firewall (UFW) of fake.example.com is OFF."
@@ -1767,13 +1771,13 @@ redirected() { # <bm|cloud> <worker mode>
     done
     # Every reading of the API token after the postinstall. A worker reads it once more, for the address of its master.
     for n in 1 2 3 4 5; do
-      outside "$n xargs" "$silent"; called SIGNAL || break
+      outside "$n trim" "$silent"; called SIGNAL || break
       check "$what while it reads the API token, time $n after the postinstall, the firewall is ${silent:-off}: exit status 130, the notice once" \
         [ "$(ended "$silent" && echo yes)" = yes ]
     done
     check "$what while it reads the API token: there are $reads such times (sanity)" [ "$((n - 1))" = "$reads" ]
   done
-  outside "1 xargs" "" perl file
+  outside "1 trim" "" perl file
   check "$what while it reads the API token, stderr goes to a file: the notice is in the file, once" \
     [ "$([[ "$out" != *"NOT FINISHED"* ]] && out="$(cat "$g/stderr")" && ended && echo yes)" = yes ]
 }
