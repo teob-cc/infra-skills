@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Stand-in for ssh: arguments to STUB_LOG, the last script or value on stdin to STUB_STATE/ssh.stdin.
+# A `tailscale up` runs here, with a sudo that writes its arguments to STUB_STATE/sudo, one per line.
+printf 'ssh %s\n' "$*" >>"${STUB_LOG:?}"
+PATH=$REAL_PATH
+case "$*" in
+  *"tailscale up"*) sh -c 'sudo() { printf "%s\n" "$@" >"$STUB_STATE/sudo"; }; '"${!#}" ;;
+  *"bash -s"*) cat >"$STUB_STATE/ssh.stdin" ;;
+  *".runner && echo yes"*) echo no ;;
+  *"tailscale ip"*) echo 100.64.0.1 ;;
+esac
+exit 0

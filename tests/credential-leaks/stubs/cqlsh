@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Stand-in for cqlsh in a container: arguments to STUB_LOG; the password and the statement it gets, by file
+# (--credentials, -f) or by argument (-p, -e), to STUB_STATE/cql.password and cql.statement.
+printf 'cqlsh %s\n' "$*" >>"${STUB_LOG:?}"
+PATH=$REAL_PATH
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --credentials)
+      [[ $(ls -l "$2") == -rw-------* ]] || { echo "the credentials file is readable by others" >&2; exit 1; }
+      sed -n 's/^password = //p' "$2" >"$STUB_STATE/cql.password"; echo "$2" >"$STUB_STATE/cql.file"; shift 2 ;;
+    -p) printf '%s\n' "$2" >"$STUB_STATE/cql.password"; shift 2 ;;
+    -f) cat "$2" >"$STUB_STATE/cql.statement"; shift 2 ;;
+    -e) printf '%s\n' "$2" >"$STUB_STATE/cql.statement"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -z ${STUB_CQL_FAILS:-} ]] || { echo "SyntaxException: $(cat "$STUB_STATE/cql.statement")" >&2; exit "$STUB_CQL_FAILS"; }
+exit 0

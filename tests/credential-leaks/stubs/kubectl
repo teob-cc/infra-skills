@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl. Arguments go to STUB_LOG. Secrets are folders, STUB_STATE/secrets/<ns>/<name>/<key>:
+# `get secret` reads them, `create secret generic` and `apply` write them. `exec` of curl and cqlsh goes to their
+# stand-ins and of `sh -c` to a real sh (in a container: the arguments there are logged as well); of another
+# command its stdin is kept in STUB_STATE/exec.stdin and STUB_EXEC_OUT is printed.
+printf 'kubectl %s\n' "$*" >>"${STUB_LOG:?}"
+STUBS_PATH=$PATH PATH=$REAL_PATH
+line=" $* " ns=default
+args=()
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -n|--namespace) ns=$2; shift 2 ;;
+    --request-timeout=*) shift ;;
+    --) args+=("$@"); break ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+set -- "${args[@]}"
+store() { # a Secret document, JSON on stdin
+  local doc dir k
+  doc=$(cat); dir="$STUB_STATE/secrets/$(jq -r '.metadata.namespace // "'"$ns"'"' <<<"$doc")/$(jq -r .metadata.name <<<"$doc")"
+  rm -rf "$dir"; mkdir -p "$dir"
+  for k in $(jq -r 'select(.kind == "Secret") | (.data // {}) + (.stringData // {}) | keys[]' <<<"$doc"); do
+    jq -j --arg k "$k" '.stringData[$k] // (.data[$k] | @base64d)' <<<"$doc" >"$dir/$k"
+  done
+}
+case "$1 $2" in
+  "config current-context") echo stub-fake ;;
+  "config view") echo https://192.0.2.10:6443 ;;
+  "get secret")
+    dir="$STUB_STATE/secrets/$ns/$3"
+    if [[ $line == *" -o json "* && -d $dir ]]; then
+      for k in "$dir"/*; do jq -n --arg k "${k##*/}" --arg v "$(base64 <"$k" | tr -d '\n')" '{($k): $v}'; done | jq -s '{data: add}'; exit
+    fi
+    [[ -d $dir || $line != *--ignore-not-found* ]] || exit 0
+    [[ -d $dir ]] || { echo "Error from server (NotFound): secrets \"$3\" not found" >&2; exit 1; }
+    key=$(sed -nE "s/.*\{\.data\.([A-Za-z_.-]+)\}.*/\1/p" <<<"$line")
+    [[ -z $key || ! -f $dir/$key ]] || base64 <"$dir/$key" | tr -d '\n' ;;
+  "create secret")
+    name=$4; doc=$(jq -n --arg n "$name" --arg ns "$ns" '{apiVersion: "v1", kind: "Secret", metadata: {name: $n, namespace: $ns}, data: {}}')
+    shift 4; dry=""
+    for a in "$@"; do
+      case $a in
+        --from-literal=*) a=${a#--from-literal=}; v=$(printf '%s' "${a#*=}" | base64 | tr -d '\n') ;;
+        --from-file=*=/dev/stdin) a=${a#--from-file=}; v=$(base64 | tr -d '\n') ;;
+        --dry-run=client) dry=1; continue ;;
+        *) continue ;;
+      esac
+      doc=$(jq --arg k "${a%%=*}" --arg v "$v" '.data[$k] = $v' <<<"$doc")
+    done
+    if [[ -n $dry ]]; then printf '%s\n' "$doc"; else store <<<"$doc"; echo "secret/$name created"; fi ;;
+  "apply -f")
+    if [[ -n ${STUB_APPLY_FAILS:-} ]]; then echo "error: the patch: $(cat "${3/#-//dev/stdin}")" >&2; exit 1; fi
+    yq -o=json -I=0 . "${3/#-//dev/stdin}" | while IFS= read -r doc; do store <<<"$doc"; done; echo "secret configured" ;;
+  "exec "*)
+    while [[ $1 != -- ]]; do shift; done; shift
+    printf 'in the container: %s\n' "$*" >>"$STUB_LOG"
+    PATH=$STUBS_PATH
+    case $1 in
+      curl|cqlsh|sh) exec "$@" ;;
+      cat) cat "$STUB_STATE/$(basename "$2")" ;;
+      *) [[ $line != *" -i "* ]] || cat >"$STUB_STATE/exec.stdin"; printf '%s\n' "${STUB_EXEC_OUT-1}" ;;
+    esac ;;
+  "get nodes") case $line in *--no-headers*) echo "node Ready" ;; *conditions*) echo True ;; *) echo v1.33 ;; esac ;;
+  "get pods"|"get pod") case $line in *status.phase*) printf Running ;; *conditions*) printf True ;; *) printf 'pod-0' ;; esac ;;
+  "logs "*) echo 1400 ;;
+esac
+exit 0

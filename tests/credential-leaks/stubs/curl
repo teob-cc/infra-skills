@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Stand-in for curl. Arguments go to STUB_LOG. What the server gets goes to STUB_STATE/http, one line per
+# request: METHOD<tab>URL<tab>login or Authorization header<tab>body, whichever way it was passed (-u, -H, -d
+# or a config file, -K). The answer depends on the URL; STUB_CODE sets another HTTP code than 200.
+printf 'curl %s\n' "$*" >>"${STUB_LOG:?}"
+PATH=$REAL_PATH
+method="" url="" auth="" body="" out="" fmt=""
+unescape() { # a quoted value of a curl config file, as curl reads it
+  local s=$1 r="" c
+  while [[ -n $s ]]; do
+    c=${s:0:1}; s=${s:1}
+    if [[ $c == \\ ]]; then c=${s:0:1}; s=${s:1}; case $c in t) c=$'\t' ;; n) c=$'\n' ;; r) c=$'\r' ;; v) c=$'\v' ;; esac
+    elif [[ $c == '"' ]]; then break; fi
+    r+=$c
+  done
+  printf '%s' "$r"
+}
+header() { case $1 in "Authorization: "*) auth=${1#Authorization: } ;; esac; }
+config() {
+  local line value
+  while IFS= read -r line || [[ -n $line ]]; do
+    value=$(unescape "${line#*\"}")
+    case $line in
+      'user = "'*) auth=$value ;;
+      'header = "'*) header "$value" ;;
+      'data = "'*) body=$value ;;
+      *) echo "curl stub: unexpected config line" >&2; exit 2 ;;
+    esac
+  done
+}
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -K) if [[ $2 == - ]]; then config; else config <"$2"; fi; shift 2 ;;
+    -u) auth=$2; shift 2 ;;
+    -H) header "$2"; shift 2 ;;
+    -d|--data) body=$2; shift 2 ;;
+    -X) method=$2; shift 2 ;;
+    -o) out=$2; shift 2 ;;
+    -w) fmt=$2; shift 2 ;;
+    -m|--max-time|--connect-timeout) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+[[ -n $method ]] || { method=GET; [[ -z $body ]] || method=POST; }
+if [[ $body == '{'* ]]; then body=$(jq -c . <<<"$body"); fi   # on one line
+printf '%s\t%s\t%s\t%s\n' "$method" "$url" "$auth" "$body" >>"$STUB_STATE/http"
+code=200
+case "$method $url" in
+  *api.github.com/app/installations/*/access_tokens) answer=$(jq -n --arg t "$STUB_INSTALL_TOKEN" '{token: $t}') ;;
+  *api.github.com/app) answer='{"name":"fake-app","permissions":{"secrets":"write","organization_secrets":"write"}}' ;;
+  *api.github.com/app/installations) answer='[{"permissions":{"organization_secrets":"write"}}]' ;;
+  *api.github.com/repos/actions/runner/releases/latest) answer='{"tag_name":"v2.300.0"}' ;;
+  *actions/runners/registration-token) answer=$(jq -n --arg t "$STUB_REG_TOKEN" '{token: $t}') ;;
+  *actions/runners) answer='{"runners":[{"name":"gpu-worker","status":"online","labels":[{"name":"gpu"}]}]}' ;;
+  *robot-ws*/rescue) answer=$(jq -n --arg p "$STUB_RESCUE_PASSWORD" '{rescue: {server_ip: "192.0.2.10", active: true, password: $p, boot_time: null}}') ;;
+  *robot-ws*) answer='{"server":{"server_name":"fake-box","product":"AX41","dc":"FSN1"}}' ;;
+  *api.cloudflare.com*) answer='{"success":true,"result":[{"id":"z1","name":"example.com","status":"active"}]}' ;;
+  *api.tailscale.com*/keys) answer=$(jq -n --arg k "$STUB_AUTHKEY" '{key: $k}') ;;
+  *api.tailscale.com*/devices) answer='{"devices":[{"hostname":"fake.example.com","name":"fake","lastSeen":"2026-01-01T00:00:00Z"}]}' ;;
+  *api.tailscale.com*/acl) answer='{"ssh":[{"action":"accept"}]}' ;;
+  "GET "*/security/anonymous) answer='{"enabled":false}' ;;
+  "GET "*/security/users*) answer=${STUB_NEXUS_USERS:-[]} ;;
+  "GET "*/security/realms/active) answer='["NexusAuthenticatingRealm"]' ;;
+  "GET "*/service/rest/v1/status) answer="" ;;
+  "GET "*/service/rest/v1/*) answer="" code=404 ;;
+  *change-password) answer="" code=204 ;;
+  *) answer="" ;;
+esac
+if [[ -n ${STUB_CODE:-} ]]; then code=$STUB_CODE answer=${STUB_ANSWER:-}; fi
+if [[ -n $out ]]; then [[ $out == /dev/null ]] || printf '%s' "$answer" >"$STUB_STATE/$(basename "$out")"; else printf '%s' "$answer"; fi
+fmt=${fmt//'%{http_code}'/$code}
+printf '%b' "$fmt"
