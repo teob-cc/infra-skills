@@ -999,7 +999,8 @@ _write_local_env_file() {
   # Resolve deployment credentials from secret
   local dep_pass
   if kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials >/dev/null 2>&1; then
-    dep_pass=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
+    dep_pass=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null && echo .) || dep_pass=""
+    dep_pass="${dep_pass%.}"   # the dot keeps a line break at the end, which $(...) drops
   fi
 
   if [[ -z "${dep_pass:-}" ]]; then
@@ -1010,7 +1011,7 @@ _write_local_env_file() {
   {
     echo "#!/bin/zsh"
     echo
-    echo "launchctl setenv NEXUS_PASSWORD ${dep_pass}"
+    echo "launchctl setenv NEXUS_PASSWORD $(provision::sh_value dep_pass)"
     echo "launchctl setenv NEXUS_REGISTRY ${NEXUS_API_HOST}"
     echo "launchctl setenv NEXUS_USERNAME deployment"
   } >"$tmpfile"

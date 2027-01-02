@@ -75,13 +75,17 @@ _setup_local() {
   fi
 
   local nexus_user nexus_pass
-  nexus_user=$(kubectl -n "$namespace" get secret nexus-deployment-credentials -o jsonpath='{.data.username}' | base64 -d)
-  nexus_pass=$(kubectl -n "$namespace" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' | base64 -d)
+  nexus_user=$(kubectl -n "$namespace" get secret nexus-deployment-credentials -o jsonpath='{.data.username}' | base64 -d && echo .)
+  nexus_pass=$(kubectl -n "$namespace" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' | base64 -d && echo .)
+  # The dot keeps a line break at the end, which $(...) drops.
+  nexus_user="${nexus_user%.}" nexus_pass="${nexus_pass%.}"
 
   if [[ -z "$nexus_user" || -z "$nexus_pass" ]]; then
     echo "ERROR: Nexus credentials are empty." >&2
     exit 1
   fi
+  nexus_user=$(provision::sh_value nexus_user)
+  nexus_pass=$(provision::sh_value nexus_pass)
 
   local out="$HOME/nexus-env.sh"
   cat > "$out" <<EOF
