@@ -79,7 +79,7 @@ provision::xtrace_off
 TOKEN=$(provision::read_live "Secret ${NAMESPACE}/${SECRET_NAME}" -n "$NAMESPACE" get secret "$SECRET_NAME" \
   -o jsonpath='{.data.token}' | base64 -d) || { err "No control token was read or written"; exit 1; }
 if [[ -z "$TOKEN" ]]; then
-  TOKEN="$(openssl rand -hex 32)"
+  provision::random_hex TOKEN 32 || { err "No control token was made; nothing was changed"; exit 1; }
   info "Minted a new control token"
 else
   info "Reusing existing control token from Secret ${NAMESPACE}/${SECRET_NAME}"
