@@ -485,7 +485,7 @@ if ! $SKIP_TAILSCALE; then
         err "Cannot create auth key. Install Tailscale manually on the host."
         exit 1
       fi
-      TS_API_TOKEN=$(tr -d '\n\r' < "$TS_TOKEN_FILE" | xargs)
+      TS_API_TOKEN=$(tr -d '\n\r' < "$TS_TOKEN_FILE" | provision::trim)
 
       # Clean up stale devices
       TS_HOSTNAME="${HOSTNAME%%.*}"
@@ -517,7 +517,9 @@ if ! $SKIP_TAILSCALE; then
 
       # Join tailnet
       info "Joining Tailscale tailnet as ${TS_HOSTNAME}${TAILSCALE_TAG:+ (${TAILSCALE_TAG})}..."
-      ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo tailscale up --authkey '${TS_AUTHKEY}' --ssh --hostname '${TS_HOSTNAME}'${TAILSCALE_TAG:+ --advertise-tags='${TAILSCALE_TAG}'}"
+      # The key goes over stdin: in the command it would be an argument of ssh on this machine.
+      printf '%s\n' "$TS_AUTHKEY" | ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \
+        "IFS= read -r k; sudo tailscale up --authkey \"\$k\" --ssh --hostname '${TS_HOSTNAME}'${TAILSCALE_TAG:+ --advertise-tags='${TAILSCALE_TAG}'}"
       TS_IP=$(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "tailscale ip -4 2>/dev/null")
       ok "Tailscale connected (IP: ${TS_IP})"
       unset TS_AUTHKEY TS_API_TOKEN
