@@ -652,7 +652,7 @@ EOF
     -H "Content-Type: application/json" \
     -X POST \
     -d "${robot_payload}" \
-    "${api_url}/robots" 2>&1 || echo -e "\n000")
+    "${api_url}/robots" || echo -e "\n000")
   
   robot_http_code=$(echo "$robot_response" | tail -n 1)
   robot_body=$(echo "$robot_response" | sed '$d')
@@ -688,7 +688,8 @@ EOF
     fi
   else
     err "Failed to create robot account (HTTP ${robot_http_code})"
-    err "Response: ${robot_body}"
+    # An answer that broke off can hold the secret of the new robot account.
+    err "Response: $(printf '%s' "$robot_body" | provision::redacted_answer)"
   fi
 }
 
