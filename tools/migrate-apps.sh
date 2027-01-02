@@ -73,7 +73,7 @@ SRC_ROOT=${SRC_ENVS_ROOT:-$(provision::envs_root)}
 DST_ROOT=${DST_ENVS_ROOT:-$(provision::envs_root)}
 KS=$(INFRA_ENVS_ROOT=$SRC_ROOT provision::ensure_kubeconfig "$SRC_ENV") || exit 1
 KD=$(INFRA_ENVS_ROOT=$DST_ROOT provision::ensure_kubeconfig "$DST_ENV") || exit 1
-prop() { (set +u; source "$1/$2/env.properties"; eval "echo \"\${$3:-}\""); }
+prop() { (set +xu; source "$1/$2/env.properties"; eval "echo \"\${$3:-}\""); }
 SRC_HOSTNAME=$(prop "$SRC_ROOT" "$SRC_ENV" HOSTNAME); DST_HOSTNAME=$(prop "$DST_ROOT" "$DST_ENV" HOSTNAME)
 SRC_IP=$(prop "$SRC_ROOT" "$SRC_ENV" EXTERNAL_IP); DST_IP=$(prop "$DST_ROOT" "$DST_ENV" EXTERNAL_IP)
 SRC_HARBOR="harbor.${SRC_HOSTNAME}"; DST_HARBOR="harbor.${DST_HOSTNAME}"

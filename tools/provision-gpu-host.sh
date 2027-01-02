@@ -123,8 +123,10 @@ fi
 # The host, the tailnet tag and the SSH networks come from this file only, never from the operator's
 # shell, where bash itself sets HOSTNAME; the Tailscale address comes from the host.
 unset HOSTNAME EXTERNAL_IP VLAN_IP MASTER_VLAN_IP TAILSCALE_TAG UFW_ALLOW_SSH_FROM TS_IP
+provision::xtrace_off  # the file can hold credentials
 # shellcheck disable=SC1090
 source "$ENV_FILE"
+provision::xtrace_restore
 for name in HOSTNAME EXTERNAL_IP; do
   if [[ -z "${!name:-}" ]]; then
     err "${name} is not set in ${ENV_FILE}"

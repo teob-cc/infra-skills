@@ -43,7 +43,9 @@ done
 ENV_ROOT="$(provision::envs_root)"
 ENV_FILE="${ENV_ROOT}/${ENV_ARG}/${WORKER_ARG}/env.properties"
 [[ -f "$ENV_FILE" ]] || { err "Environment file not found: ${ENV_FILE}"; exit 1; }
+provision::xtrace_off  # the file can hold credentials
 source "$ENV_FILE"
+provision::xtrace_restore
 KUBECONFIG="$(provision::ensure_kubeconfig "${ENV_ARG}")" || exit 1
 export KUBECONFIG
 VLAN_IP_ADDR="${VLAN_IP%%/*}"

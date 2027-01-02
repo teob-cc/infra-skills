@@ -115,8 +115,10 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 NODE_NAME="${WORKER_ARG//_/-}"
 # EXTERNAL_IP, VLAN_IP, SSH_VIA: how to reach the box for the claim drop-in.
+provision::xtrace_off  # the file can hold credentials
 # shellcheck source=/dev/null
 source "$ENV_FILE"
+provision::xtrace_restore
 
 # --- Reach the box (claim and release only) ---
 # Same order as join-worker.sh: EXTERNAL_IP, unless SSH_VIA=tailscale, then the Tailscale
