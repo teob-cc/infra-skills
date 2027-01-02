@@ -190,7 +190,7 @@ resolve_admin_password() {
     exit 1
   fi
   info "HARBOR_ADMIN_PASSWORD not set - generating random password..."
-  HARBOR_ADMIN_PASSWORD=$(openssl rand -base64 32 | tr -d '\n')
+  provision::random_base64 HARBOR_ADMIN_PASSWORD 32 || exit 1
   info "Generated Harbor admin password (length: ${#HARBOR_ADMIN_PASSWORD})"
   info "This password will be stored in Harbor's secret and can be retrieved with:"
   info "  kubectl -n harbor get secret harbor-core -o jsonpath='{.data.HARBOR_ADMIN_PASSWORD}' | base64 -d"
