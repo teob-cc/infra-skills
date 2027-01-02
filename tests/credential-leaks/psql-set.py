@@ -27,7 +27,8 @@ with open(sys.argv[1], encoding="utf-8") as f:
 if not line:
     sys.exit("no such line")
 value = line.group(1)
-# A quote that is not doubled and not behind a backslash ends the argument: the rest would be lost.
-if re.search(r"'", re.sub(r"''|\\.", "", value)):
+# A quote that is not doubled and not behind a backslash ends the argument: the rest would be lost. A single
+# backslash at the end takes the closing quote with it.
+if re.search(r"['\\]", re.sub(r"''|\\.", "", value)):
     sys.exit("the value ends before the end of the line")
 sys.stdout.buffer.write((ESCAPE.sub(decode, value) + "\n").encode("utf-8"))

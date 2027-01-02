@@ -801,13 +801,10 @@ check "app-refused: no secret in the output" no_secret "$WORK/app-refused.out"
 # is the last change: whatever fails before it, the old password works, and a failure after it says so.
 old_app_secret() { cql_secret; secret default app1-cassandra CASSANDRA_PASSWORD LEAKold; }
 BEFORE=old_app_secret
-echo 'the old file' >"$app_file"
-STUB_CQL_REFUSES='CREATE ROLE*' run app-norole bash -x "$WORK/scylla-app.sh" app1
-STUB_CQL_REFUSES='CREATE KEYSPACE*' run app-nokeyspace bash -x "$WORK/scylla-app.sh" app1
-STUB_CQL_REFUSES='GRANT*' run app-nogrant bash -x "$WORK/scylla-app.sh" app1
-STUB_CQL_REFUSES='ALTER ROLE app1*' run app-nopassword bash -x "$WORK/scylla-app.sh" app1
-STUB_NS_FAILS=1 run app-nons bash -x "$WORK/scylla-app.sh" app1
-for t in norole nokeyspace nogrant nopassword nons; do
+for v in "norole|CREATE ROLE*" "nokeyspace|CREATE KEYSPACE*" "nogrant|GRANT*" "nopassword|ALTER ROLE app1*" "nons|"; do
+  t=${v%%|*} ns=""; [[ $t != nons ]] || ns=1
+  echo 'the old file' >"$app_file"
+  STUB_CQL_REFUSES=${v#*|} STUB_NS_FAILS=$ns run "app-$t" bash -x "$WORK/scylla-app.sh" app1
   check "app-$t: the run fails" rc_is "app-$t" 1
   check "app-$t: the file is as it was" got "$app_file" $'the old file\n'
   check "app-$t: the Secret is as it was" state_got "app-$t" secrets/default/app1-cassandra/CASSANDRA_PASSWORD LEAKold
