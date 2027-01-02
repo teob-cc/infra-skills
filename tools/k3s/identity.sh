@@ -568,8 +568,7 @@ read_pomerium_secrets() {
     return
   fi
   # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
-  POMERIUM_SHARED_SECRET=$(openssl rand -base64 32 | tr -d '\n') && [[ ${#POMERIUM_SHARED_SECRET} -ge 40 ]] &&
-    POMERIUM_COOKIE_SECRET=$(openssl rand -base64 32 | tr -d '\n') && [[ ${#POMERIUM_COOKIE_SECRET} -ge 40 ]] || {
+  provision::random_base64 POMERIUM_SHARED_SECRET 32 && provision::random_base64 POMERIUM_COOKIE_SECRET 32 || {
     err "Could not generate new secrets for Pomerium"
     return 1
   }

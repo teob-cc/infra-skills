@@ -337,7 +337,7 @@ read_webhook_secret() {
     ARGOCD_WEBHOOK_SECRET=$(printf '%s' "$live" | jq -j '."webhook.github.secret"') || return 1
     info "Using existing GitHub webhook secret"
   else
-    ARGOCD_WEBHOOK_SECRET=$(openssl rand -hex 20) && [[ -n "$ARGOCD_WEBHOOK_SECRET" ]] || {
+    provision::random_hex ARGOCD_WEBHOOK_SECRET 20 || {
       err "Could not generate a GitHub webhook secret"
       return 1
     }
