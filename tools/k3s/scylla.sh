@@ -540,7 +540,8 @@ _ensure_superuser_secret() {
 
   info "Rotating default cassandra superuser password..."
   local new_pass
-  new_pass=$(openssl rand -base64 24 | tr -d '\n' | tr '/+' '_-')
+  provision::random_base64 new_pass 24 || exit 1
+  new_pass=${new_pass//\//_}; new_pass=${new_pass//+/-}
   # The Secret first, then the role: whatever fails or stops in between, the role has the default
   # password or the one in the Secret, never one that is written nowhere.
   local probe="SELECT release_version FROM system.local;"
@@ -603,12 +604,12 @@ _provision_credentials() {
     err "SCYLLA_RF=${SCYLLA_RF} is more than the ${members} member(s) of ScyllaCluster ${NAMESPACE_SCYLLA}/${SCYLLA_CLUSTER_NAME}"
     exit 1
   fi
-  ensure_superuser_secret
-
   local app_username="${app_id//-/_}"
   local app_keyspace="${app_id//-/_}_journal"
   local app_password
-  app_password=$(openssl rand -base64 24 | tr -d '\n' | tr '/+' '_-')
+  provision::random_base64 app_password 24 || exit 1
+  app_password=${app_password//\//_}; app_password=${app_password//+/-}
+  ensure_superuser_secret
 
   info "Creating role '${app_username}' and keyspace '${app_keyspace}'..."
   cql_private "CREATE ROLE IF NOT EXISTS ${app_username} WITH PASSWORD = '${app_password}' AND LOGIN = true;" || {

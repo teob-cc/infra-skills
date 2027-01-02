@@ -598,7 +598,7 @@ _provision_credentials() {
   if [[ -n "$app_password" ]]; then
     info "Keeping the existing password (from ${pw_source}); --rotate-password makes a new one"
   else
-    app_password=$(openssl rand -base64 24 | tr -d '\n')
+    provision::random_base64 app_password 24 || exit 1
     info "Generated a new password$([[ "$ROTATE_PASSWORD" == "true" ]] && echo ' (--rotate-password): restart the app after the Secret is applied')"
   fi
 
