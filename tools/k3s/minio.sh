@@ -92,13 +92,24 @@ fi
 log "namespace ${NS}, host ${MINIO_HOST}, image ${MINIO_IMAGE}"
 kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
 
+# The password goes to kubectl on stdin: in an argument it would show in `ps` and under `bash -x`.
+create_root_secret() { provision::without_xtrace _create_root_secret; }
+_create_root_secret() {
+  local user pass
+  user="admin-$(openssl rand -hex 4)" && pass=$(openssl rand -base64 36 | tr -d '/+=' | cut -c1-40) || pass=""
+  [[ -n "$pass" ]] || { err "openssl gave no password for ${NS}/minio-root"; return 1; }
+  printf '%s' "$pass" | kubectl -n "$NS" create secret generic minio-root \
+    --from-literal=MINIO_ROOT_USER="$user" --from-file=MINIO_ROOT_PASSWORD=/dev/stdin 2>/dev/null || {
+    err "Could not create Secret ${NS}/minio-root (kubectl's error is not shown, it can hold the password)"
+    return 1
+  }
+}
+
 # Root credentials: generate once, keep forever (re-runs must not rotate them under a running server).
 live_root=$(provision::read_live "Secret ${NS}/minio-root" -n "$NS" get secret minio-root -o name) || exit 1
 if [[ -z "$live_root" ]]; then
   log "generating root credentials (secret minio-root)"
-  kubectl -n "$NS" create secret generic minio-root \
-    --from-literal=MINIO_ROOT_USER="admin-$(openssl rand -hex 4)" \
-    --from-literal=MINIO_ROOT_PASSWORD="$(openssl rand -base64 36 | tr -d '/+=' | cut -c1-40)"
+  create_root_secret || exit 1
 fi
 
 kubectl -n "$NS" apply -f - <<EOF

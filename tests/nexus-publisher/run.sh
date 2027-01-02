@@ -5,7 +5,7 @@
 #   1. a first run creates the selector (one clause per --path), a privilege per existing hosted repository
 #      (browse/read/add/edit, no delete), the role and the user with that role only; writes the Secret file
 #      (mode 600); sets the GitHub environment's secrets and variable; the probe outside the paths gets 403;
-#   2. no password or admin credential reaches stdout, stderr, curl's argv or gh's argv, also under bash -x;
+#   2. no password or admin credential reaches stdout, stderr, or the argv of curl, gh or jq, also under bash -x;
 #   3. a rerun changes nothing and keeps the password; --rotate-password changes it everywhere;
 #   4. a lost Secret file with the user present stops before any change; a changed --path updates the selector;
 #   5. --dry-run makes no change; refusals: no --path, a bad path, a built-in user, a missing explicit repo.
@@ -14,9 +14,14 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=tests/no-network.sh
+source "$REPO/tests/no-network.sh"
 SCRIPT="$REPO/tools/k3s/nexus-publisher.sh"
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 export PATH="$HERE/stubs:$PATH" STUB_ADMIN_PASS="adm1n-Secret-Value"
+# jq logs its arguments and runs the real one.
+mkdir "$WORK/bin"; printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"$STUB_LOG.jq"\nexec %q "$@"\n' "$(command -v jq)" >"$WORK/bin/jq"
+chmod +x "$WORK/bin/jq"; export PATH="$WORK/bin:$PATH"
 fails=0
 check() { local name=$1; shift; if "$@" >/dev/null 2>&1; then echo "ok    $name"; else echo "FAIL  $name"; fails=$((fails+1)); fi; }
 
@@ -68,6 +73,7 @@ for t in first traced; do
   check "$t: no password or admin credential in the output" \
     bash -c '! grep -q -F -e "$1" -e "$2" "$3"' _ "$(cat "$WORK/$t/passwords/teob-cc-publish")" "$STUB_ADMIN_PASS" "$WORK/$t.out"
   check "$t: none on gh's argv" bash -c '! grep -q -F -e "$1" -e "$2" "$3"' _ "$(cat "$WORK/$t/passwords/teob-cc-publish")" "$STUB_ADMIN_PASS" "$WORK/$t.log"
+  check "$t: none on jq's argv, which was logged" bash -c 'grep -q -F teob-cc-publish "$3" && ! grep -q -F -e "$1" -e "$2" "$3"' _ "$(cat "$WORK/$t/passwords/teob-cc-publish")" "$STUB_ADMIN_PASS" "$WORK/$t.log.jq"
   check "$t: credentials never on curl's argv (-u) and bodies only on stdin" bash -c '[[ ! -e "$1/argv-leak" && ! -e "$1/argv-data" ]]' _ "$WORK/$t"
 done
 check "traced: exits 0 under bash -x" test "$(rc traced)" = 0

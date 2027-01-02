@@ -111,12 +111,23 @@ rand_between() { # inclusive
   echo $(( lo + n % (hi - lo + 1) ))
 }
 
+# curl inside the Nexus pod, logged in as admin. The login is a curl config on stdin, so the password
+# is in no argument here or in the pod; a body that holds a secret (one line) goes the same way, in
+# nexus_private_body. Runs with xtrace off (generate_secrets).
+nexus_curl() {
+  local body="${nexus_private_body:-}"
+  body="${body//\\/\\\\}"
+  body="${body//\"/\\\"}"
+  { provision::curl_user_cfg admin "$NEXUS_ADMIN_PASSWORD"; [[ -z "$body" ]] || printf 'data = "%s"\n' "$body"; } \
+    | kubectl -n "$NAMESPACE_NEXUS" exec -i "$NEXUS_POD" -- curl -K - "$@"
+}
+
 nexus_api() { # METHOD PATH [JSON]  -> prints the HTTP code; the body stays in /tmp/awg-nexus-body in the Nexus pod
   local method=$1 path=$2 data=${3:-}
-  local args=(-sS -o /tmp/awg-nexus-body -w '%{http_code}' -u "admin:${NEXUS_ADMIN_PASSWORD}" --max-time 20
+  local args=(-sS -o /tmp/awg-nexus-body -w '%{http_code}' --max-time 20
     -H 'Content-Type: application/json' -X "$method")
   [[ -n "$data" ]] && args+=(-d "$data")
-  kubectl -n "$NAMESPACE_NEXUS" exec "$NEXUS_POD" -- curl "${args[@]}" "http://localhost:8081/service/rest/v1${path}" 2>/dev/null || echo 000
+  nexus_curl "${args[@]}" "http://localhost:8081/service/rest/v1${path}" 2>/dev/null || echo 000
 }
 
 # Creates (or resets the password of) the read-only Nexus account; echoes nothing, sets NEXUS_READER_PASSWORD.
@@ -146,23 +157,25 @@ ensure_nexus_reader() {
   exists=$(kubectl -n "$NAMESPACE_NEXUS" exec "$NEXUS_POD" -- cat /tmp/awg-nexus-body 2>/dev/null \
     | jq -r --arg u "$NEXUS_READER_USER" '[.[] | select(.userId == $u)] | length')
   if [[ "$exists" == "1" ]]; then
-    code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$NEXUS_POD" -- curl -sS -o /dev/null -w '%{http_code}' \
-      -u "admin:${NEXUS_ADMIN_PASSWORD}" --max-time 20 -H 'Content-Type: text/plain' -X PUT -d "$NEXUS_READER_PASSWORD" \
+    code=$(nexus_private_body="$NEXUS_READER_PASSWORD" nexus_curl -sS -o /dev/null -w '%{http_code}' \
+      --max-time 20 -H 'Content-Type: text/plain' -X PUT \
       "http://localhost:8081/service/rest/v1/security/users/${NEXUS_READER_USER}/change-password" 2>/dev/null || echo 000)
     [[ "$code" == "204" || "$code" == "200" ]] || { err "Resetting the password of ${NEXUS_READER_USER} failed (HTTP ${code})"; return 1; }
     info "✓ Nexus user ${NEXUS_READER_USER} existed; password reset"
   else
     local user_json
-    user_json=$(jq -cn --arg u "$NEXUS_READER_USER" --arg p "$NEXUS_READER_PASSWORD" --arg r "$NEXUS_READER_ROLE" \
-      '{userId: $u, firstName: "VPN", lastName: "Reader", emailAddress: "vpn-reader@local", password: $p, status: "active", roles: [$r]}')
-    code=$(nexus_api POST /security/users "$user_json")
+    user_json=$(printf '%s' "$NEXUS_READER_PASSWORD" | jq -Rsc --arg u "$NEXUS_READER_USER" --arg r "$NEXUS_READER_ROLE" \
+      '{userId: $u, firstName: "VPN", lastName: "Reader", emailAddress: "vpn-reader@local", password: ., status: "active", roles: [$r]}')
+    code=$(nexus_private_body="$user_json" nexus_api POST /security/users)
     [[ "$code" == "200" || "$code" == "201" ]] || { err "Creating Nexus user ${NEXUS_READER_USER} failed (HTTP ${code})"; return 1; }
     info "✓ Nexus user ${NEXUS_READER_USER} created with role ${NEXUS_READER_ROLE}"
   fi
   kubectl -n "$NAMESPACE_NEXUS" exec "$NEXUS_POD" -- rm -f /tmp/awg-nexus-body >/dev/null 2>&1 || true
 }
 
-generate_secrets() {
+# Without xtrace: it prints the keys and passwords.
+generate_secrets() { provision::without_xtrace _generate_secrets; }
+_generate_secrets() {
   log "Generating the gateway key, obfuscation parameters and the Nexus read-only account"
   provision::assert_plaintext_ignored "$PLAIN_FILE" || return 1
   ensure_nexus_reader

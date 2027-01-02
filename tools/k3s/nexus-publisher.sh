@@ -185,8 +185,9 @@ out=$(nx GET "/v1/security/users?userId=${USER_ID}")
 [[ "$(code "$out")" == 200 ]] || { err "users: HTTP $(code "$out")"; exit 1; }
 existing=$(body "$out" | jq -c --arg u "$USER_ID" '[.[] | select(.userId == $u)][0] // empty')
 if [[ -z "$existing" ]]; then
-  ub=$(jq -nc --arg u "$USER_ID" --arg p "$PASSWORD" \
-    '{userId: $u, firstName: $u, lastName: "publisher", emailAddress: "\($u)@nexus.invalid", password: $p,
+  # The password goes to jq on stdin, not as an argument.
+  ub=$(printf '%s' "$PASSWORD" | jq -Rsc --arg u "$USER_ID" \
+    '{userId: $u, firstName: $u, lastName: "publisher", emailAddress: "\($u)@nexus.invalid", password: .,
       status: "active", roles: [$u]}')
   write POST /v1/security/users "$ub" "user ${USER_ID} (role ${USER_ID} only)" secret
 else
