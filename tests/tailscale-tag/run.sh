@@ -36,6 +36,8 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=tests/no-network.sh
+source "$REPO/tests/no-network.sh"
 command -v jq >/dev/null 2>&1 || { echo "Missing: jq" >&2; exit 1; }
 WORK="$(mktemp -d -t tailscale-tag-test-XXXX)"
 mkdir -p "$WORK/home" "$WORK/envs/shared/secrets.plain"
@@ -280,11 +282,13 @@ gpu() { # [-x] <env> <worker> -> output in $WORK/gpu.out, calls in $WORK/gpu.log
   STUB_LOG="$WORK/gpu.log" STUB_TS_STATE="" ${trace[@]+"${trace[@]}"} "$REPO/tools/provision-gpu-host.sh" "$@" \
     --ssh-user stub --ssh-key /dev/null --skip-nvidia --skip-docker --skip-ufw >"$WORK/gpu.out" 2>&1
 }
+lacks_auth_key() { [[ -s "$1" ]] && ! grep -qF -e "$AUTH_KEY" "$1"; }
 check "gpu-host fake gpu-worker: runs" gpu fake gpu-worker
 check "gpu-host: key request tagged tag:gpu-worker" \
   [ "$(jq -sc '.[0].capabilities.devices.create.tags' "$WORK/gpu.log.keybody")" = '["tag:gpu-worker"]' ]
 check "gpu-host: tailscale up --advertise-tags='tag:gpu-worker'" \
-  grep -qF "sudo tailscale up --authkey '$AUTH_KEY' --ssh --hostname 'gpu-worker' --advertise-tags='tag:gpu-worker'" "$WORK/gpu.log.remote"
+  grep -qxF "sudo <tailscale> <up> <--authkey> <$AUTH_KEY> <--ssh> <--hostname> <gpu-worker> <--advertise-tags=tag:gpu-worker>" "$WORK/gpu.log.joined"
+check "gpu-host: the auth key is not in ssh's command" lacks_auth_key "$WORK/gpu.log.remote"
 check "gpu-host: the API key is never on curl's command line" no_secret_in "$WORK/gpu.log"
 check "gpu-host under bash -x: runs" gpu -x fake gpu-worker
 check "gpu-host under bash -x: the trace is on (sanity)" grep -q '^+' "$WORK/gpu.out"
