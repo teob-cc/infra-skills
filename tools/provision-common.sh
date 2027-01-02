@@ -1300,8 +1300,7 @@ provision::_dex_register_attempt() {
       client_secret="$stored_secret"
     else
       provision::info "Generating new Dex client secret for '${client_id}'"
-      client_secret=$(openssl rand -base64 32 | tr -d '\n') || client_secret=""
-      [[ ${#client_secret} -ge 40 ]] || { provision::error "Could not generate a client secret"; return 1; }
+      provision::random_base64 client_secret 32 || { provision::error "Could not generate a client secret"; return 1; }
     fi
   fi
 
@@ -3004,15 +3003,32 @@ provision::_sh_value() {
   printf "'%s'\n" "${_value//\'/$_quote}"
 }
 
-# Put BYTES random bytes, base64 on one line, in the variable VAR. Returns 1, and leaves VAR alone, when
-# openssl fails or its answer is empty or cut off: call it before anything is changed.
+# Put BYTES random bytes in the variable VAR: random_base64 in base64 on one line, random_hex in hex.
+# Returns 1, and leaves VAR alone, when openssl fails or its answer is empty or cut off: call it before
+# anything is changed, and take characters out, or cut it to a length, only after it. On a machine
+# without openssl, random_base64 reads /dev/urandom; random_hex returns 1.
 # Usage: provision::random_base64 app_password 24 || exit 1
 provision::random_base64() { provision::without_xtrace provision::_random_base64 "$@"; }
 provision::_random_base64() {
-  local _rand
-  _rand=$(openssl rand -base64 "$2" 2>/dev/null) || _rand=""
+  local _rand _from="openssl rand"
+  if command -v openssl >/dev/null 2>&1; then
+    _rand=$(openssl rand -base64 "$2" 2>/dev/null) || _rand=""
+  else
+    _from="/dev/urandom (there is no openssl)"
+    _rand=$(head -c "$2" /dev/urandom 2>/dev/null | base64) || _rand=""
+  fi
   _rand=${_rand//[$'\r\n']/}
   if [[ ${#_rand} -ne $(( ($2 + 2) / 3 * 4 )) || "$_rand" == *[!A-Za-z0-9+/=]* ]]; then
+    provision::error "${_from} gave no usable random value (empty, cut off or failed)"
+    return 1
+  fi
+  printf -v "$1" '%s' "$_rand"
+}
+provision::random_hex() { provision::without_xtrace provision::_random_hex "$@"; }
+provision::_random_hex() {
+  local _rand
+  _rand=$(openssl rand -hex "$2" 2>/dev/null) || _rand=""
+  if [[ ${#_rand} -ne $(( $2 * 2 )) || "$_rand" == *[!0-9a-f]* ]]; then
     provision::error "openssl rand gave no usable random value (empty, cut off or failed)"
     return 1
   fi
