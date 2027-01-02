@@ -598,8 +598,7 @@ provision_credentials() {
   provision::xtrace_off
   local app_username="${app_id}"
   local app_password first_password
-  app_password=$(openssl rand -base64 24 | tr -d '\n')
-  first_password=$(openssl rand -base64 24 | tr -d '\n')
+  provision::random_base64 app_password 24 && provision::random_base64 first_password 24 || exit 1
   local app_database="${app_id}"
   # MySQL usernames are limited to 32 characters
   if [[ ${#app_username} -gt 32 ]]; then
@@ -618,39 +617,16 @@ provision_credentials() {
     exit 1
   fi
 
-  # Create database and user
-  info "Creating database '${app_database}' and user '${app_username}'..."
-
-  # Create database if not exists
-  printf '%s\n' "CREATE DATABASE IF NOT EXISTS \`${app_database}\`;" | mysql_root "$mysql_pod" || {
-    err "Failed to create database"
-    exit 1
-  }
-
-  # Create the user, grant, and set the password last: when the grant fails, the password that an
-  # existing application uses is still the old one. A new user starts with a throwaway password: a
-  # password history policy refuses ALTER USER with the one that CREATE USER has just set.
-  # The new password is in the SQL, so the SQL goes in on stdin and mysql's error, which can quote it,
-  # is hidden.
-  printf '%s\n' "CREATE USER IF NOT EXISTS '${app_username}'@'%' IDENTIFIED BY '${first_password}'; GRANT ALL PRIVILEGES ON \`${app_database}\`.* TO '${app_username}'@'%'; FLUSH PRIVILEGES; ALTER USER '${app_username}'@'%' IDENTIFIED BY '${app_password}';" | mysql_root "$mysql_pod" 2>/dev/null || {
-    err "Failed to create the database user, to grant its privileges or to set its password (mysql's error is not shown, it can quote the password)"
-    exit 1
-  }
-
-  info "Database and user created"
-
-  # Create secret file
+  # The secret file is written first, under another name: a disk that is full or a folder that cannot be
+  # written must not be found out after the old password stopped working.
   local secrets_dir="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
   local secret_file="${secrets_dir}/${app_id}-db.secret.yaml"
+  local new_file="${secret_file}.new"
 
-  # Ensure secrets directory exists
-  mkdir -p "$secrets_dir"
-
-  # Create secret YAML file
+  mkdir -p "$secrets_dir" || { err "Could not create ${secrets_dir}; nothing was changed in MySQL"; exit 1; }
   local password_yaml
-  password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}"; exit 1; }
-  info "Creating secret file: ${secret_file}"
-  cat > "$secret_file" <<YAML
+  password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}; nothing was changed in MySQL"; exit 1; }
+  (umask 077; cat > "$new_file") <<YAML || { err "Could not write ${new_file}; nothing was changed in MySQL"; rm -f "$new_file"; exit 1; }
 apiVersion: v1
 kind: Secret
 metadata:
@@ -674,16 +650,44 @@ stringData:
   MYSQL_PASSWORD: ${password_yaml}
 YAML
 
-  info "Secret file created"
+  kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace" || {
+    err "No namespace ${app_namespace}; nothing was changed in MySQL"; rm -f "$new_file"; exit 1; }
 
-  # Ensure namespace exists
-  kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace"
+  # Create database and user
+  info "Creating database '${app_database}' and user '${app_username}'..."
+
+  # Create database if not exists
+  printf '%s\n' "CREATE DATABASE IF NOT EXISTS \`${app_database}\`;" | mysql_root "$mysql_pod" || {
+    rm -f "$new_file"
+    err "Failed to create database"
+    exit 1
+  }
+
+  # Create the user, grant, and set the password last: when the grant fails, the password that an
+  # existing application uses is still the old one. A new user starts with a throwaway password: a
+  # password history policy refuses ALTER USER with the one that CREATE USER has just set.
+  # The new password is in the SQL, so the SQL goes in on stdin and mysql's error, which can quote it,
+  # is hidden.
+  printf '%s\n' "CREATE USER IF NOT EXISTS '${app_username}'@'%' IDENTIFIED BY '${first_password}'; GRANT ALL PRIVILEGES ON \`${app_database}\`.* TO '${app_username}'@'%'; FLUSH PRIVILEGES; ALTER USER '${app_username}'@'%' IDENTIFIED BY '${app_password}';" | mysql_root "$mysql_pod" 2>/dev/null || {
+    rm -f "$new_file"
+    err "Failed to create the database user, to grant its privileges or to set its password (mysql's error is not shown, it can quote the password)"
+    err "  If the application cannot log in now (MySQL took the change, but its answer was lost), a re-run sets a new password."
+    exit 1
+  }
+
+  info "Database and user created"
+
+  # From here on the old password is gone, so a failure says so.
+  local gone="MySQL has the new password of '${app_username}' already: the old one no longer works. A re-run sets a new one."
+  mv -f "$new_file" "$secret_file" || { err "Could not write ${secret_file}"; err "  ${gone}"; rm -f "$new_file"; exit 1; }
+  info "Secret file created: ${secret_file}"
 
   # Apply to kubectl
   info "Applying secret to Kubernetes..."
   # kubectl's error can hold the password: a refused update prints the patch.
   kubectl apply -f "$secret_file" 2>/dev/null || {
     err "Failed to apply secret ${app_namespace}/${app_id}-db to Kubernetes (kubectl's error is not shown, it can hold the password)"
+    err "  ${gone}"
     exit 1
   }
 
@@ -951,12 +955,11 @@ create_mysql_instance() {
     else
       info "Generating MySQL credentials (all required keys)..."
       provision::xtrace_off
-      local root_pass
-      root_pass=$(openssl rand -base64 24 | tr -d '\n')
-
-      local extra=()
+      local root_pass pass extra=()
+      provision::random_base64 root_pass 24 || exit 1
       for k in operator monitor replication orchestrator heartbeat xtrabackup; do
-        extra+=("$k" "$(openssl rand -base64 24 | tr -d '\n')")
+        provision::random_base64 pass 24 || exit 1
+        extra+=("$k" "$pass")
       done
       apply_mysql_secret "${MYSQL_CLUSTER_NAME}-secrets" root "$root_pass" "${extra[@]}"
       provision::xtrace_restore
