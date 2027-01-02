@@ -575,6 +575,10 @@ SQL
   printf '%s' "$pw" | opaque_secret_object "$UCE_GRAFANA_PG_SECRET" password \
     | kubectl apply -f - >/dev/null 2>&1 || {
     warn "Could not write Secret ${ns}/${UCE_GRAFANA_PG_SECRET} (kubectl's error is not shown, it can hold the password)."
+    # The role already has the password of this run. A re-run takes the one in the Secret, or a new one
+    # when there is no Secret, and sets the role to it.
+    warn "The role ${UCE_PG_RO_ROLE} may have a password now that the Secret does not hold. A re-run repairs this:"
+    warn "  it sets the role and the Secret to one password again${UCE_GRAFANA_PG_PASSWORD:+ (to the one in UCE_GRAFANA_PG_PASSWORD when that is set again)}."
     warn "Skipping the Postgres-UCE datasource; the shops dashboard will stay empty."
     UCE_PG_DATASOURCE_READY="false"
     return 0
@@ -643,7 +647,7 @@ upsert_repo_dashboards() {
 # configured admin is then refused (the UI login, and the API calls of the
 # mcp-grafana step). Check the configured admin against the API and, only when Grafana
 # answers 401, reset the stored password to the configured one with grafana's own CLI:
-# the value is expanded inside the pod and never leaves it. Best-effort.
+# the pod's shell gives it to the CLI on stdin, so it is in no argument and never leaves the pod. Best-effort.
 ensure_grafana_admin_login() {
   local ns="${NAMESPACE_OBSERVABILITY}" pod
   if ! pod=$(provision::grafana_pod "$ns"); then
@@ -667,13 +671,14 @@ ensure_grafana_admin_login() {
   # shellcheck disable=SC2016  # expanded by the pod's shell
   if kubectl -n "$ns" exec "$pod" -c grafana -- sh -c '
        if command -v grafana >/dev/null 2>&1; then set -- grafana cli; else set -- grafana-cli; fi
-       "$@" --homepath /usr/share/grafana --config /etc/grafana/grafana.ini \
-         admin reset-admin-password "$GF_SECURITY_ADMIN_PASSWORD"' >/dev/null 2>&1 &&
+       printf "%s\n" "$GF_SECURITY_ADMIN_PASSWORD" |
+         "$@" --homepath /usr/share/grafana --config /etc/grafana/grafana.ini \
+         admin reset-admin-password --password-from-stdin' >/dev/null 2>&1 &&
      provision::grafana_api "$ns" GET /api/user >/dev/null 2>&1; then
     info "✓ Grafana's stored admin password reset to the one in secret/grafana"
   else
     warn "Could not align Grafana's admin password; the mcp-grafana step will fail until it is."
-    warn "  kubectl -n ${ns} exec deploy/grafana -c grafana -- sh -c 'grafana cli admin reset-admin-password \"\$GF_SECURITY_ADMIN_PASSWORD\"'"
+    warn "  kubectl -n ${ns} exec deploy/grafana -c grafana -- sh -c 'printf \"%s\\n\" \"\$GF_SECURITY_ADMIN_PASSWORD\" | grafana cli admin reset-admin-password --password-from-stdin'"
   fi
 }
 
@@ -4762,8 +4767,11 @@ if [[ "$SKIP_GRAFANA" != "true" ]]; then
     fi
   fi
 
+  provision::xtrace_off   # admin_password_yaml holds the password
+  admin_password_yaml=$(provision::yaml_value GRAFANA_ADMIN_PASSWORD) || { err "Could not write the Grafana admin password to the values file"; exit 1; }
+  provision::xtrace_restore
   cat > "$grafana_values" <<EOF
-adminPassword: ${GRAFANA_ADMIN_PASSWORD}
+adminPassword: ${admin_password_yaml}
 
 image:
   tag: "${GRAFANA_IMAGE_TAG}"
