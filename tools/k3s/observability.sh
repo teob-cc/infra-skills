@@ -1337,10 +1337,11 @@ _resolve_grafana_admin_password() {
     return 0
   fi
   b64=$(provision::read_live "Secret ${ns}/grafana" -n "$ns" get secret grafana -o jsonpath='{.data.admin-password}') || return 1
-  GRAFANA_ADMIN_PASSWORD=$(printf '%s' "$b64" | base64 -d 2>/dev/null) || {
+  GRAFANA_ADMIN_PASSWORD=$(printf '%s' "$b64" | base64 -d 2>/dev/null && echo .) || {
     err "The admin-password in Secret ${ns}/grafana is not base64; nothing was changed."
     return 1
   }
+  GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD%.}   # the dot keeps a line break at the end, which $(...) drops
   if [[ -n "$GRAFANA_ADMIN_PASSWORD" ]]; then
     log "Grafana admin password: reusing the one in secret/grafana (admin-password)."
     return 0

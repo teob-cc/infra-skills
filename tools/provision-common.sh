@@ -2980,6 +2980,9 @@ provision::_gh_secret_set() {
   local _name="$1" _var="$2"
   shift 2
   [[ -n "${!_var:-}" ]] || { provision::error "GitHub secret ${_name}: no value; not set"; return 1; }
+  case "${!_var}" in
+    *$'\n'|*$'\r') provision::warn "GitHub secret ${_name}: the value ends in a line break, which gh takes off: workflows get it without" ;;
+  esac
   printf '%s' "${!_var}" | gh secret set "$_name" "$@"
 }
 

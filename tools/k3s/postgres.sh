@@ -2974,8 +2974,15 @@ ensure_minio_bucket_and_user() {
              get secret "$PG_BACKUP_S3_SECRET" -o jsonpath='{.data.ACCESS_KEY_ID}') || return 1
   secret_key=$(provision::read_live "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET}" -n "$NAMESPACE_POSTGRES" \
              get secret "$PG_BACKUP_S3_SECRET" -o jsonpath='{.data.ACCESS_SECRET_KEY}') || return 1
-  access=$(printf '%s' "$access" | base64 -d) && secret_key=$(printf '%s' "$secret_key" | base64 -d) || {
+  # The dot keeps a line break at the end, which $(...) drops.
+  access=$(printf '%s' "$access" | base64 -d && echo .) && secret_key=$(printf '%s' "$secret_key" | base64 -d && echo .) || {
     err "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET}: a value is not valid base64"; return 1; }
+  access=${access%.} secret_key=${secret_key%.}
+  # Each value goes to the pod as one line, and the backup plugin takes it from the Secret as it is.
+  if [[ "$access$secret_key" == *$'\n'* ]]; then
+    err "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET}: ACCESS_KEY_ID or ACCESS_SECRET_KEY has a line break; take it out and re-run"
+    return 1
+  fi
   if [[ -z "$access" || -z "$secret_key" ]]; then
     err "Secret ${NAMESPACE_POSTGRES}/${PG_BACKUP_S3_SECRET} lacks ACCESS_KEY_ID or ACCESS_SECRET_KEY"
     return 1

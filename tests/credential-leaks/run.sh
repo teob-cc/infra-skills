@@ -595,8 +595,12 @@ export BEFORE=app_db
 with_broken yq "*'].value'*" run mg-no-yq bash "$WORK/mg.sh" "$WORK/plan-values.yaml" phase_secrets
 with_broken jq "*data:*" run mg-no-jq bash "$WORK/mg.sh" "$WORK/plan-values.yaml" phase_secrets
 with_broken base64 "*" run mg-no-base64 bash "$WORK/mg.sh" "$WORK/plan-values.yaml" phase_secrets
+with_broken jq "*-cS*" run mg-same-unread bash "$WORK/mg.sh" "$WORK/plan-differs.yaml" phase_secrets
 with_broken base64 "*" run mg-roles-base64 bash "$WORK/mg.sh" "$WORK/plan-roles.yaml" phase_roles
 unset BEFORE
+check "mg-same-unread: two failed reads are not the same data" out_hasnt mg-same-unread "identical data"
+check "mg-same-unread: says so" out_has mg-same-unread "could not be compared"
+check "mg-same-unread: the run fails" rc_is mg-same-unread 1
 check "mg-no-base64: the Secret has the whole value" state_got mg-no-base64 secrets/app/app-db/tls.conf "$REWRITE_PW"
 for tool in yq jq; do
   check "mg-no-$tool: the value stays" state_got "mg-no-$tool" secrets/app/app-db/tls.conf LEAKbefore
@@ -1115,6 +1119,9 @@ makes harbor-admin harbor/harbor-core/HARBOR_ADMIN_PASSWORD "$(b64_of 32)"
 { echo 'NAMESPACE_OBSERVABILITY=observability; unset GRAFANA_ADMIN_PASSWORD'; fn "$T/k3s/observability.sh" resolve_grafana_admin_password
   grep '^ *resolve_grafana_admin_password ||' "$T/k3s/observability.sh"; store observability grafana admin-password GRAFANA_ADMIN_PASSWORD; } | piece grafana-admin
 makes grafana-admin observability/grafana/admin-password "$(b64_of 32 '/=' 24)"
+admin_line() { secret observability grafana admin-password $'LEAKline\n'; }
+BEFORE=admin_line run grafana-admin-line bash "$WORK/grafana-admin.sh"
+check "grafana-admin-line: a line break at the end stays" state_got grafana-admin-line secrets/observability/grafana/admin-password $'LEAKline\n'
 { echo 'NAMESPACE_OBSERVABILITY=observability UCE_GRAFANA_PG_SECRET=grafana-pg UCE_PG_RO_ROLE=grafana_ro UCE_PG_DATABASE=app; unset UCE_GRAFANA_PG_PASSWORD'
   fn "$T/k3s/observability.sh" opaque_secret_object warn_role_differs ensure_grafana_pg_readonly; grep '^ *ensure_grafana_pg_readonly ||' "$T/k3s/observability.sh"; } | piece grafana-role
 makes grafana-role observability/grafana-pg/password "$(b64_of 32 '=/+' 32)"
@@ -1315,6 +1322,18 @@ run no-network env HTTP_PROXY=x http_proxy=x HTTPS_PROXY=x https_proxy=x ALL_PRO
 closed=http://127.0.0.1:9
 for n in HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy; do check "no-network: $n" grep -qxF "$n=$closed" "$WORK/no-network.stdout"; done
 for n in NO_PROXY no_proxy; do check "no-network: $n is empty" grep -qxF "$n=" "$WORK/no-network.stdout"; done
+
+# A line break at the end of a password: it goes to gh as it is, and the run says that gh takes it off.
+lines() { secret harbor harbor-robot-runner password $'LEAKline1\n'; secret nexus nexus-deployment-credentials password $'LEAKline2\n'; }
+BEFORE=lines both registry-line bash "$T/k3s/registry-credentials.sh" fake app
+BEFORE=lines both orgsecrets-line bash "$T/k3s/provision-org-secrets.sh" fake
+for n in HARBOR NEXUS; do
+  i=1; [[ $n == HARBOR ]] || i=2
+  each registry-line "$n: gh gets the value of the Secret" state_got "gh/fake-org/app/${n}_PASSWORD" "LEAKline$i"$'\n'
+  each registry-line "$n: says that gh takes the line break off" out_has "GitHub secret ${n}_PASSWORD: the value ends in a line break"
+  each orgsecrets-line "$n: gh gets the value of the Secret" state_got "gh/fake-org/${n}_PASSWORD_FAKE" "LEAKline$i"$'\n'
+  each orgsecrets-line "$n: says that gh takes the line break off" out_has "GitHub secret ${n}_PASSWORD_FAKE: the value ends in a line break"
+done
 
 # A value that cannot be read stops the run before anything is sent; no value of it is shown.
 no_harbor() { rm -r "$STUB_STATE/secrets/harbor"; }

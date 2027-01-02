@@ -231,7 +231,7 @@ pg() {
         *"get secret postgres-cluster-app"*) answer "${APP:-present}" secret/app "$@" ;;
         *"get secret ro "*) answer "${RO:-${SECRET:-present}}" secret/ro "$@" ;;
         *"get deploy minio"*) answer "${MINIO:-present}" deployment/minio "$@" ;;
-        *"get secret s3 "*ACCESS*) answer "${S3_FIELDS:-present}" bWFya2VyLXMz "$@" ;;
+        *"get secret s3 "*ACCESS*) answer "${S3_FIELDS:-present}" "${S3_VALUE:-bWFya2VyLXMz}" "$@" ;;
         *"get secret"*) answer "${SECRET:-present}" secret/x "$@" ;;
         *"get pod"*) answer "${PODS:-present}" postgres-cluster-1 "$@" ;;
         *"rollout status"*) ;;
@@ -706,6 +706,9 @@ for st in fail forbidden; do
   check "MinIO: the plugin's key cannot be read ($st) -> exit 1, names the Secret, no MinIO user" \
     bash -c '[[ "$1" == *"Could not read Secret postgres/s3"*rc=1 && "$1" != *lacks* && ! -s "$2" ]]' _ "$out" "$CALLS"
 done
+out="$(S3_VALUE=bWFya2VyLXMzCg== COND=1 pg x x ensure_minio_bucket_and_user)"
+check "MinIO: a line break in the plugin's key -> exit 1, names the Secret, no MinIO user" \
+  bash -c '[[ "$1" == *"Secret postgres/s3: "*"has a line break"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
 out="$(MINIO=absent pg x x ensure_backup_object_store)"
 check "MinIO: absent -> exit 1, says that there is none" bash -c '[[ "$1" == *"there is no MinIO"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
 out="$(pg x x ensure_backup_object_store)"

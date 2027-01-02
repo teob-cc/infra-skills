@@ -310,7 +310,8 @@ if [[ "$SKIP_HARBOR" != "true" ]]; then
       HARBOR_USERNAME=$(kubectl -n "$NAMESPACE_HARBOR" get secret harbor-robot-runner -o jsonpath='{.data.username}' | base64 -d)
       provision::xtrace_off
       # shellcheck disable=SC2034  # read by name (provision::gh_secret_set)
-      HARBOR_PASSWORD=$(kubectl -n "$NAMESPACE_HARBOR" get secret harbor-robot-runner -o jsonpath='{.data.password}' | base64 -d)
+      HARBOR_PASSWORD=$(kubectl -n "$NAMESPACE_HARBOR" get secret harbor-robot-runner -o jsonpath='{.data.password}' | base64 -d && echo .)
+      HARBOR_PASSWORD=${HARBOR_PASSWORD%.}   # the dot keeps a line break at the end, which $(...) drops
       provision::xtrace_restore
       
       if [[ -z "$HARBOR_USERNAME" ]] || ! provision::is_set HARBOR_PASSWORD; then
@@ -347,7 +348,8 @@ if [[ "$SKIP_NEXUS" != "true" ]]; then
       NEXUS_USERNAME=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.username}' | base64 -d)
       provision::xtrace_off
       # shellcheck disable=SC2034  # read by name (provision::gh_secret_set)
-      NEXUS_PASSWORD=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' | base64 -d)
+      NEXUS_PASSWORD=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' | base64 -d && echo .)
+      NEXUS_PASSWORD=${NEXUS_PASSWORD%.}   # the dot keeps a line break at the end, which $(...) drops
       provision::xtrace_restore
       
       if [[ -z "$NEXUS_USERNAME" ]] || ! provision::is_set NEXUS_PASSWORD; then

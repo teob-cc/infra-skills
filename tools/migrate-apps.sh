@@ -222,13 +222,17 @@ phase_artifacts() {
 }
 
 # ---------------------------------------------------------------------------
-# Whether <source ns>/<name> and <target ns>/<name> hold the same data. Call it with xtrace off.
+# Whether <source ns>/<name> and <target ns>/<name> hold the same data: 0 yes, 1 no, 2 one of them could
+# not be read. Call it with xtrace off.
 same_secret_data() {  # source-namespace target-namespace name
-  [[ "$(ks -n "$1" get secret "$3" -o json | jq -cS .data | shasum)" == "$(kd -n "$2" get secret "$3" -o json | jq -cS .data | shasum)" ]]
+  local a b
+  a=$(ks -n "$1" get secret "$3" -o json | jq -cS '.data // {}') && [[ -n "$a" ]] || return 2
+  b=$(kd -n "$2" get secret "$3" -o json | jq -cS '.data // {}') && [[ -n "$b" ]] || return 2
+  [[ "$a" == "$b" ]]
 }
 
 phase_secrets() {
-  local n i from to names rc=0
+  local n i from to names same rc=0
   n=$(p '.secrets | length // 0')
   local desc=()
   for ((i = 0; i < n; i++)); do desc+=("$(p ".secrets[$i].from") -> $(p ".secrets[$i].to"): $(p ".secrets[$i].names | join(\" \")")"); done
@@ -240,9 +244,12 @@ phase_secrets() {
       if kd -n "$to" get secret "$s" >/dev/null 2>&1 \
          && [[ -z "$(kd -n "$to" get secret "$s" -o json | jq -r '.metadata.labels["infra-skills/migrated-from"] // empty')" ]]; then
         # Same name, not ours: an app of the target already owns it. Never overwrite blindly.
-        if provision::without_xtrace same_secret_data "$from" "$to" "$s"; then
-          log "secret $to/$s exists on $DST_ENV with identical data, left alone"
-        else err "secret $to/$s exists on $DST_ENV with different data and is not from a migration: skipped"; fi
+        same=0; provision::without_xtrace same_secret_data "$from" "$to" "$s" || same=$?
+        case $same in
+          0) log "secret $to/$s exists on $DST_ENV with identical data, left alone" ;;
+          1) err "secret $to/$s exists on $DST_ENV with different data and is not from a migration: skipped" ;;
+          *) err "secret $to/$s exists on $DST_ENV and could not be compared with $from/$s: skipped; run this phase again"; rc=1 ;;
+        esac
         continue
       fi
       ks -n "$from" get secret "$s" -o json \
