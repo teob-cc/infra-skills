@@ -48,13 +48,14 @@ has_yaml() { compgen -G "$1/*.y*ml" >/dev/null 2>&1; }
 
 # Normalised value view of a Secret manifest, so formatting differences (data vs
 # stringData, key order, comments) do not count as drift -- only values do. They are compared as base64.
+# A key that is in both counts with its value under stringData, which is the one Kubernetes takes.
 # Fails, without a message (jq's quotes the value), for a file that is not YAML or has a value under
 # data that is not base64.
 secret_values() {
   yq -o=json '.' "$1" 2>/dev/null | jq -S '{name: .metadata.name, ns: (.metadata.namespace // "default"),
-    v: (((.stringData // {}) | map_values(if type == "string" then @base64 else {plain: .} end))
-      + ((.data // {}) | map_values((. // "") | gsub("\\s"; "")
-          | if test("^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$") then . else error("not base64") end)))}' 2>/dev/null
+    v: (((.data // {}) | map_values((. // "") | gsub("\\s"; "")
+          | if test("^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$") then . else error("not base64") end))
+      + ((.stringData // {}) | map_values(if type == "string" then @base64 else {plain: .} end)))}' 2>/dev/null
 }
 
 # same_values <plaintext file> <decrypted file>: 0 when both hold the same values, 1 when they differ, 2

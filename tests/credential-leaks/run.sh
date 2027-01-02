@@ -1280,12 +1280,17 @@ both_files other stringData LEAKone stringData LEAKtwo
 both_files bad data 'LEAK not base64!' data 'LEAK other, not base64!'
 both_files plainbad data 'LEAK%%%' stringData LEAKgood
 both_files sopsbad stringData LEAKgood data 'LEAK%%%'
+# A key in both: Kubernetes takes the value under stringData.
+for f in covered hidden; do both_files $f stringData LEAKnew stringData LEAKnew; done
+printf 'data: {k: "%s"}\n' "$(b64 LEAKold)" >>"$FAKE/secrets.plain/drift-covered.yaml"
+for d in "$FAKE/secrets.plain" "$SOPS"; do printf 'data: {k: "%s"}\n' "$(b64 LEAKold)" >>"$d/drift-hidden.yaml"; done
+sed -i.bak s/LEAKnew/LEAKnewer/ "$FAKE/secrets.plain/drift-hidden.yaml"; rm "$FAKE/secrets.plain/drift-hidden.yaml.bak"
 listed() { # listed <tag> <file>: under which warning the file is
   awk -v f="$2" '/^WARNING/ { w = $0 } index($0, f) && /^ / { print w; n++ } END { if (!n) print "none" }' "$WORK/$1.stderr"; }
 both apply bash "$T/sops/apply.sh" fake
 for t in apply apply-x; do
-  for f in same wrapped; do check "$t: $f: no warning" test "$(listed $t "drift-$f.yaml")" = none; done
-  check "$t: other: the values differ" bash -c '[[ "$1" == *"values differ"* ]]' _ "$(listed $t drift-other.yaml)"
+  for f in same wrapped covered; do check "$t: $f: no warning" test "$(listed $t "drift-$f.yaml")" = none; done
+  for f in other hidden; do check "$t: $f: the values differ" bash -c '[[ "$1" == *"values differ"* ]]' _ "$(listed $t "drift-$f.yaml")"; done
   for f in bad plainbad sopsbad; do
     check "$t: $f: could not be compared" bash -c '[[ "$1" == *"could not be compared"* ]]' _ "$(listed $t "drift-$f.yaml")"
   done
