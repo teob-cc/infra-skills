@@ -350,6 +350,7 @@ if [[ "$TOKEN_MODE" == auto ]]; then
     warn "Joining with the server token, which also admits servers; --token bootstrap joins with a short-lived agent-only token instead."
   fi
 fi
+provision::xtrace_off  # the token
 case "$TOKEN_MODE" in
   agent)
     if [[ "$AGENT_TOKEN_STATE" != separate ]]; then
@@ -375,10 +376,12 @@ if [[ -z "$MASTER_NODE_TOKEN" ]]; then
   err "Could not read the ${TOKEN_MODE} token on the master as ${MASTER_SSH_USER}@${MASTER_SSH_HOST}"
   exit 1
 fi
+provision::xtrace_restore
 ok "Got K3s ${TOKEN_MODE} token (via ${MASTER_SSH_USER}@${MASTER_SSH_HOST})${BOOTSTRAP_TOKEN_ID:+, id ${BOOTSTRAP_TOKEN_ID}, valid ${JOIN_TOKEN_TTL:-30m}}"
 # Delete the bootstrap token when the script ends, joined or not: its job is done once the
 # node registered, and an unused one should not outlive the run.
 delete_bootstrap_token() {
+  provision::xtrace_restore  # the script can end in a stretch without the trace
   [[ -n "$BOOTSTRAP_TOKEN_ID" ]] || return 0
   ssh "${SSH_OPTS[@]}" "${MASTER_SSH_USER}@${MASTER_SSH_HOST}" "sudo k3s token delete ${BOOTSTRAP_TOKEN_ID} >/dev/null 2>&1" \
     && info "Bootstrap token ${BOOTSTRAP_TOKEN_ID} deleted" \
@@ -386,6 +389,19 @@ delete_bootstrap_token() {
   BOOTSTRAP_TOKEN_ID=""
 }
 trap delete_bootstrap_token EXIT
+
+# The token goes to the node on stdin, so that it is in no argument of ssh here or of sudo there.
+# Call agent_has_token with xtrace off. write_agent_token takes more sed expressions for the same file.
+AGENT_ENV_FILE=/etc/systemd/system/k3s-agent.service.env
+agent_has_token() {
+  printf "K3S_TOKEN='%s'\n" "$MASTER_NODE_TOKEN" | ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo grep -qxF -f - $AGENT_ENV_FILE"
+}
+write_agent_token() {
+  provision::xtrace_off
+  printf '%s\n' "$@" "s|^K3S_TOKEN=.*|K3S_TOKEN='${MASTER_NODE_TOKEN}'|" | ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \
+    "sudo sed -i -f - $AGENT_ENV_FILE && sudo systemctl daemon-reload"
+  provision::xtrace_restore
+}
 
 # A node that once held the server token keeps it in the agent env file until rewritten
 # below; if anyone untrusted had root on it meanwhile (on a tenant worker: a pod that escaped its
@@ -446,6 +462,7 @@ fi
 # or its secrets.sops copy: stringData.registry, .username, .password). The platform's
 # node-pull robot would let the tenant pull every private platform image.
 REGISTRIES_CHANGED=false
+provision::xtrace_off  # the registry credentials
 REGISTRIES_YAML=$(ssh "${SSH_OPTS[@]}" "${MASTER_SSH_USER}@${MASTER_SSH_HOST}" \
   "sudo cat /etc/rancher/k3s/registries.yaml 2>/dev/null" 2>/dev/null || true)
 if [[ -n "$TENANT" ]]; then
@@ -489,7 +506,7 @@ if [[ -n "$REGISTRIES_YAML" ]]; then
   fi
 fi
 unset REGISTRIES_YAML
-
+provision::xtrace_restore
 
 # --- Persist agent config (flannel-iface, labels, taints) ---
 # kubectl-applied labels/taints live on the node object and die with it (e.g. parked
@@ -544,14 +561,11 @@ if [[ -n "$LIVE_NODE" ]]; then
     # Switch a joined agent to the chosen token (e.g. off the server token). A bootstrap token
     # replaces only a server token: an agent joined with an expired one keeps working.
     TOKEN_SWITCHED=false
-    ENV_F=/etc/systemd/system/k3s-agent.service.env
-    TOKEN_CURRENT="sudo grep -qxF \"K3S_TOKEN='${MASTER_NODE_TOKEN}'\" $ENV_F"
-    [[ "$TOKEN_MODE" == bootstrap ]] && TOKEN_CURRENT="! sudo grep -q '::server:' $ENV_F"
-    if ! ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "$TOKEN_CURRENT" 2>/dev/null; then
+    TOKEN_CURRENT=(provision::without_xtrace agent_has_token)
+    [[ "$TOKEN_MODE" == bootstrap ]] && TOKEN_CURRENT=(ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "! sudo grep -q '::server:' $AGENT_ENV_FILE")
+    if ! "${TOKEN_CURRENT[@]}" 2>/dev/null; then
       info "Switching the agent to the ${TOKEN_MODE} token..."
-      ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo sed -i \
-        -e \"s|^K3S_TOKEN=.*|K3S_TOKEN='${MASTER_NODE_TOKEN}'|\" \
-        /etc/systemd/system/k3s-agent.service.env && sudo systemctl daemon-reload"
+      write_agent_token
       TOKEN_SWITCHED=true
     fi
     if [[ "$REGISTRIES_CHANGED" == "true" || "$TOKEN_SWITCHED" == "true" ]]; then
@@ -570,10 +584,7 @@ elif ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "test -x /usr/local/bin/k3s && test -f /
   # master's Tailscale IP changed or the cluster CA was rotated while parked, rewrite
   # both so the agent connects to the new one (a stale token's embedded CA hash makes
   # the agent spin in "activating" forever, hanging systemctl restart).
-  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo sed -i \
-    -e \"s|^K3S_URL=.*|K3S_URL='https://${MASTER_VLAN_IP_ADDR}:6443'|\" \
-    -e \"s|^K3S_TOKEN=.*|K3S_TOKEN='${MASTER_NODE_TOKEN}'|\" \
-    /etc/systemd/system/k3s-agent.service.env && sudo systemctl daemon-reload"
+  write_agent_token "s|^K3S_URL=.*|K3S_URL='https://${MASTER_VLAN_IP_ADDR}:6443'|"
   # --no-block: k3s-agent is Type=notify, so a restart blocks until the agent is ready —
   # an agent that can't validate its token never gets there and hangs the script. Let the
   # registration poll below time out with a diagnosable error instead.
