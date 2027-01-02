@@ -51,6 +51,57 @@ secret_values() {
     v: (((.stringData // {}) + ((.data // {}) | with_entries(.value |= @base64d))))}'
 }
 
+# same_values <file> <file>: true when both hold the same values. Without xtrace: it prints them.
+same_values() { provision::without_xtrace _same_values "$@"; }
+_same_values() { [[ "$(secret_values "$1")" == "$(secret_values "$2")" ]]; }
+
+# kubectl's error can quote the Secret that it rejects, so its text is not shown: apply_failure
+# <text> says which files and objects it names and what kind of failure it is.
+apply_failure() {
+  local text="$1" f files="" objects kinds=""
+  echo "Error: kubectl apply failed (kubectl's error is not shown, it can hold the secrets)." >&2
+  for f in "${manifests[@]}"; do
+    [[ "$text" != *"/${f##*/}"* ]] || files+=" ${f##*/}"
+  done
+  objects=$(grep -oE '[A-Za-z.]+ "[a-z0-9.-]+" (is invalid|is forbidden|not found)|(^|, )Name: "[a-z0-9.-]+", Namespace: "[a-z0-9.-]*"' <<< "$text" \
+    | sed -E 's/^([A-Za-z.]+) "([a-z0-9.-]+)" .*$/\1 \2/; s/^(, )?Name: "([a-z0-9.-]+)", Namespace: "([a-z0-9.-]*)"$/\3\/\2/' \
+    | sort -u | paste -sd, - | sed 's/,/, /g')
+  kind_if() { if grep -qiE "$1" <<< "$text"; then kinds+="${kinds:+; }$2"; fi; }
+  kind_if 'unable to connect|connection refused|was refused|no such host|i/o timeout|TLS handshake' "the cluster does not answer"
+  kind_if 'must be logged in|unauthorized' "the login is not accepted"
+  kind_if '^Error from server \(Forbidden\)' "not allowed (Forbidden)"
+  kind_if '^Error from server \(NotFound\)' "not found (a namespace, or a kind without its CRD)"
+  kind_if 'no matches for kind' "a kind that the cluster does not know (its CRD is not installed)"
+  kind_if 'no objects passed' "no manifest in the file"
+  kind_if 'illegal base64' "a value under 'data' is not base64"
+  kind_if 'cannot unmarshal' "a value of the wrong type (quote numbers, true and false)"
+  kind_if 'error parsing|error converting YAML|yaml: ' "not valid YAML"
+  kind_if 'error validating|unknown field|apiVersion not set|kind not set' "the manifest does not pass validation"
+  kind_if '" is invalid: |field is immutable' "a field that the API server refuses"
+  kind_if '^Error from server \((BadRequest|Conflict|InternalError|Timeout|ServiceUnavailable|TooManyRequests)\)' "an error of the API server"
+  echo "       File(s):   ${files:- kubectl names none}" >&2
+  [[ -z "$objects" ]] || echo "       Object(s):  ${objects}" >&2
+  echo "       Kind:       ${kinds:-not recognised}" >&2
+  echo "       To see kubectl's own text, apply that file by hand in a private terminal." >&2
+}
+
+# apply_secrets: kubectl apply of $apply_target. What was applied goes to stdout as it comes; kubectl's
+# messages are caught, and of those only the harmless one about a missing annotation is shown.
+apply_secrets() { provision::without_xtrace _apply_secrets; }
+_apply_secrets() {
+  local text rc=0
+  # shellcheck disable=SC2086
+  { text=$(kubectl apply $DRY_RUN -f "$apply_target" 2>&1 >&3 3>&-) || rc=$?; } 3>&1
+  if (( rc )); then apply_failure "$text"; return 1; fi
+  [[ -n "$text" ]] || return 0
+  local known='^Warning: resource [a-z0-9./-]+ is missing the kubectl\.kubernetes\.io/last-applied-configuration annotation'
+  grep -E "$known" <<< "$text" >&2
+  if grep -qvE "$known|^$" <<< "$text"; then
+    echo "Warning: kubectl gave a message that is not shown here, it can hold the secrets. The secrets are applied." >&2
+  fi
+  return 0
+}
+
 apply_target=""
 tmp_dir=""
 manifest_dir=""
@@ -111,7 +162,7 @@ elif [[ -d "$ENCRYPTED_DIR" ]] && has_yaml "$ENCRYPTED_DIR"; then
       [[ -n "$FILE_NAME" && "$b" != "$FILE_NAME" ]] && continue
       if [[ ! -f "$ENCRYPTED_DIR/$b" ]]; then unencrypted+=("$b"); continue; fi
       [[ -f "$tmp_dir/$b" ]] || continue
-      if [[ "$(secret_values "$p")" != "$(secret_values "$tmp_dir/$b")" ]]; then differing+=("$b"); fi
+      if ! same_values "$p" "$tmp_dir/$b"; then differing+=("$b"); fi
     done
     if (( ${#unencrypted[@]} )); then
       echo "WARNING: in secrets.plain but never encrypted -> NOT applied:" >&2
@@ -168,6 +219,6 @@ if [[ -d "$apply_target" ]]; then
   (( ${#skipped[@]} )) && echo "Skipping non-manifest file(s) (no 'kind:'; read directly by the scripts): ${skipped[*]}"
   apply_target="$manifest_dir"
 fi
-# shellcheck disable=SC2086
-kubectl apply $DRY_RUN -f "$apply_target" || exit 1
+if [[ -d "$apply_target" ]]; then manifests=("$apply_target"/*.y*ml); else manifests=("$apply_target"); fi
+apply_secrets || exit 1
 echo "Secrets applied from: $apply_target"
