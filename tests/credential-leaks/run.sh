@@ -319,6 +319,20 @@ each authkey-fails "curl's message is shown" out_has "curl: (18) transfer closed
 set_token() { sed -i.bak 's/HCLOUD_TOKEN=\$1/HCLOUD_TOKEN=LEAKhcloud/' "$WORK/hcloud.sh"; }; set_token
 odd_answers hcloud root_password
 each hcloud-fails "the exit code is named" out_has "last: (curl failed with exit code 18)"
+# The answer that creates a server holds its root password, and the trace is on in the caller.
+{ fn "$C" hcloud::api hcloud::last_error hcloud::create_server; echo 'HCLOUD_API=https://api.hetzner.cloud/v1 HCLOUD_TOKEN=x HCLOUD_LABELS_JSON={}
+    hcloud::create_server n1 cx33 ubuntu-24.04 hel1 11 "#cloud-config" || echo "rc: $?"
+    echo "set: ${HCLOUD_SERVER_ID:-} ${HCLOUD_PUBLIC_IP:-} ${HCLOUD_CREATE_ACTION_ID:-}"
+    rebuilt=$(hcloud::api POST /servers/7/actions/rebuild "{}") || :; echo "rebuild: $rebuilt"'; } | piece hcloud-create
+created='{"server":{"id":7,"public_net":{"ipv4":{"ip":"192.0.2.9"}}},"action":{"id":8},"root_password":"LEAKroot"}'
+export STUB_CODE=201
+STUB_ANSWER=$created both hcloud-create bash "$WORK/hcloud-create.sh"
+each hcloud-create "id, address and action are set" out_has "set: 7 192.0.2.9 8"
+each hcloud-create "another call's answer has the rest" out_has 'rebuild: {"server":{"id":7,'
+STUB_ANSWER=${created%??} both hcloud-create-cut bash "$WORK/hcloud-create.sh"
+each hcloud-create-cut "fails" out_has "rc: 1"
+each hcloud-create-cut "says that the server may exist" out_has "The server may exist"
+unset STUB_CODE
 # Harbor: the answer that creates the robot account of the runners holds its secret.
 harbor_robot=$(awk '/^  info "Creating robot account .runner. for GitHub Actions/ { on = 1 } on { print } /Failed to create robot account/ { last = 1 } last && /^}/ { exit }' "$T/k3s/harbor.sh")
 { echo 'NAMESPACE_HARBOR=harbor api_url=https://harbor.fake.example.com/api/v2.0 curl_args=(-sS) admin_password=x

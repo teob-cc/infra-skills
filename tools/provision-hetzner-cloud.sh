@@ -667,7 +667,9 @@ function hcloud::redact_body(){
 # Curl wrapper for the Hetzner Cloud API.
 # Usage: hcloud::api METHOD PATH [JSON_BODY]
 # The token goes to curl through a config on a file descriptor and the body through a 0600 temp file,
-# so neither shows up in the process list.
+# so neither shows up in the process list. The answer that creates or rebuilds a server holds its root
+# password, which nothing here uses: it is left out of the body, so that no caller, message or trace has it. Of
+# an answer that is not JSON the caller gets only the size (provision::redacted_answer).
 # --dry-run: a GET runs when a token is loaded (read-only) and is only printed otherwise; every other
 # method is printed and never sent, and answers with a stand-in so the plan can go on.
 function hcloud::api__impl(){
@@ -716,9 +718,9 @@ function hcloud::api__impl(){
   fi
 
   http=$(printf "%s" "$response" | tail -n1)
-  body=$(printf "%s\n" "$response" | sed '$d')
+  body=$(printf "%s\n" "$response" | sed '$d' | provision::redacted_answer)
   HCLOUD_LAST_HTTP="$http"
-  HCLOUD_LAST_BODY=$(printf '%s' "$body" | provision::redacted_answer)
+  HCLOUD_LAST_BODY="$body"
 
   dbg "HCLOUD status=${http}"
   if [[ ${#HCLOUD_LAST_BODY} -lt 500 ]]; then
@@ -1031,7 +1033,12 @@ function hcloud::create_server(){
   fi
 
   local server_id public_ip
-  server_id=$(printf '%s' "$create_out" | jq -r '.server.id' 2>/dev/null)
+  server_id=$(printf '%s' "$create_out" | jq -r '.server.id // empty' 2>/dev/null) || server_id=""
+  if [[ -z "$server_id" ]]; then
+    err "Hetzner accepted the request for server '${name}', but its answer has no server id: ${create_out:-(empty)}"
+    err "The server may exist: look for it in the Hetzner console before you run this again"
+    return 1
+  fi
   public_ip=$(printf '%s' "$create_out" | jq -r '.server.public_net.ipv4.ip' 2>/dev/null)
 
   ok "Created server '${name}' (ID: ${server_id}, IP: ${public_ip})"
