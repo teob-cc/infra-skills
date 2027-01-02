@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # Runs the real tool of the name it is called by (run.sh copies it to jq, yq, openssl, ...) and logs its
-# arguments. `openssl rand` gives STUB_RAND, and the file with the first Nexus password holds STUB_INITIAL.
+# arguments. The file with the first Nexus password holds STUB_INITIAL. `openssl rand` gives STUB_RAND: one of
+# 32 characters stands for a good answer, and is repeated to the length that was asked for (1eaf1eaf... for
+# hex), without the last STUB_RAND_CUT characters; any other is given as it is.
 # xargs without a command starts /bin/echo with its input as arguments: that is logged too.
 name=${0##*/}
 printf '%s %s\n' "$name" "$*" >>"${STUB_LOG:?}"
 real=$(PATH=$REAL_PATH command -v "$name")   # PATH stays: what env or xargs starts must be a stand-in too
-if [[ $name == openssl && ${1:-} == rand ]]; then printf '%s\n' "$STUB_RAND"; exit; fi
+if [[ $name == openssl && ${1:-} == rand ]]; then
+  v=$STUB_RAND n=${!#}
+  if [[ ${#v} -eq 32 ]]; then
+    if [[ $2 == -hex ]]; then v=1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf n=$((n*2)); else n=$(((n+2)/3*4)); fi
+    v=$v$v$v; v=${v:0:n-${STUB_RAND_CUT:-0}}
+  fi
+  printf '%s\n' "$v"; exit
+fi
 if [[ $name == cat && ${1:-} == /nexus-data/admin.password ]]; then printf '%s' "${STUB_INITIAL:-}"; exit; fi
 if [[ $name == xargs && $# -eq 0 ]]; then
   input=$(/bin/cat); printf '/bin/echo %s\n' "$input" >>"$STUB_LOG"

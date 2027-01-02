@@ -8,8 +8,8 @@ import base64
 import re
 import sys
 
-# The marker that every made-up secret starts with, a GitHub JWT, a PEM key.
-MARKS = (b"LEAK", b"eyJhbGci", b"PRIVATE KEY")
+# The marker that every made-up secret starts with, that of one in hex, a GitHub JWT, a PEM key.
+MARKS = (b"LEAK", b"1eaf1eaf1eaf", b"eyJhbGci", b"PRIVATE KEY")
 RUN = re.compile(rb"[A-Za-z0-9+/_-]{6,}")
 
 

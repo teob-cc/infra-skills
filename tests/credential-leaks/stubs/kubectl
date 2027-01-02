@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stand-in for kubectl. Arguments go to STUB_LOG. Secrets are folders, STUB_STATE/secrets/<ns>/<name>/<key>:
-# `get secret` reads them, `create secret generic` and `apply` (a file or a folder) write them, `delete secret`
+# `get secret` reads them, `create` and `apply` (a file or a folder) write them, `delete secret`
 # removes them, `patch secret` changes one. As the API server does, `apply` refuses a value that is not a string. STUB_APPLY_FAILS,
 # STUB_CREATE_FAILS and STUB_DELETE_FAILS make these fail, with the Secret in the error; STUB_NS_FAILS is a namespace that cannot be made. `exec` of curl and cqlsh goes to their
 # stand-ins and of `sh -c` to a real sh (in a container: the arguments there are logged as well); of another
@@ -38,7 +38,7 @@ case "$1 $2" in
   "get secret")
     dir="$STUB_STATE/secrets/$ns/$3"
     if [[ $line == *" -o json "* && -d $dir ]]; then
-      for k in "$dir"/*; do jq -n --arg k "${k##*/}" --arg v "$(base64 <"$k" | tr -d '\n')" '{($k): $v}'; done | jq -s --arg n "$3" --arg ns "$ns" '{metadata: {name: $n, namespace: $ns}, type: "Opaque", data: add}'; exit
+      for k in "$dir"/*; do jq -n --arg k "${k##*/}" --arg v "$(base64 <"$k" | tr -d '\n')" '{($k): $v}'; done | jq -s --arg n "$3" --arg ns "$ns" '{apiVersion: "v1", kind: "Secret", metadata: {name: $n, namespace: $ns}, type: "Opaque", data: add}'; exit
     fi
     [[ -d $dir || $line != *--ignore-not-found* ]] || exit 0
     [[ -d $dir ]] || { echo "Error from server (NotFound): secrets \"$3\" not found" >&2; exit 1; }
@@ -59,6 +59,7 @@ case "$1 $2" in
     done
     if [[ -z $dry && -n ${STUB_CREATE_FAILS:-} ]]; then echo "error: the patch: $(jq -r '.data[] | @base64d' <<<"$doc")" >&2; exit 1; fi
     if [[ -n $dry ]]; then printf '%s\n' "$doc"; else store <<<"$doc"; echo "secret/$name created"; fi ;;
+  "create -f") yq -o=json . | store ;;   # JSON or YAML on stdin
   "patch secret")   # patch secret <name> --type merge, and -p <JSON> or --patch-file /dev/stdin
     patch=${!#}; [[ $line != *" --patch-file /dev/stdin "* ]] || patch=$(cat)
     if [[ -n ${STUB_APPLY_FAILS:-} ]]; then echo "error: the patch: $patch" >&2; exit 1; fi

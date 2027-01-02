@@ -561,7 +561,7 @@ for STUB_NEXUS_USERS in '[]' '[{"userId":"vpn-reader"}]'; do
   export STUB_NEXUS_USERS
   t=awg-new; [[ $STUB_NEXUS_USERS == '[]' ]] || t=awg-reset
   both $t bash "$WORK/awg.sh"
-  pass=LEAKrandGen1abcdefghijklmnopq   # STUB_RAND without /, + and =, as the script makes it
+  pass=LEAKrandGen1abcdefghijklmnopqLEA   # 30 bytes of the stand-in without /, + and =, cut to 32, as the script makes it
   if [[ $t == awg-new ]]; then
     each $t "the user is made with the new password" sent POST /security/users "admin:$ADMIN_PW" \
       '{"userId":"vpn-reader","firstName":"VPN","lastName":"Reader","emailAddress":"vpn-reader@local","password":"'$pass'","status":"active","roles":["vpn-read"]}'
@@ -796,8 +796,50 @@ check "app-refused: the run fails" rc_is app-refused 1
 check "app-refused: says what failed" out_has app-refused "Failed to set the password of role 'app1'"
 check "app-refused: no file is written" test ! -e "$app_file"
 check "app-refused: no Secret is written" test ! -e "$WORK/app-refused.state/secrets/default"
-check "app-refused: no keyspace is made" hasnt "$WORK/app-refused.state/cql.log" "CREATE KEYSPACE"
 check "app-refused: no secret in the output" no_secret "$WORK/app-refused.out"
+# What can fail without Scylla is done before anything is changed there, and the password of a role that exists
+# is the last change: whatever fails before it, the old password works, and a failure after it says so.
+old_app_secret() { cql_secret; secret default app1-cassandra CASSANDRA_PASSWORD LEAKold; }
+BEFORE=old_app_secret
+echo 'the old file' >"$app_file"
+STUB_CQL_REFUSES='CREATE ROLE*' run app-norole bash -x "$WORK/scylla-app.sh" app1
+STUB_CQL_REFUSES='CREATE KEYSPACE*' run app-nokeyspace bash -x "$WORK/scylla-app.sh" app1
+STUB_CQL_REFUSES='GRANT*' run app-nogrant bash -x "$WORK/scylla-app.sh" app1
+STUB_CQL_REFUSES='ALTER ROLE app1*' run app-nopassword bash -x "$WORK/scylla-app.sh" app1
+STUB_NS_FAILS=1 run app-nons bash -x "$WORK/scylla-app.sh" app1
+for t in norole nokeyspace nogrant nopassword nons; do
+  check "app-$t: the run fails" rc_is "app-$t" 1
+  check "app-$t: the file is as it was" got "$app_file" $'the old file\n'
+  check "app-$t: the Secret is as it was" state_got "app-$t" secrets/default/app1-cassandra/CASSANDRA_PASSWORD LEAKold
+done
+for t in norole nokeyspace nogrant; do
+  check "app-$t: the role keeps its password" hasnt "$WORK/app-$t.state/cql.log" "ALTER ROLE app1"
+  check "app-$t: says so" out_has "app-$t" "The password of a role that existed is as it was"
+done
+check "app-nons: nothing is changed in Scylla" test ! -e "$WORK/app-nons.state/cql.log"
+mv "$FAKE/secrets.plain" "$WORK/plain.kept"; : >"$FAKE/secrets.plain"   # a folder that cannot be written
+run app-nofile bash -x "$WORK/scylla-app.sh" app1
+rm "$FAKE/secrets.plain"; mv "$WORK/plain.kept" "$FAKE/secrets.plain"
+mv "$app_file" "$WORK/app.kept"; mkdir "$app_file"   # the file itself cannot be written
+run app-badfile bash -x "$WORK/scylla-app.sh" app1
+rm -r "$app_file"; mv "$WORK/app.kept" "$app_file"
+for t in nofile badfile; do
+  check "app-$t: the run fails" rc_is "app-$t" 1
+  check "app-$t: nothing is changed in Scylla" test ! -e "$WORK/app-$t.state/cql.log"
+  check "app-$t: says so" out_has "app-$t" "nothing was changed for role 'app1' in Scylla"
+done
+chmod 640 "$app_file"
+STUB_APPLY_FAILS=1 run app-noapply bash -x "$WORK/scylla-app.sh" app1
+check "app-noapply: the run fails" rc_is app-noapply 1
+check "app-noapply: says that the old password is gone" out_has app-noapply "the old one no longer works. A re-run sets a new one."
+check "app-noapply: the file has the new password" yaml_is "$app_file" .stringData.CASSANDRA_PASSWORD "$rotated"
+check "app-noapply: the file keeps its mode" test -n "$(find "$app_file" -perm 640)"
+rm "$app_file"; : >"$WORK/mode-of-a-new-file"; run app-new bash "$WORK/scylla-app.sh" app1
+check "app-new: the password is the last statement" state_got app-new cql.statement "ALTER ROLE app1 WITH PASSWORD = '$rotated';"$'\n'
+check "app-new: a new file has the usual mode" test "$(ls -l "$app_file" | cut -c1-10)" = "$(ls -l "$WORK/mode-of-a-new-file" | cut -c1-10)"
+for t in norole nokeyspace nogrant nopassword nons nofile badfile noapply; do check "app-$t: no secret in the output" no_secret "$WORK/app-$t.out"; done
+check "app: no other file is left" test -z "$(find "$FAKE" -name '*.new')"
+BEFORE=cql_secret
 run app-cassandra bash "$WORK/scylla-app.sh" cassandra
 check "app-cassandra: refused" rc_is app-cassandra 1
 check "app-cassandra: before anything is changed" test ! -e "$WORK/app-cassandra.state/cql.log"
@@ -847,15 +889,19 @@ for k in root operator monitor replication orchestrator heartbeat xtrabackup; do
   check "mysql-new: the Secret has $k" state_got mysql-new "secrets/mysql/mysql-cluster-secrets/$k" "$STUB_RAND"
 done
 rand_fails() { # rand_fails <tag> <piece> <file that must not be there> <argument...>
-  local t=$1 p=$2 f=$3 r i=0; shift 3
-  for r in "" LEAKcut; do i=$((i+1))
-    rm -f "$app_file" "$db_file" "$FAKE"/secrets.plain/app1-kafka.secret.yaml
-    STUB_RAND=$r run "$t-$i" bash "$WORK/$p.sh" "$@"
+  local t=$1 p=$2 f=$3 r i=0 cut="" files; shift 3
+  for r in "" LEAKcut "$STUB_RAND"; do i=$((i+1))   # nothing, a few characters, all but the last three
+    [[ $r != "$STUB_RAND" ]] || cut=3
+    rm -f "$app_file" "$db_file" "$FAKE"/secrets.plain/{app1-kafka.secret,awg.secret,pg-s3,pg-ro}.yaml
+    files=$(ls "$FAKE/secrets.plain")
+    STUB_RAND=$r STUB_RAND_CUT=$cut run "$t-$i" bash "$WORK/$p.sh" "$@"
     check "$t-$i: the run fails" rc_is "$t-$i" 1
     check "$t-$i: says why" out_has "$t-$i" "openssl rand gave no usable random value"
     check "$t-$i: nothing is changed" test ! -e "$WORK/$t-$i.state/$f"
-    check "$t-$i: no Secret is written" bash -c '! grep -qE "^kubectl .*(apply|create secret)" "$1"' _ "$WORK/$t-$i.args"
-    check "$t-$i: no file is written" test -z "$(ls "$app_file" "$db_file" "$FAKE/secrets.plain/app1-kafka.secret.yaml" 2>/dev/null)"
+    check "$t-$i: no Secret is written" bash -c '! grep -qE "^kubectl .*(apply|create (secret|-f))" "$1"' _ "$WORK/$t-$i.args"
+    check "$t-$i: nothing is sent" bash -c '! grep -qE "^(POST|PUT|DELETE)" "$1"' _ "$WORK/$t-$i.state/http"
+    check "$t-$i: no file is written" test "$(ls "$FAKE/secrets.plain")" = "$files"
+    check "$t-$i: no secret in the output" no_secret "$WORK/$t-$i.out"
   done
 }
 BEFORE=default_password rand_fails rand-rotate rotate cql.log
@@ -865,10 +911,88 @@ BEFORE=mysql_root_secret rand_fails rand-mysql mysql-app mysql.sql app1
 rand_fails rand-mysql-new mysql-new none
 rand_fails rand-kafka kafka none provision_credentials app1
 
+# The same for the other scripts that make a value, and each value has the form it always had: base64 or hex, the
+# characters that are taken out, the length. One that exists is kept.
+long=$STUB_RAND$STUB_RAND hex=1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf1eaf
+b64_of() { local v=${long:0:($1+2)/3*4}; printf '%s' "$v" | tr -d "${2:-.}" | cut -c1-"${3:-99}"; } # <bytes> [<characters taken out>] [<length>]
+makes() { # makes <piece> <namespace/Secret/key> <value>...: what a run without that Secret writes, and that one with it keeps it
+  local p=$1 s n=0; shift
+  run "new-$p" bash "$WORK/$p.sh"; check "new-$p: ends well" rc_is "new-$p" 0
+  made=("$@")
+  while [[ $# -gt 0 ]]; do check "new-$p: $1 has the form it always had" state_got "new-$p" "secrets/$1" "$2"; shift 2; done
+  BEFORE=kept_secrets run "kept-$p" bash "$WORK/$p.sh"; check "kept-$p: ends well" rc_is "kept-$p" 0
+  for ((n=0; n<${#made[@]}; n+=2)); do check "kept-$p: ${made[n]} keeps its value" state_got "kept-$p" "secrets/${made[n]}" LEAKkept; done
+  rand_fails "rand-$p" "$p" none
+}
+kept_secrets() { local n; for ((n=0; n<${#made[@]}; n+=2)); do IFS=/ read -r ns name key <<<"${made[n]}"; secret "$ns" "$name" "$key" LEAKkept; done; }
+store() { printf 'provision::apply_secret_value %s %s %s %s\n' "$@"; }   # the step after it, as far as it matters here
+{ echo 'NAMESPACE_HARBOR=harbor PRIVACY_ONLY=false; unset HARBOR_ADMIN_PASSWORD'; fn "$T/k3s/harbor.sh" resolve_admin_password
+  echo 'provision::without_xtrace resolve_admin_password'; store harbor harbor-core HARBOR_ADMIN_PASSWORD HARBOR_ADMIN_PASSWORD; } | piece harbor-admin
+makes harbor-admin harbor/harbor-core/HARBOR_ADMIN_PASSWORD "$(b64_of 32)"
+{ echo 'NAMESPACE_OBSERVABILITY=observability; unset GRAFANA_ADMIN_PASSWORD'; fn "$T/k3s/observability.sh" resolve_grafana_admin_password
+  grep '^ *resolve_grafana_admin_password ||' "$T/k3s/observability.sh"; store observability grafana admin-password GRAFANA_ADMIN_PASSWORD; } | piece grafana-admin
+makes grafana-admin observability/grafana/admin-password "$(b64_of 32 '/=' 24)"
+{ echo 'NAMESPACE_OBSERVABILITY=observability UCE_GRAFANA_PG_SECRET=grafana-pg UCE_PG_RO_ROLE=grafana_ro UCE_PG_DATABASE=app; unset UCE_GRAFANA_PG_PASSWORD'
+  fn "$T/k3s/observability.sh" opaque_secret_object ensure_grafana_pg_readonly; grep '^ *ensure_grafana_pg_readonly ||' "$T/k3s/observability.sh"; } | piece grafana-role
+makes grafana-role observability/grafana-pg/password "$(b64_of 32 '=/+' 32)"
+rand_fails rand-grafana-role grafana-role exec.stdin
+{ echo 'NAMESPACE_OBSERVABILITY=observability PROMETHEUS_EXPORT_SECRET=export PROMETHEUS_EXPORT_USER=grafana'
+  echo 'prometheus_export_store_secret() { kubectl apply -f -; }'; fn "$T/k3s/observability.sh" prometheus_export_secret_object prometheus_export_ensure_secret
+  echo 'if ! prometheus_export_ensure_secret; then exit 1; fi'; } | piece export
+run new-export bash "$WORK/export.sh"
+check "new-export: the password has the form it always had" state_got new-export secrets/observability/export/password "$(b64_of 48 '=/+' 40)"
+rand_fails rand-export export none
+{ echo 'NAMESPACE=gpu SECRET_NAME=gpu-token'; awk '/^# --- Token/ { on = 1 } on { print } on && /^provision::xtrace_restore/ { exit }' "$T/k3s/setup-gpu-controld.sh"
+  store gpu gpu-token token TOKEN; } | piece gpu-token
+makes gpu-token gpu/gpu-token/token "$hex"
+{ echo 'NAMESPACE_ARGOCD=argocd'; fn "$T/k3s/argocd.sh" read_webhook_secret; echo 'read_webhook_secret || exit 1'
+  store argocd argocd-secret webhook.github.secret ARGOCD_WEBHOOK_SECRET; } | piece webhook
+makes webhook argocd/argocd-secret/webhook.github.secret "${hex:0:40}"
+{ echo 'NS=minio'; fn "$T/k3s/minio.sh" create_root_secret; sed -n '/^live_root=/,/^fi$/p' "$T/k3s/minio.sh"; } | piece minio
+makes minio minio/minio-root/MINIO_ROOT_PASSWORD "$(b64_of 36 '/+=' 40)" minio/minio-root/MINIO_ROOT_USER admin-1eaf1eaf
+{ echo 'NAMESPACE_SSO=sso'; fn "$T/k3s/identity.sh" read_pomerium_secrets; echo 'provision::without_xtrace read_pomerium_secrets || exit 1'
+  echo 'printf "{\"kind\": \"Secret\", \"metadata\": {\"name\": \"pomerium-secrets\", \"namespace\": \"sso\"}, \"stringData\": {\"sharedSecret\": \"%s\", \"cookieSecret\": \"%s\"}}" "$POMERIUM_SHARED_SECRET" "$POMERIUM_COOKIE_SECRET" | kubectl apply -f -'; } | piece pomerium
+makes pomerium sso/pomerium-secrets/sharedSecret "$(b64_of 32)" sso/pomerium-secrets/cookieSecret "$(b64_of 32)"
+{ echo 'provision::_dex_config() { jq -n "{metadata: {resourceVersion: \"1\"}, data: {\"config.yaml\": \"issuer: x\\nstaticClients: []\\n\"}}"; }'
+  echo 'provision::_dex_client_k8s_secret() { :; }; provision::_dex_loaded_hash() { echo h; }; provision::dex_register_client app App https://app.example.com/cb'; } | piece dex-client
+rand_fails rand-dex-client dex-client none
+{ echo 'NAMESPACE_POSTGRES=postgres PG_BACKUP_BUCKET=b PG_BACKUP_S3_USER=u PG_BACKUP_S3_SECRET=pg-s3 PG_BACKUP_SOPS_FILE=pg-s3.yaml'
+  echo 'PG_READONLY_ROLE=ro PG_READONLY_SECRET=pg-ro PG_READONLY_SOPS_FILE=pg-ro.yaml REPO_ROOT=$ENVS_ROOT'
+  fn "$T/k3s/postgres.sh" secret_manifest yaml_objects secret_in_file saved_copy only_secret ensure_generated_secret pg_backup_s3_manifest ensure_backup_s3_secret \
+    pg_readonly_manifest ensure_pg_readonly_secret ensure_cluster_login_secret; } >"$WORK/pg-made"
+{ cat "$WORK/pg-made"; echo 'ensure_backup_s3_secret || exit 1'; } | piece pg-s3
+{ cat "$WORK/pg-made"; echo 'ensure_pg_readonly_secret || exit 1'; } | piece pg-ro
+{ cat "$WORK/pg-made"; echo 'provision::without_xtrace ensure_cluster_login_secret login app || exit 1'; } | piece pg-login
+rm -f "$FAKE"/secrets.plain/pg-*.yaml
+makes pg-s3 postgres/pg-s3/ACCESS_SECRET_KEY "$(b64_of 48 '/+=' 40)"
+makes pg-ro postgres/pg-ro/password "$(b64_of 36 '/+=' 40)"
+makes pg-login postgres/login/password "$(b64_of 24)"
+STUB_NEXUS_USERS='[]' rand_fails rand-awg awg none
+{ echo "$nexus_vars"; fn "$T/k3s/nexus.sh" nexus_curl configure_nexus_security; grep '^configure_nexus_security' "$T/k3s/nexus.sh"; } | piece nexus-user
+for c in "" LEAKcut "$STUB_RAND"; do
+  cut=""; [[ $c != "$STUB_RAND" ]] || cut=3; t="rand-nexus-${#c}"
+  STUB_RAND=$c STUB_RAND_CUT=$cut run "$t" bash "$WORK/nexus-user.sh"
+  check "$t: the run fails" rc_is "$t" 1
+  check "$t: says why" out_has "$t" "openssl rand gave no usable random value"
+  check "$t: says that the user is not made" out_has "$t" "No password for the deployment user 'deployment': it is not created"
+  check "$t: and it is not" bash -c '! grep -q "^POST.*/security/users" "$1"' _ "$WORK/$t.state/http"
+  check "$t: no Secret is written" bash -c '! grep -qE "^kubectl .*(apply|create (secret|-f))" "$1"' _ "$WORK/$t.args"
+done
+# A machine without openssl: base64 comes from /dev/urandom, hex is refused.
+{ echo 'command() { [[ "$*" != "-v openssl" ]] || return 1; builtin command "$@"; }; openssl() { return 127; }'
+  echo 'for n in 24 32 48; do provision::random_base64 V $n; W=$V; provision::random_base64 V $n; [[ $V != "$W" ]] || exit 1; echo "$n: ${#V}"; done'
+  echo 'V=kept; provision::random_hex V 4 || echo "hex: refused, $V"'
+  echo 'head() { builtin printf short; }; provision::random_base64 V 24 || echo "base64: refused, $V"'; } | piece no-openssl
+run no-openssl bash "$WORK/no-openssl.sh"
+check "no-openssl: base64 has its full length, and another value each time" has "$WORK/no-openssl.stdout" $'24: 32\n32: 44\n48: 64'
+check "no-openssl: hex is refused, and the variable is left alone" has "$WORK/no-openssl.stdout" "hex: refused, kept"
+check "no-openssl: a short read is refused too" has "$WORK/no-openssl.stdout" "base64: refused, kept"
+check "no-openssl: and the error names what was read" out_has no-openssl "/dev/urandom (there is no openssl) gave no usable random value"
+
 # Grafana's read-only role in PostgreSQL: a run that cannot write the Secret, and the one after it.
 { echo 'NAMESPACE_OBSERVABILITY=observability UCE_GRAFANA_PG_SECRET=grafana-pg UCE_PG_RO_ROLE=grafana_ro UCE_PG_DATABASE=app'
   fn "$T/k3s/observability.sh" opaque_secret_object ensure_grafana_pg_readonly
-  echo 'role_pw() { sed -n "s/^.set pw .\(.*\).$/\1/p" "$STUB_STATE/exec.stdin"; }'
+  printf 'role_pw() { python3 -I %q "$STUB_STATE/exec.stdin" pw; }\n' "$HERE/psql-set.py"   # as psql reads it
   echo 'STUB_APPLY_FAILS=1 ensure_grafana_pg_readonly; role_pw >"$STUB_STATE/role.1"; unset UCE_GRAFANA_PG_PASSWORD'
   echo 'ensure_grafana_pg_readonly; role_pw >"$STUB_STATE/role.2"'; } | piece grafana-pg
 old_role() { secret observability grafana-pg password LEAKold; }
@@ -881,6 +1005,16 @@ check "grafana-pg: says that a re-run repairs it" out_has grafana-pg "A re-run r
 check "grafana-pg: the re-run gives the role the Secret's password" state_got grafana-pg role.2 $'LEAKold\n'
 check "grafana-pg: which the Secret still has" state_got grafana-pg secrets/observability/grafana-pg/password LEAKold
 check "grafana-pg: no secret in the output" no_secret "$WORK/grafana-pg.out"
+# The role's password is the one of the Secret, whatever characters it has.
+{ sed '/^STUB_APPLY_FAILS=1/,$d' "$WORK/grafana-pg.sh"; echo 'ensure_grafana_pg_readonly; role_pw >"$STUB_STATE/role"'; } >"$WORK/grafana-pg-odd.sh"
+i=0
+for v in "$PG_PW" 'LEAK\' "LEAK\\'" "LEAK''\\x41\\101\\n" "LEAK:'pw' ; \\q" 'LEAKplain'; do i=$((i+1))
+  UCE_GRAFANA_PG_PASSWORD=$v run "pg-odd-$i" bash "$WORK/grafana-pg-odd.sh"
+  check "pg-odd-$i: ends well" rc_is "pg-odd-$i" 0
+  check "pg-odd-$i: the role gets exactly the password" state_got "pg-odd-$i" role "$v"$'\n'
+  check "pg-odd-$i: and so does the Secret" state_got "pg-odd-$i" secrets/observability/grafana-pg/password "$v"
+  check "pg-odd-$i: no secret in an argument" no_secret "$WORK/pg-odd-$i.args"
+done
 
 # The API server refuses a Secret, and its error shows the patch: none of that is shown, and the message names
 # the Secret and the file. An error of sops is one of sops, and is shown.
