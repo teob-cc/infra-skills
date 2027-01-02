@@ -222,6 +222,11 @@ phase_artifacts() {
 }
 
 # ---------------------------------------------------------------------------
+# Whether <source ns>/<name> and <target ns>/<name> hold the same data. Call it with xtrace off.
+same_secret_data() {  # source-namespace target-namespace name
+  [[ "$(ks -n "$1" get secret "$3" -o json | jq -cS .data | shasum)" == "$(kd -n "$2" get secret "$3" -o json | jq -cS .data | shasum)" ]]
+}
+
 phase_secrets() {
   local n i from to names rc=0
   n=$(p '.secrets | length // 0')
@@ -235,7 +240,7 @@ phase_secrets() {
       if kd -n "$to" get secret "$s" >/dev/null 2>&1 \
          && [[ -z "$(kd -n "$to" get secret "$s" -o json | jq -r '.metadata.labels["infra-skills/migrated-from"] // empty')" ]]; then
         # Same name, not ours: an app of the target already owns it. Never overwrite blindly.
-        if [[ "$(ks -n "$from" get secret "$s" -o json | jq -cS .data | shasum)" == "$(kd -n "$to" get secret "$s" -o json | jq -cS .data | shasum)" ]]; then
+        if provision::without_xtrace same_secret_data "$from" "$to" "$s"; then
           log "secret $to/$s exists on $DST_ENV with identical data, left alone"
         else err "secret $to/$s exists on $DST_ENV with different data and is not from a migration: skipped"; fi
         continue
@@ -249,9 +254,15 @@ phase_secrets() {
   n=$(p '.secretRewrites | length // 0')
   for ((i = 0; i < n; i++)); do
     local ns sec key val
-    ns=$(p ".secretRewrites[$i].namespace"); sec=$(p ".secretRewrites[$i].secret"); key=$(p ".secretRewrites[$i].key"); val=$(p ".secretRewrites[$i].value")
-    kd -n "$ns" patch secret "$sec" --type merge -p "{\"data\":{\"$key\":\"$(printf '%s' "$val" | base64 | tr -d '\n')\"}}" >/dev/null 2>&1 && log "secret $ns/$sec: $key rewritten" ||
+    ns=$(p ".secretRewrites[$i].namespace"); sec=$(p ".secretRewrites[$i].secret"); key=$(p ".secretRewrites[$i].key")
+    # The value is in no argument (kubectl reads the patch from stdin) and in no trace.
+    provision::xtrace_off
+    val=$(p ".secretRewrites[$i].value")
+    printf '%s' "$val" | base64 | tr -d '\n' | jq -Rsc --arg k "$key" '{data: {($k): .}}' \
+      | kd -n "$ns" patch secret "$sec" --type merge --patch-file /dev/stdin >/dev/null 2>&1 && log "secret $ns/$sec: $key rewritten" ||
       { err "secret $ns/$sec on $DST_ENV: $key could not be rewritten (kubectl's error is not shown, it can hold the value)"; rc=1; }
+    val=""
+    provision::xtrace_restore
   done
   return $rc
 }
@@ -267,11 +278,14 @@ phase_roles() {
     [[ -n "$owner" ]] || die "database $db not found on $SRC_ENV"
     ns=$(p ".databases[] | select(.name == \"$db\") | .passwordFrom.namespace"); sec=$(p ".databases[] | select(.name == \"$db\") | .passwordFrom.secret"); key=$(p ".databases[] | select(.name == \"$db\") | .passwordFrom.key")
     [[ "$sec" != null ]] || die "database $db: plan has no passwordFrom (the app's password must stay the same)"
+    provision::xtrace_off
     pw=$(ks -n "$ns" get secret "$sec" -o jsonpath="{.data.$key}" | base64 -d | sed "s/'/''/g")
-    # The password travels on stdin into psql only; it is never an argument or printed.
+    # The password travels on stdin into psql only; it is never an argument or printed: no trace, and a
+    # terse error, because psql quotes the line of the statement in a longer one.
     printf "DO \$\$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN CREATE ROLE \"%s\" LOGIN; END IF; END\$\$;\nALTER ROLE \"%s\" LOGIN PASSWORD '%s';\n" "$owner" "$owner" "$owner" "$pw" \
-      | dx psql -X -q -v ON_ERROR_STOP=1 && log "role $owner (owner of $db) ready on $DST_ENV"
+      | dx psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse && log "role $owner (owner of $db) ready on $DST_ENV"
     pw=""
+    provision::xtrace_restore
   done
   for r in $(sx psql -XAt -c "select rolname from pg_roles where rolname !~ '^pg_' and rolname not in ('postgres', 'streaming_replica') and not rolsuper"); do
     dx psql -XAq -c "DO \$\$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$r') THEN CREATE ROLE \"$r\" NOLOGIN; END IF; END\$\$"
