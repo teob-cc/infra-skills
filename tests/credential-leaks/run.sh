@@ -329,6 +329,26 @@ STUB_CURL_FAILS=18 both harbor-fails bash "$WORK/harbor.sh"
 each harbor-fails "says that it failed" out_has "Failed to create robot account (HTTP 000)"
 each harbor-fails "curl's message is shown" out_has "curl: (18) transfer closed"
 
+# An answer to a request that carried a login is filtered before it is shown, whoever gives it.
+refused_answer() { # refused_answer <piece> <texts that are shown, one per line>
+  local w
+  STUB_CODE=418 STUB_ANSWER='{"success":false,"errors":[{"message":"no such thing"}],"result":[],"token":"LEAKecho"}' run "answer-$1" bash "$WORK/$1.sh"
+  check "answer-$1: no secret in the output" no_secret "$WORK/answer-$1.out"
+  while IFS= read -r w; do check "answer-$1: says '$w'" out_has "answer-$1" "$w"; done <<<"$2"
+  check "answer-$1: shows the answer without the credential" out_has "answer-$1" '"errors":[{"message":"no such thing"}]'
+}
+{ echo 'NAMESPACE_HARBOR=harbor HARBOR_HOST=harbor.fake.example.com; admin_curl() { shift; case "$*" in *page_size*) echo "[{\"name\":\"dockerhub\",\"id\":1}]" ;; */projects/library) echo "{\"project_id\":1}" ;; *) curl "$@" ;; esac; }'
+  fn "$T/k3s/harbor.sh" configure_harbor_resources configure_harbor_retention_gc
+  echo 'configure_harbor_resources x https://harbor.fake.example.com/api/v2.0 || :; configure_harbor_retention_gc x https://harbor.fake.example.com/api/v2.0'; } | piece harbor-refused
+refused_answer harbor-refused $'registry endpoint (HTTP 418)\nproxy cache project (HTTP 418)\nretention policy (HTTP 418)\nGC schedule (HTTP 418)'
+{ echo 'ORG=o GH_TOKEN=x GROUP_NAME=g group= spec="{}"'; fn "$T/k3s/public-runners.sh" github_api
+  grep -E '^(body|code)\(\)' "$T/k3s/public-runners.sh"; sed -n '/^if \[\[ -z "\$group" \]\]; then$/,/^fi$/p' "$T/k3s/public-runners.sh"; } | piece runner-group
+refused_answer runner-group "Could not create runner group 'g' (HTTP 418)"
+{ fn "$B" cloudflare::api cloudflare::create_or_update_dns_record dns::validate_cloudflare
+  echo 'DEBUG=true CF_API_TOKEN=x; cloudflare::read_token() { :; }
+    cloudflare::create_or_update_dns_record z1 app.example.com 192.0.2.10 || :; dns::validate_cloudflare || :'; } | piece cf-refused
+refused_answer cf-refused $'Failed to create DNS record\nCreate response: {"success":false\nCloudflare zone not found\nRaw API response'
+
 # The registry credential on the server node, while another run writes the same file through a fixed name.
 { echo 'SKIP_NODE_AUTH=false NODE_SSH_HOST=192.0.2.10 NODE_SSH_USER=root HARBOR_HOST=harbor.fake.example.com NODE_PULL_USER="robot\$pull"'
   echo 'ssh() { local c=${!#}; case $c in *systemctl*) ;; *"cat > "*) PATH=$REAL_PATH sh -c "${c//\/etc\/rancher\/k3s/$STUB_STATE/k3s}" ;; esac; }

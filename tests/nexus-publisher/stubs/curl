@@ -44,6 +44,8 @@ case "$path" in
 esac
 [[ "$user" == admin && "$pass" == "${STUB_ADMIN_PASS:?}" ]] || reply 401 '{"error":"unauthorized"}'
 api=${path#/service/rest}
+# STUB_REFUSE: a request whose "METHOD path" has this in it is refused, and the answer repeats the request.
+if [[ -n "${STUB_REFUSE:-}" && "$method $api" == *"$STUB_REFUSE"* ]]; then reply 400 "${STUB_SAYS:-bad request: $body}"; fi
 mkdir -p "$S"/{selectors,privileges,roles,users,passwords}
 put_obj() { printf '%s' "$2" > "$S/$1"; }
 case "$method $api" in

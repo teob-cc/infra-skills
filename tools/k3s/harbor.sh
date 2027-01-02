@@ -505,10 +505,10 @@ EOF
     -H "Content-Type: application/json" \
     -X POST \
     -d "${registry_payload}" \
-    "${api_url}/registries" 2>&1 || echo -e "\n000")
+    "${api_url}/registries" || echo -e "\n000")
   
   registry_http_code=$(echo "$registry_response" | tail -n 1)
-  registry_body=$(echo "$registry_response" | sed '$d')
+  registry_body=$(echo "$registry_response" | sed '$d' | provision::redacted_answer)
   
   registry_id=""
   if [[ "$registry_http_code" == "201" ]]; then
@@ -561,10 +561,10 @@ EOF
       -H "Content-Type: application/json" \
       -X POST \
       -d "${proxy_payload}" \
-      "${api_url}/projects" 2>&1 || echo -e "\n000")
+      "${api_url}/projects" || echo -e "\n000")
     
     proxy_http_code=$(echo "$proxy_response" | tail -n 1)
-    proxy_body=$(echo "$proxy_response" | sed '$d')
+    proxy_body=$(echo "$proxy_response" | sed '$d' | provision::redacted_answer)
     
     if [[ "$proxy_http_code" == "201" ]]; then
       info "✓ Docker Hub proxy cache project created (registry_id: ${registry_id})"
@@ -596,9 +596,9 @@ EOF
           -H "Content-Type: application/json" \
           -X PUT \
           -d "${patch_payload}" \
-          "${api_url}/projects/${project_id}" 2>&1 || echo -e "\n000")
+          "${api_url}/projects/${project_id}" || echo -e "\n000")
         patch_http_code=$(echo "$patch_response" | tail -n 1)
-        patch_body=$(echo "$patch_response" | sed '$d')
+        patch_body=$(echo "$patch_response" | sed '$d' | provision::redacted_answer)
 
         if [[ "$patch_http_code" == "200" || "$patch_http_code" == "204" ]]; then
           info "  ✓ Updated dockerhub-proxy project to use registry_id ${registry_id}"
@@ -740,12 +740,12 @@ EOF
     local rt_response rt_code
     rt_response=$(admin_curl "$admin_password" "${curl_args[@]}" --max-time 15 -w "\n%{http_code}" \
       -H "Content-Type: application/json" \
-      -X POST -d "${retention_payload}" "${api_url}/retentions" 2>&1 || echo -e "\n000")
+      -X POST -d "${retention_payload}" "${api_url}/retentions" || echo -e "\n000")
     rt_code=$(echo "$rt_response" | tail -n 1)
     if [[ "$rt_code" == "201" ]]; then
       info "  ✓ Created tag-retention policy on 'library' (keep last ${keep_last}, runs weekly Sun 01:05 UTC)"
     else
-      warn "  Failed to create retention policy (HTTP ${rt_code}): $(echo "$rt_response" | sed '$d')"
+      warn "  Failed to create retention policy (HTTP ${rt_code}): $(echo "$rt_response" | sed '$d' | provision::redacted_answer)"
     fi
   fi
 
@@ -754,18 +754,18 @@ EOF
   gc_payload='{"schedule":{"type":"Weekly","cron":"0 0 3 * * 0"},"parameters":{"delete_untagged":true,"dry_run":false,"workers":2}}'
   gc_response=$(admin_curl "$admin_password" "${curl_args[@]}" --max-time 15 -w "\n%{http_code}" \
     -H "Content-Type: application/json" \
-    -X POST -d "${gc_payload}" "${api_url}/system/gc/schedule" 2>&1 || echo -e "\n000")
+    -X POST -d "${gc_payload}" "${api_url}/system/gc/schedule" || echo -e "\n000")
   gc_code=$(echo "$gc_response" | tail -n 1)
   if [[ "$gc_code" == "409" || "$gc_code" == "400" ]]; then
     gc_response=$(admin_curl "$admin_password" "${curl_args[@]}" --max-time 15 -w "\n%{http_code}" \
       -H "Content-Type: application/json" \
-      -X PUT -d "${gc_payload}" "${api_url}/system/gc/schedule" 2>&1 || echo -e "\n000")
+      -X PUT -d "${gc_payload}" "${api_url}/system/gc/schedule" || echo -e "\n000")
     gc_code=$(echo "$gc_response" | tail -n 1)
   fi
   if [[ "$gc_code" == "200" || "$gc_code" == "201" ]]; then
     info "  ✓ Garbage collection scheduled weekly (Sun 03:00 UTC, delete_untagged)"
   else
-    warn "  Failed to set GC schedule (HTTP ${gc_code}): $(echo "$gc_response" | sed '$d')"
+    warn "  Failed to set GC schedule (HTTP ${gc_code}): $(echo "$gc_response" | sed '$d' | provision::redacted_answer)"
   fi
 }
 

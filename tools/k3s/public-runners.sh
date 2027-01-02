@@ -146,7 +146,7 @@ if [[ -z "$group" ]]; then
     info "Would create runner group '${GROUP_NAME}' (selected repos, public allowed)"
   else
     out=$(github_api POST "/orgs/${ORG}/actions/runner-groups" "$spec")
-    [[ "$(code "$out")" == 201 ]] || { err "Could not create runner group '${GROUP_NAME}' (HTTP $(code "$out")): $(body "$out")"; exit 1; }
+    [[ "$(code "$out")" == 201 ]] || { err "Could not create runner group '${GROUP_NAME}' (HTTP $(code "$out")): $(body "$out" | provision::redacted_answer)"; exit 1; }
     info "✓ Runner group '${GROUP_NAME}' created"
   fi
 else

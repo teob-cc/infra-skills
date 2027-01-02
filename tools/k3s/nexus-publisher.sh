@@ -88,8 +88,8 @@ nx() {
 }
 body() { printf '%s' "${1%$'\n'*}"; }
 code() { printf '%s' "${1##*$'\n'}"; }
-# write METHOD PATH BODY WHAT: a change; printed instead in a dry run. The body is printed only when it holds
-# no password (the user create and the password change pass "-").
+# write METHOD PATH BODY WHAT [secret [CONTENT-TYPE]]: a change; printed instead in a dry run. `secret`: the body
+# holds the password, so neither it nor Nexus's answer, which can repeat it, is printed.
 write() {
   local method=$1 path=$2 data=$3 what=$4 out shown=$3
   [[ "${5:-}" == secret ]] && shown='<password>'
@@ -100,7 +100,12 @@ write() {
   out=$(nx "$method" "$path" "$data" "${6:-application/json}")
   case "$(code "$out")" in
     200|201|204) info "✓ $what" ;;
-    *) err "$what: HTTP $(code "$out") $(body "$out" | head -c 300)"; exit 1 ;;
+    *) if [[ "${5:-}" == secret ]]; then
+         err "$what: HTTP $(code "$out") (000 = no answer; what Nexus says is not shown, it can repeat the password)"
+         [[ "$new_password" != true ]] ||
+           err "  The new password is in no file. If Nexus took it all the same, run again with --rotate-password"
+       else err "$what: HTTP $(code "$out") $(body "$out" | provision::redacted_answer | head -c 300)"; fi
+       exit 1 ;;
   esac
 }
 
@@ -235,7 +240,7 @@ stringData:
   username: "${USER_ID}"
   password: ${password_yaml}
 YAML
-  )
+  ) || { err "could not write ${SECRET_FILE}: run again with --rotate-password when that is repaired"; exit 1; }
   info "✓ ${SECRET_FILE} (encrypt: tools/sops/encrypt.sh ${ENV_NAME} $(basename "$SECRET_FILE"))"
 fi
 

@@ -793,7 +793,7 @@ function cloudflare::api__impl(){
     "$@")
   if $DEBUG; then
     # Only show first 200 chars of response in debug to avoid duplication issues
-    echo -e "${YELLOW}[DEBUG]${NC} CLOUDFLARE response (truncated): $(printf '%s' "$response" | head -c 200)..." >&2
+    echo -e "${YELLOW}[DEBUG]${NC} CLOUDFLARE response (truncated): $(printf '%s' "$response" | provision::redacted_answer | head -c 200)..." >&2
   fi
   printf "%s" "$response"
 }
@@ -828,7 +828,7 @@ function cloudflare::create_or_update_dns_record(){
       else
         err "Failed to update DNS record: ${name}"
         if $DEBUG; then
-          echo -e "${YELLOW}[DEBUG]${NC} Update response: $update_response" >&2
+          echo -e "${YELLOW}[DEBUG]${NC} Update response: $(printf '%s' "$update_response" | provision::redacted_answer)" >&2
         fi
         return 1
       fi
@@ -845,7 +845,7 @@ function cloudflare::create_or_update_dns_record(){
     else
       err "Failed to create DNS record: ${name}"
       if $DEBUG; then
-        echo -e "${YELLOW}[DEBUG]${NC} Create response: $create_response" >&2
+        echo -e "${YELLOW}[DEBUG]${NC} Create response: $(printf '%s' "$create_response" | provision::redacted_answer)" >&2
       fi
       return 1
     fi
@@ -884,7 +884,7 @@ function dns::validate_cloudflare(){
     err "Failed to parse Cloudflare API response with jq"
     if $DEBUG; then
       info "Raw zones_response:"
-      printf '%s\n' "$zones_response"
+      printf '%s' "$zones_response" | provision::redacted_answer
       echo ""
     fi
     return 1
@@ -902,7 +902,7 @@ function dns::validate_cloudflare(){
       dbg "No zones found in API response"
       if $DEBUG; then
         info "Raw API response:"
-        printf '%s\n' "$zones_response" | head -20
+        printf '%s' "$zones_response" | provision::redacted_answer
       fi
     fi
     err "Configure the zone in Cloudflare or check your API token permissions."

@@ -143,6 +143,28 @@ check "thin-2: ends well" test "$(rc thin-2)" = 0
 check "thin-2: the password is new and long enough" bash -c '[[ ${#1} -ge 30 && $1 != "$2" ]]' _ "$(pw)" "$good"
 rm "$WORK/bin/openssl"
 
+# A refused request: of one with a password only the code is shown, for the answer can repeat it.
+refused() { # refused <tag> <request> args...
+  local t=$1 STUB_REFUSE=$2 x; shift 2; export STUB_REFUSE
+  for x in "" 1; do
+    : >"$STUB_LOG"; : >"$STUB_LOG.bodies"; TRACE=$x run "$t" "${ARGS[@]}" "$@"
+    sent=$(tail -n 1 "$STUB_LOG.bodies"); [[ $sent != '{'* ]] || sent=$(jq -r .password <<<"$sent")
+    check "$t${x:+-x}: fails, with the HTTP code" bash -c '[[ "$1" != 0 ]] && grep -q "HTTP 400" "$2"' _ "$(rc "$t")" "$WORK/$t.out"
+    check "$t${x:+-x}: the password is not in the output" bash -c '[[ ${#1} -ge 30 ]] && ! grep -qF -- "$1" "$2"' _ "$sent" "$WORK/$t.out"
+  done
+  unset STUB_REFUSE
+}
+refused refused-change /change-password --rotate-password
+check "refused-change: the new password is in no file, and the run says what to do" grep -qF "run again with --rotate-password" "$WORK/refused-change.out"
+OLD_STATE=$STUB_STATE; export STUB_STATE="$WORK/refused-state"; mkdir -p "$STUB_STATE"; cp "$OLD_STATE/repositories.json" "$STUB_STATE/"
+refused refused-create "POST /v1/security/users"
+check "refused-create: the password is in the file, so nothing is said about a new one" bash -c '! grep -q rotate-password "$1"' _ "$WORK/refused-create.out"
+rm -rf "$STUB_STATE/selectors"
+STUB_REFUSE="POST /v1/security/content-selectors" STUB_SAYS='[{"id":"name","message":"a bad name","token":"not-for-a-log"}]' run refused-other "${ARGS[@]}"
+check "refused-other: what Nexus says is shown, without a credential" \
+  bash -c 'grep -q "HTTP 400 .*a bad name" "$1" && ! grep -q not-for-a-log "$1"' _ "$WORK/refused-other.out"
+export STUB_STATE=$OLD_STATE
+
 # --- 4. lost file, changed paths --------------------------------------------------------------------------
 mv "$(SECRET)" "$WORK/kept.yaml"; : >"$STUB_LOG.http"; run lost "${ARGS[@]}"
 check "lost file: refused" bash -c '[[ "$1" != 0 ]] && grep -q "decrypt the sops copy" "$2"' _ "$(rc lost)" "$WORK/lost.out"
