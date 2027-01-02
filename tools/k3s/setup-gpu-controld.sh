@@ -73,6 +73,7 @@ fi
 
 # --- Token: reuse the cluster Secret's if present, else mint one ---
 # A read that fails stops the run: a new token would replace the one the app uses.
+provision::xtrace_off
 TOKEN=$(provision::read_live "Secret ${NAMESPACE}/${SECRET_NAME}" -n "$NAMESPACE" get secret "$SECRET_NAME" \
   -o jsonpath='{.data.token}' | base64 -d) || { err "No control token was read or written"; exit 1; }
 if [[ -z "$TOKEN" ]]; then
@@ -81,12 +82,15 @@ if [[ -z "$TOKEN" ]]; then
 else
   info "Reusing existing control token from Secret ${NAMESPACE}/${SECRET_NAME}"
 fi
+provision::xtrace_restore
 
 # --- Install daemon + unit + token on the box ---
 info "Installing control daemon on ${WORKER_ARG} (port ${PORT}, bound to tailscale0)..."
 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo install -d -m 755 /opt/gpu-controld && sudo install -d -m 700 /etc/gpu-controld"
 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo tee /opt/gpu-controld/controld.py >/dev/null" < "${SCRIPT_DIR}/gpu-controld/controld.py"
+provision::xtrace_off
 printf '%s' "$TOKEN" | ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo tee /etc/gpu-controld/token >/dev/null && sudo chmod 600 /etc/gpu-controld/token"
+provision::xtrace_restore
 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo tee /etc/systemd/system/gpu-worker-controld.service >/dev/null" <<UNIT
 [Unit]
 Description=GPU worker control daemon (join/leave/shutdown over tailnet)
@@ -112,8 +116,7 @@ ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "sudo systemctl daemon-reload && sudo systemc
 ok "Control daemon installed and running"
 
 # --- Sync the token into the cluster Secret the app reads ---
-kubectl -n "$NAMESPACE" create secret generic "$SECRET_NAME" \
-  --from-literal=token="$TOKEN" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+provision::apply_secret_value "$NAMESPACE" "$SECRET_NAME" token TOKEN >/dev/null || exit 1
 ok "Token synced to Secret ${NAMESPACE}/${SECRET_NAME}"
 
 # --- Verify the daemon answers over the tailnet ---

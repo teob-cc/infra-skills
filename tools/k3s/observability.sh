@@ -254,7 +254,9 @@ ALERTMANAGER_TRIAGE_WEBHOOK_URL="${ALERTMANAGER_TRIAGE_WEBHOOK_URL:-}"
 #     it into that Secret. Keep it out of env.properties, which is committed in plain.
 # With neither, the Watchdog goes to a null receiver and is visible only in the
 # Alertmanager UI.
+provision::xtrace_off
 ALERTMANAGER_DEADMAN_URL="${ALERTMANAGER_DEADMAN_URL:-}"
+provision::xtrace_restore
 
 # Slack as a third channel for p1 and p2 alerts, next to Telegram and email. Off by
 # default. It switches on when a Secret `alertmanager-slack` (namespace observability,
@@ -1904,17 +1906,12 @@ if [[ "$SKIP_PROMETHEUS" != "true" ]]; then
   # Dead-man's switch (see ALERTMANAGER_DEADMAN_URL above). The Secret must exist
   # before the chart mounts it, so this runs ahead of the values file.
   DEADMAN_ENABLED=false
-  if [[ -n "$ALERTMANAGER_DEADMAN_URL" ]]; then
+  if provision::is_set ALERTMANAGER_DEADMAN_URL; then
     if [[ "$DRY_RUN" == "true" ]]; then
       info "Dry run: would write ALERTMANAGER_DEADMAN_URL into Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman"
     else
       info "Writing ALERTMANAGER_DEADMAN_URL into Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman"
-      kubectl -n "$NAMESPACE_OBSERVABILITY" create secret generic alertmanager-deadman \
-        --from-literal=url="$ALERTMANAGER_DEADMAN_URL" --dry-run=client -o yaml \
-        | kubectl apply -f - >/dev/null 2>&1 || {
-        err "Could not write Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman (kubectl's error is not shown, it can hold the URL)"
-        exit 1
-      }
+      provision::apply_secret_value "$NAMESPACE_OBSERVABILITY" alertmanager-deadman url ALERTMANAGER_DEADMAN_URL >/dev/null || exit 1
     fi
     DEADMAN_ENABLED=true
   else
