@@ -190,28 +190,34 @@ info "GitHub organization: ${github_org}"
 
 # Generate GitHub App token using common function
 info "Generating GitHub App token..."
+provision::xtrace_off
 github_token=$(provision::github_get_installation_token)
-if [[ -z "$github_token" ]]; then
+provision::xtrace_restore
+if ! provision::is_set github_token; then
   err "Failed to generate GitHub App token"
   exit 1
 fi
 
+provision::xtrace_off
 export GH_TOKEN="$github_token"
+provision::xtrace_restore
 info "✓ GitHub App token generated"
 
 # Validate GitHub App has organization secrets permission
 info "Validating GitHub App permissions..."
 app_file="$ENVS_ROOT/shared/secrets.plain/github-app-credentials.yaml"
 gh_app_id=$(provision::yaml_get "$app_file" .stringData.githubAppID)
+provision::xtrace_off
 gh_app_private_key=$(provision::yaml_get "$app_file" .stringData.githubAppPrivateKey)
 
 # Generate JWT to query app info (installation token can't access /app endpoint)
 gh_jwt=$(provision::github_app_mint_jwt "$gh_app_id" "$gh_app_private_key")
 
 app_info=$(curl -sS \
-  -H "Authorization: Bearer $gh_jwt" \
+  -K <(provision::curl_auth_cfg Bearer "$gh_jwt") \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/app")
+provision::xtrace_restore
 
 app_name=$(echo "$app_info" | jq -r '.name // "Unknown"')
 org_secrets_perm=$(echo "$app_info" | jq -r '.permissions.organization_secrets // "none"')
@@ -250,15 +256,17 @@ info "✓ GitHub App has required permissions"
 
 # Additional check: verify the installation token has the permission
 info "Verifying installation token permissions..."
+provision::xtrace_off
 install_info=$(curl -sS \
-  -H "Authorization: Bearer $github_token" \
+  -K <(provision::curl_auth_cfg Bearer "$github_token") \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/installation/repositories")
 
 install_perms=$(curl -sS \
-  -H "Authorization: Bearer $gh_jwt" \
+  -K <(provision::curl_auth_cfg Bearer "$gh_jwt") \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/app/installations" | jq -r ".[0].permissions.organization_secrets // \"none\"")
+provision::xtrace_restore
 
 if [[ "$install_perms" != "write" ]]; then
   warn ""
@@ -300,9 +308,12 @@ if [[ "$SKIP_HARBOR" != "true" ]]; then
       SKIP_HARBOR=true
     else
       HARBOR_USERNAME=$(kubectl -n "$NAMESPACE_HARBOR" get secret harbor-robot-runner -o jsonpath='{.data.username}' | base64 -d)
+      provision::xtrace_off
+      # shellcheck disable=SC2034  # read by name (provision::gh_secret_set)
       HARBOR_PASSWORD=$(kubectl -n "$NAMESPACE_HARBOR" get secret harbor-robot-runner -o jsonpath='{.data.password}' | base64 -d)
+      provision::xtrace_restore
       
-      if [[ -z "$HARBOR_USERNAME" || -z "$HARBOR_PASSWORD" ]]; then
+      if [[ -z "$HARBOR_USERNAME" ]] || ! provision::is_set HARBOR_PASSWORD; then
         err "Failed to retrieve Harbor robot credentials from secret"
         SKIP_HARBOR=true
       else
@@ -334,9 +345,12 @@ if [[ "$SKIP_NEXUS" != "true" ]]; then
       SKIP_NEXUS=true
     else
       NEXUS_USERNAME=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.username}' | base64 -d)
+      provision::xtrace_off
+      # shellcheck disable=SC2034  # read by name (provision::gh_secret_set)
       NEXUS_PASSWORD=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' | base64 -d)
+      provision::xtrace_restore
       
-      if [[ -z "$NEXUS_USERNAME" || -z "$NEXUS_PASSWORD" ]]; then
+      if [[ -z "$NEXUS_USERNAME" ]] || ! provision::is_set NEXUS_PASSWORD; then
         err "Failed to retrieve Nexus deployment credentials from secret"
         SKIP_NEXUS=true
       else
@@ -361,36 +375,40 @@ fi
 
 log "=== Step 4: Creating Organization Secrets ==="
 
-# Helper function to create/update organization secret
-create_org_secret() {
+# The value of the secret NEXUS_URL, next to NEXUS_USERNAME and NEXUS_PASSWORD
+# shellcheck disable=SC2034  # read by name (provision::gh_secret_set)
+NEXUS_URL="https://${NEXUS_HOST:-}"
+
+# Helper function to create/update organization secret. The value is that of the variable <var>.
+create_org_secret() { # <secret name> <var> <description>
   local secret_name="$1"
-  local secret_value="$2"
+  local secret_var="$2"
   local description="$3"
   
   info "Setting organization secret: ${secret_name}..."
   
-  # Build gh secret set command
-  local gh_cmd=(gh secret set "$secret_name" --org "$github_org" --body "$secret_value")
+  # Arguments of gh secret set
+  local gh_args=(--org "$github_org")
   
   # Add visibility
   case "$VISIBILITY" in
     all)
-      gh_cmd+=(--visibility all)
+      gh_args+=(--visibility all)
       ;;
     private)
-      gh_cmd+=(--visibility private)
+      gh_args+=(--visibility private)
       ;;
     selected)
-      gh_cmd+=(--visibility selected)
+      gh_args+=(--visibility selected)
       # Convert comma-separated list to space-separated for --repos flag
       local repos_list
       repos_list=$(echo "$SELECTED_REPOS" | tr ',' ' ')
-      gh_cmd+=(--repos "$repos_list")
+      gh_args+=(--repos "$repos_list")
       ;;
   esac
   
   # Execute command
-  if "${gh_cmd[@]}" 2>&1; then
+  if provision::gh_secret_set "$secret_name" "$secret_var" "${gh_args[@]}" 2>&1; then
     info "  ✓ ${secret_name} configured"
     return 0
   else
@@ -403,8 +421,8 @@ create_org_secret() {
 if [[ "$SKIP_HARBOR" != "true" ]]; then
   info "Provisioning Harbor secrets..."
   
-  create_org_secret "HARBOR_USERNAME_${ENV_SUFFIX}" "$HARBOR_USERNAME" "Harbor robot account username for ${ENV_NAME}"
-  create_org_secret "HARBOR_PASSWORD_${ENV_SUFFIX}" "$HARBOR_PASSWORD" "Harbor robot account password for ${ENV_NAME}"
+  create_org_secret "HARBOR_USERNAME_${ENV_SUFFIX}" HARBOR_USERNAME "Harbor robot account username for ${ENV_NAME}"
+  create_org_secret "HARBOR_PASSWORD_${ENV_SUFFIX}" HARBOR_PASSWORD "Harbor robot account password for ${ENV_NAME}"
   
   info "✓ Harbor secrets provisioned"
 fi
@@ -413,9 +431,9 @@ fi
 if [[ "$SKIP_NEXUS" != "true" ]]; then
   info "Provisioning Nexus secrets..."
   
-  create_org_secret "NEXUS_USERNAME_${ENV_SUFFIX}" "$NEXUS_USERNAME" "Nexus deployment user username for ${ENV_NAME}"
-  create_org_secret "NEXUS_PASSWORD_${ENV_SUFFIX}" "$NEXUS_PASSWORD" "Nexus deployment user password for ${ENV_NAME}"
-  create_org_secret "NEXUS_URL_${ENV_SUFFIX}" "https://${NEXUS_HOST}" "Nexus repository URL for ${ENV_NAME}"
+  create_org_secret "NEXUS_USERNAME_${ENV_SUFFIX}" NEXUS_USERNAME "Nexus deployment user username for ${ENV_NAME}"
+  create_org_secret "NEXUS_PASSWORD_${ENV_SUFFIX}" NEXUS_PASSWORD "Nexus deployment user password for ${ENV_NAME}"
+  create_org_secret "NEXUS_URL_${ENV_SUFFIX}" NEXUS_URL "Nexus repository URL for ${ENV_NAME}"
   
   info "✓ Nexus secrets provisioned"
 fi
@@ -438,16 +456,14 @@ ENV_REPOS_TOUCHED=""
 if [[ "$SKIP_ENVIRONMENTS" != "true" ]]; then
   log "=== Step 5: Syncing repository environment secrets (environment: ${ENV_NAME}) ==="
 
-  # Candidate secret names -> values (plain names; environments don't use the env suffix)
+  # Candidate secret names (plain names; environments don't use the env suffix). Each value is in
+  # the variable of the same name.
   env_secret_names=()
-  env_secret_values=()
   if [[ "$SKIP_HARBOR" != "true" ]]; then
     env_secret_names+=("HARBOR_USERNAME" "HARBOR_PASSWORD")
-    env_secret_values+=("$HARBOR_USERNAME" "$HARBOR_PASSWORD")
   fi
   if [[ "$SKIP_NEXUS" != "true" ]]; then
     env_secret_names+=("NEXUS_USERNAME" "NEXUS_PASSWORD" "NEXUS_URL")
-    env_secret_values+=("$NEXUS_USERNAME" "$NEXUS_PASSWORD" "https://${NEXUS_HOST}")
   fi
 
   # All repos the GitHub App installation can see
@@ -467,11 +483,10 @@ if [[ "$SKIP_ENVIRONMENTS" != "true" ]]; then
       [[ -z "$existing" ]] && continue
 
       repo_updated=0
-      for i in "${!env_secret_names[@]}"; do
-        name="${env_secret_names[$i]}"
+      for name in "${env_secret_names[@]}"; do
         if grep -qx "$name" <<<"$existing"; then
-          if gh secret set "$name" --repo "${github_org}/${repo}" --env "$ENV_NAME" \
-               --body "${env_secret_values[$i]}" >/dev/null 2>&1; then
+          if provision::gh_secret_set "$name" "$name" --repo "${github_org}/${repo}" --env "$ENV_NAME" \
+               >/dev/null 2>&1; then
             ENV_SECRETS_UPDATED=$((ENV_SECRETS_UPDATED + 1))
             repo_updated=$((repo_updated + 1))
           else

@@ -139,22 +139,28 @@ info "  SSH: ${SSH_TARGET}"
 
 # --- Obtain GitHub Installation Token ---
 info "Obtaining GitHub App installation token..."
+provision::xtrace_off
 INSTALLATION_TOKEN=$(provision::github_get_installation_token) || {
   err "Failed to get GitHub installation token"
   exit 1
 }
+provision::xtrace_restore
 ok "Got installation token"
 
 # --- Get runner registration token ---
 info "Creating runner registration token for ${REPO}..."
+provision::xtrace_off
 REG_TOKEN_RESPONSE=$(curl -sS -X POST \
-  -H "Authorization: Bearer ${INSTALLATION_TOKEN}" \
+  -K <(provision::curl_auth_cfg Bearer "$INSTALLATION_TOKEN") \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/repos/${REPO}/actions/runners/registration-token")
 REG_TOKEN=$(printf '%s' "$REG_TOKEN_RESPONSE" | jq -r '.token // empty')
-if [[ -z "$REG_TOKEN" || "$REG_TOKEN" == "null" ]]; then
+# Of a response without a token, GitHub's own message is shown: the rest can hold a credential.
+REG_TOKEN_MESSAGE=$(printf '%s' "$REG_TOKEN_RESPONSE" | jq -r '.message // empty' 2>/dev/null || true)
+provision::xtrace_restore
+if ! provision::is_set REG_TOKEN; then
   err "Failed to create runner registration token"
-  err "Response: ${REG_TOKEN_RESPONSE}"
+  err "GitHub says: ${REG_TOKEN_MESSAGE:-(no message)}"
   exit 1
 fi
 ok "Got runner registration token (valid for 1 hour)"
@@ -270,10 +276,12 @@ ok "Runner installed on ${NODE_NAME}"
 # --- Verify ---
 info "Verifying runner registration..."
 sleep 3
+provision::xtrace_off
 RUNNERS_RESPONSE=$(curl -sS \
-  -H "Authorization: Bearer ${INSTALLATION_TOKEN}" \
+  -K <(provision::curl_auth_cfg Bearer "$INSTALLATION_TOKEN") \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/repos/${REPO}/actions/runners")
+provision::xtrace_restore
 RUNNER_ONLINE=$(printf '%s' "$RUNNERS_RESPONSE" | jq -r \
   ".runners[] | select(.name == \"${NODE_NAME}\") | .status" 2>/dev/null || echo "not_found")
 
