@@ -122,11 +122,11 @@ cnpg_pins() { # [VAR=value...] -> "<chart> <image tag>" for these env.properties
 }
 read -r PIN_CHART PIN_TAG < <(cnpg_pins)
 { for f in provision::error provision::without_xtrace provision::xtrace_off provision::xtrace_restore provision::read_live provision::read_secret \
-    provision::apply_secret_value provision::is_set provision::yaml_value provision::random_base64; do
+    provision::apply_secret_value provision::is_set provision::yaml_value provision::random_base64 provision::random_hex; do
     grep -E "^$f\\(\\) \\{.*\\}\$" "$COMMON" || fn_if "$COMMON" "$f"
   done
   for f in provision::_read_live provision::_read_secret provision::helm_releases provision::read_helm_release \
-    provision::_secret_write_error provision::_apply_secret_value provision::_is_set provision::_yaml_value provision::_random_base64 provision::curl_auth_cfg provision::grafana_api provision::yaml_get; do fn_if "$COMMON" "$f"; done
+    provision::_secret_write_error provision::_apply_secret_value provision::_is_set provision::_yaml_value provision::_random_base64 provision::_random_hex provision::curl_auth_cfg provision::grafana_api provision::yaml_get; do fn_if "$COMMON" "$f"; done
 } > "$WORK/xtrace.sh"
 
 # --- 1. form of the pins ------------------------------------------------------------------------
@@ -189,8 +189,12 @@ pg() {
     enable_pgvector_extension() { :; }; warn_pg_hba_md5() { :; }
     provision::assert_plaintext_ignored() { :; }
     sleep() { :; }
-    # Another password at every call, so that a second one shows.
-    openssl() { echo "openssl $*" >> "$CALLS"; echo x >> "$WORK/openssl"; echo "generated$(grep -c x "$WORK/openssl")"; }
+    # Another password at every call, so that a second one shows, as long as `openssl rand -base64 <bytes>` gives it.
+    openssl() {
+      local v
+      echo "openssl $*" >> "$CALLS"; echo x >> "$WORK/openssl"
+      v="generated$(grep -c x "$WORK/openssl")$(printf 'x%.0s' {1..64})"; echo "${v:0:($3+2)/3*4}"
+    }
     # <file>.clear is the decrypted text of a file whose metadata is encrypted too. SOPS=real: sops itself.
     sops() {
       case "${SOPS:-present}" in
@@ -1276,7 +1280,10 @@ piece() { # <piece> [<the read under test: a part of its arguments>] [<what it p
       yq() { echo "yq ${*//$'\n'/ }" >> "$CALLS"; command yq "$@"; }
       provision::github_get_installation_token() { printf '%s' "$MARK"; }
       sops() { return 1; }
-      openssl() { if [[ -n "${GENERATED:-}" ]]; then printf '%s\n' "$GENERATED"; else command openssl "$@"; fi; }
+      # GENERATED is the answer in base64 or, when it is hex, in hex; the other kind is a real one.
+      openssl() {
+        if [[ "$2" == -hex && ! "${GENERATED:-}" =~ ^[0-9a-f]+$ || -z "${GENERATED:-}" ]]; then command openssl "$@"; else printf '%s\n' "$GENERATED"; fi
+      }
       ssh() { { echo "ssh $*"; echo "on ssh's stdin: $(cat)"; } >> "$CALLS"; }
       ensure_account() { echo 7; }
       mint_token() { echo minted; }
@@ -1765,6 +1772,7 @@ URL_MARK="https://hc.example.com/marker-Zq7?a=\$b&c=\"d\\e\" f+é"
 MARK='marker-Zq7/+x'; got="$(TRACE=1 GENERATED="$MARK" piece nexus-admin.sh)"
 check "bash -x: nor Nexus' first admin password, and no argument has it" unseen "$got"
 check "... and the Secret has it" grep -qxF "password=$MARK" "$CALLS"
+MARK=0123abcd4567ef890123abcd4567ef890123abcd4567ef890123abcd4567ef89; MARK64="$(printf '%s' "$MARK" | base64 | tr -d '\n')"   # 32 bytes in hex
 got="$(TRACE=1 GENERATED="$MARK" piece gpu-token.sh)"
 check "bash -x: nor the new token of the GPU daemon, and no argument has it" unseen "$got"
 check "... and the machine and the Secret have it" \
@@ -1772,11 +1780,11 @@ check "... and the machine and the Secret have it" \
 STATE=present; got="$(TRACE=1 piece gpu-token.sh 'get secret gpu-token' "$MARK64")"
 check "bash -x: nor the token that is kept, and no argument has it" unseen "$got"
 check "... and the Secret keeps it" grep -qF "value: $MARK64}" "$CALLS"
-# scylla.sh takes only what 24 random bytes in base64 look like.
-for v in "minio.sh|marker-Zq7/+x|MINIO_ROOT_PASSWORD=marker-Zq7x|MinIO's root password" \
+# The scripts take only what that many random bytes in base64 look like: 36 for minio.sh, 24 for scylla.sh.
+for v in "minio.sh|markerZq7/+xmarkerZq7/+xmarkerZq7/+xmarkerZq7/+x|MINIO_ROOT_PASSWORD=markerZq7xmarkerZq7xmarkerZq7xmarkerZq7x|MinIO's root password" \
          "scylla.sh|markerZq7/+xmarkerZq7/+xmarkerZq|password=markerZq7_-xmarkerZq7_-xmarkerZq|the new password of Scylla's superuser"; do
   IFS='|' read -r file made want what <<< "$v"
-  STATE=absent MARK="${want#*=}"; MARK64="$(printf '%s' "$MARK" | base64)"
+  STATE=absent MARK="${want#*=}"; MARK64="$(printf '%s' "$MARK" | base64 | tr -d '\n')"
   got="$(TRACE=1 GENERATED="$made" piece "$file")"
   check "bash -x: nor $what, and no argument has it" unseen "$got"
   check "... and the Secret has it" grep -qxF "$want" "$CALLS"
