@@ -115,7 +115,8 @@ load_settings() {
 
 # --- Hetzner ----------------------------------------------------------------------------------------------------------
 HCLOUD_TOKEN="" # never the one of the operator's shell: that may be of any project
-read_token() {
+read_token() { provision::without_xtrace _read_token; }
+_read_token() {
   local file="${CI_BURST_TOKEN_FILE:-shared/secrets.plain/hetzner-cloud-token.txt}"
   [[ "$file" == /* ]] || file="$ENVS/$file"
   [[ -f "$file" ]] || die "No Hetzner API token in $file (tools/sops/decrypt.sh writes it)"
@@ -123,7 +124,8 @@ read_token() {
   [[ "$HCLOUD_TOKEN" =~ ^[A-Za-z0-9]+$ ]] || die "Not an API token: $file"
 }
 HTTP=""
-api() { # <method> <path> [<body>]; the answer is in $TMP/answer, the status in HTTP
+api() { provision::without_xtrace _api "$@"; } # <method> <path> [<body>]; the answer is in $TMP/answer, the status in HTTP
+_api() {
   local -a data=()
   [[ -z "${3:-}" ]] || data=(-H "Content-Type: application/json" --data-binary "$3")
   HTTP=$(curl -sS -X "$1" --max-time 30 -o "$TMP/answer" -w '%{http_code}' \
@@ -295,7 +297,9 @@ install_keeper() {
   render_config "$K3S_VERSION" "$NAT_J" >"$dir/config.json"
   render_units "$dir"
   cp "$SOURCES/keeper.sh" "$SOURCES/node-init.sh" "$dir/"
+  provision::xtrace_off  # the token
   (umask 077; printf '%s\n' "$HCLOUD_TOKEN" >"$dir/hcloud-token")
+  provision::xtrace_restore
   # shellcheck disable=SC2016  # expands on the server
   COPYFILE_DISABLE=1 tar -C "$dir" -cf - config.json hcloud-token keeper.sh node-init.sh infra-ci-keeper.service infra-ci-keeper.timer | on_host '
     umask 077
@@ -336,15 +340,19 @@ do_check() {
   # Objects inside a namespace that does not exist yet have no dry run.
   if kubectl get namespace "$NAMESPACE" >/dev/null 2>&1; then apply_manifest --dry-run=server; fi
 }
+write_token_secret() { provision::without_xtrace _write_token_secret; }
+_write_token_secret() {
+  jq -n --arg ns "$NAMESPACE" --arg name "$NAME-token" --rawfile t <(printf '%s' "$HCLOUD_TOKEN") '{apiVersion: "v1", kind: "Secret",
+      metadata: {name: $name, namespace: $ns}, type: "Opaque", stringData: {token: $t}}' |
+    kubectl apply --server-side --field-manager=infra-skills-ci-autoscaler -f - >/dev/null 2>&1 ||
+    die "Could not write Secret $NAMESPACE/$NAME-token (kubectl's error is not shown, it can hold the token)"
+}
 do_up() {
   do_check >/dev/null
   ensure_firewall
   # The namespace first: the Secret goes in before the Deployment that reads it.
   render_manifest | jq '.items[0]' | kubectl apply --server-side --field-manager=infra-skills-ci-autoscaler -f - >/dev/null
-  jq -n --arg ns "$NAMESPACE" --arg name "$NAME-token" --rawfile t <(printf '%s' "$HCLOUD_TOKEN") '{apiVersion: "v1", kind: "Secret",
-      metadata: {name: $name, namespace: $ns}, type: "Opaque", stringData: {token: $t}}' |
-    kubectl apply --server-side --field-manager=infra-skills-ci-autoscaler -f - >/dev/null 2>&1 ||
-    die "Could not write Secret $NAMESPACE/$NAME-token (kubectl's error is not shown, it can hold the token)"
+  write_token_secret
   apply_manifest
   install_keeper
   log "Installed. At most $CI_BURST_SERVERS server(s) of $CI_BURST_TYPES, €$CI_BURST_MONTHLY_LIMIT per month"
