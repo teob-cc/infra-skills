@@ -253,15 +253,19 @@ phase_secrets() {
   done
   n=$(p '.secretRewrites | length // 0')
   for ((i = 0; i < n; i++)); do
-    local ns sec key val
+    local ns sec key patch
     ns=$(p ".secretRewrites[$i].namespace"); sec=$(p ".secretRewrites[$i].secret"); key=$(p ".secretRewrites[$i].key")
     # The value is in no argument (kubectl reads the patch from stdin) and in no trace.
     provision::xtrace_off
-    val=$(p ".secretRewrites[$i].value")
-    printf '%s' "$val" | base64 | tr -d '\n' | jq -Rsc --arg k "$key" '{data: {($k): .}}' \
-      | kd -n "$ns" patch secret "$sec" --type merge --patch-file /dev/stdin >/dev/null 2>&1 && log "secret $ns/$sec: $key rewritten" ||
-      { err "secret $ns/$sec on $DST_ENV: $key could not be rewritten (kubectl's error is not shown, it can hold the value)"; rc=1; }
-    val=""
+    # The patch is complete before kubectl runs: a value that cannot be read is no empty value. The value goes as
+    # it is in the plan, with a line break at its end; `value: ""` is an empty one.
+    if ! patch=$(pj ".secretRewrites[$i].value | select(tag != \"!!null\" and tag != \"!!map\" and tag != \"!!seq\") | . tag=\"!!str\"" \
+           | jq -c --arg k "$key" '{data: {($k): @base64}}') || [[ -z "$patch" ]]; then
+      err "secret $ns/$sec on $DST_ENV: $key was not changed, the plan's value for it is missing or could not be read"; rc=1
+    elif printf '%s' "$patch" | kd -n "$ns" patch secret "$sec" --type merge --patch-file /dev/stdin >/dev/null 2>&1; then
+      log "secret $ns/$sec: $key rewritten"
+    else err "secret $ns/$sec on $DST_ENV: $key could not be rewritten (kubectl's error is not shown, it can hold the value)"; rc=1; fi
+    patch=""
     provision::xtrace_restore
   done
   return $rc
@@ -272,18 +276,22 @@ phase_roles() {
   pg_pods
   confirm "owner roles of: $(echo $DBS) (passwords from the plan's passwordFrom secrets on $SRC_ENV)" \
           "NOLOGIN placeholders on $DST_ENV for every other non-system role of $SRC_ENV"
-  local db owner ns sec key pw r
+  local db owner ns sec key pw r q="'"
   for db in $DBS; do
     owner=$(sx psql -XAt -c "select pg_get_userbyid(datdba) from pg_database where datname = '$db'")
     [[ -n "$owner" ]] || die "database $db not found on $SRC_ENV"
     ns=$(p ".databases[] | select(.name == \"$db\") | .passwordFrom.namespace"); sec=$(p ".databases[] | select(.name == \"$db\") | .passwordFrom.secret"); key=$(p ".databases[] | select(.name == \"$db\") | .passwordFrom.key")
     [[ "$sec" != null ]] || die "database $db: plan has no passwordFrom (the app's password must stay the same)"
     provision::xtrace_off
-    pw=$(ks -n "$ns" get secret "$sec" -o jsonpath="{.data.$key}" | base64 -d | sed "s/'/''/g")
+    # Exactly the password, also with a line break at its end; without one the role is not touched.
+    pw=$(ks -n "$ns" get secret "$sec" -o jsonpath="{.data.$key}" | base64 -d && printf .) && pw=${pw%.} && [[ -n "$pw" ]] \
+      || die "database $db: no password in secret $ns/$sec ($key) on $SRC_ENV, or it could not be read; role $owner on $DST_ENV was not changed"
+    pw=${pw//$q/$q$q}
     # The password travels on stdin into psql only; it is never an argument or printed: no trace, and a
     # terse error, because psql quotes the line of the statement in a longer one.
     printf "DO \$\$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN CREATE ROLE \"%s\" LOGIN; END IF; END\$\$;\nALTER ROLE \"%s\" LOGIN PASSWORD '%s';\n" "$owner" "$owner" "$owner" "$pw" \
-      | dx psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse && log "role $owner (owner of $db) ready on $DST_ENV"
+      | dx psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse && log "role $owner (owner of $db) ready on $DST_ENV" \
+      || die "role $owner (owner of $db) on $DST_ENV: psql failed, its password may not be the one of $SRC_ENV; run this phase again"
     pw=""
     provision::xtrace_restore
   done

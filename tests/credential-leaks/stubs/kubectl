@@ -4,7 +4,7 @@
 # removes them, `patch secret` changes one. As the API server does, `apply` refuses a value that is not a string. STUB_APPLY_FAILS,
 # STUB_CREATE_FAILS and STUB_DELETE_FAILS make these fail, with the Secret in the error; STUB_NS_FAILS is a namespace that cannot be made. `exec` of curl and cqlsh goes to their
 # stand-ins and of `sh -c` to a real sh (in a container: the arguments there are logged as well); of another
-# command its stdin is kept in STUB_STATE/exec.stdin and STUB_EXEC_OUT is printed. STUB_BEFORE_APPLY is a script
+# command its stdin is kept in STUB_STATE/exec.stdin and STUB_EXEC_OUT is printed, or it fails (STUB_EXEC_FAILS). STUB_BEFORE_APPLY is a script
 # that runs before `apply` reads its file.
 printf 'kubectl %s\n' "$*" >>"${STUB_LOG:?}"
 STUBS_PATH=$PATH PATH=$REAL_PATH
@@ -86,7 +86,8 @@ case "$1 $2" in
     case $1 in
       curl|cqlsh|sh) exec "$@" ;;
       cat) cat "$STUB_STATE/$(basename "$2")" ;;
-      *) [[ $line != *" -i "* ]] || cat >"$STUB_STATE/exec.stdin"; printf '%s\n' "${STUB_EXEC_OUT-1}" ;;
+      *) [[ $line != *" -i "* ]] || cat >"$STUB_STATE/exec.stdin"; [[ -z ${STUB_EXEC_FAILS:-} ]] || exit 1
+         printf '%s\n' "${STUB_EXEC_OUT-1}" ;;
     esac ;;
   "get perconaservermysql") echo ready ;;
   "get ns"|"create ns") [[ -z ${STUB_NS_FAILS:-} ]] || { echo "Error from server (Forbidden): namespaces" >&2; exit 1; } ;;

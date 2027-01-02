@@ -502,14 +502,23 @@ rm -r "$ENVS/old" "$FAKE/secrets.sops" "$WORK/bin/sops"
 REWRITE_PW="LEAKrewrite$ODD"$'\n  two: lines # "'
 { printf 'secretRewrites:\n  - {namespace: app, secret: app-db, key: tls.conf, value: '; printf '%s' "$REWRITE_PW" | jq -Rs . | tr -d '\n'; printf '}\n'
   printf '  - {namespace: app, secret: app-db, key: number, value: "007"}\n'; } >"$WORK/plan-values.yaml"
+# A line break at the end, a number, an empty value that is meant; a value that is not there.
+{ echo secretRewrites:; for v in 'a, value: "LEAKline\n"' 'b, value: 007' 'c, value: ""' 'd, value: ' 'e' 'f, value: {x: LEAKmap}'; do
+    echo "  - {namespace: app, secret: app-db, key: $v}"; done; } >"$WORK/plan-edges.yaml"
 printf 'secrets:\n  - {from: app, to: app, names: [app-db]}\n' >"$WORK/plan-same.yaml"
 printf 'secrets:\n  - {from: nexus, to: app, names: [nexus-deployment-credentials]}\n' >"$WORK/plan-differs.yaml"
 printf 'databases:\n  - {name: appdb, passwordFrom: {namespace: app, secret: app-db, key: password}}\n' >"$WORK/plan-roles.yaml"
 app_db() { secret app app-db password "$PG_PW"; secret app app-db tls.conf LEAKbefore; secret app nexus-deployment-credentials password LEAKof-the-target; }
 { echo 'SRC_ENV=old DST_ENV=fake PLAN=$1 DBS=appdb YES=true; confirm() { :; }; pg_pods() { :; }; ks() { kubectl "$@"; }; kd() { kubectl "$@"; }'
   echo 'sx() { if [[ $* == *datdba* ]]; then echo app-owner; fi; }; dx() { kubectl -n postgres exec -i pod-0 -c postgres -- "$@"; }'
-  grep '^p() ' "$T/migrate-apps.sh"; fn "$T/migrate-apps.sh" same_secret_data phase_secrets phase_roles registry_login
+  grep '^pj*() ' "$T/migrate-apps.sh"; echo 'die() { err "$@"; exit 1; }'; fn "$T/migrate-apps.sh" same_secret_data phase_secrets phase_roles registry_login
   echo '"${@:2}"; echo went-on'; } | piece mg
+with_broken() { # with_broken <tool> <pattern of its arguments> <command...>: for these it prints 5 bytes of its answer and fails
+  local tool=$1 pattern=$2; shift 2
+  mv "$WORK/bin/$tool" "$WORK/$tool.kept"
+  printf '#!/bin/bash\nPATH=$REAL_PATH\nif [[ "$*" == %s ]]; then %s "$@" | head -c 5; exit 1; fi\nexec %s "$@"\n' "$pattern" "$tool" "$tool" >"$WORK/bin/$tool"
+  chmod +x "$WORK/bin/$tool"; "$@"; mv "$WORK/$tool.kept" "$WORK/bin/$tool"
+}
 for t in docker helm; do printf '#!/bin/bash\nprintf "%s %%s\\n" "$*" >>"$STUB_LOG"; cat >"$STUB_STATE/%s.stdin"\n' "$t" "$t" >"$WORK/bin/$t"; chmod +x "$WORK/bin/$t"; done
 BEFORE=app_db both mg-rewrite bash "$WORK/mg.sh" "$WORK/plan-values.yaml" phase_secrets
 each mg-rewrite "the Secret gets exactly the value" state_got secrets/app/app-db/tls.conf "$REWRITE_PW"
@@ -531,6 +540,52 @@ both mg-login bash "$WORK/mg.sh" - registry_login kubeconfig harbor.fake.example
 each mg-login "docker gets the password on stdin" state_got docker.stdin "$HARBOR_PW"
 each mg-login "helm too" state_got helm.stdin "$HARBOR_PW"
 rm "$WORK/bin/docker" "$WORK/bin/helm"
+# Each value as the plan has it, and no patch without one.
+app_edges() { app_db; for k in a b c d e f; do secret app app-db "$k" LEAKbefore; done; }
+BEFORE=app_edges run mg-edges bash "$WORK/mg.sh" "$WORK/plan-edges.yaml" phase_secrets
+BEFORE=app_edges run mg-edges-x bash -x "$WORK/mg.sh" "$WORK/plan-edges.yaml" phase_secrets
+for t in mg-edges mg-edges-x; do
+  check "$t: no secret in an argument" no_secret "$WORK/$t.args"
+  check "$t: no secret in the output" no_secret "$WORK/$t.out"
+  check "$t: the run fails" rc_is "$t" 1
+  check "$t: a line break at the end arrives" state_got "$t" secrets/app/app-db/a $'LEAKline\n'
+  check "$t: a number as it is written" state_got "$t" secrets/app/app-db/b 007
+  check "$t: an empty value in the plan is an empty value" state_got "$t" secrets/app/app-db/c ""
+  for k in d e f; do
+    check "$t: no value for $k, the old one stays" state_got "$t" "secrets/app/app-db/$k" LEAKbefore
+    check "$t: and it says so for $k" out_has "$t" "secret app/app-db on fake: $k was not changed"
+  done
+done
+# A tool that fails, after a part of its answer: nothing is written.
+export BEFORE=app_db
+with_broken yq "*'].value'*" run mg-no-yq bash "$WORK/mg.sh" "$WORK/plan-values.yaml" phase_secrets
+with_broken jq "*data:*" run mg-no-jq bash "$WORK/mg.sh" "$WORK/plan-values.yaml" phase_secrets
+with_broken base64 "*" run mg-no-base64 bash "$WORK/mg.sh" "$WORK/plan-values.yaml" phase_secrets
+with_broken base64 "*" run mg-roles-base64 bash "$WORK/mg.sh" "$WORK/plan-roles.yaml" phase_roles
+unset BEFORE
+check "mg-no-base64: the Secret has the whole value" state_got mg-no-base64 secrets/app/app-db/tls.conf "$REWRITE_PW"
+for tool in yq jq; do
+  check "mg-no-$tool: the value stays" state_got "mg-no-$tool" secrets/app/app-db/tls.conf LEAKbefore
+  check "mg-no-$tool: the run fails" rc_is "mg-no-$tool" 1
+  check "mg-no-$tool: says that nothing was changed" out_has "mg-no-$tool" "tls.conf was not changed"
+done
+# The roles: no password, no statement.
+line_break() { app_db; secret app app-db password $'LEAKline\n'; }
+BEFORE=line_break both mg-roles-line bash "$WORK/mg.sh" "$WORK/plan-roles.yaml" phase_roles
+each mg-roles-line "a line break at the end arrives" state_has exec.stdin $'LOGIN PASSWORD \'LEAKline\n\';'
+empty_pw() { app_db; secret app app-db password ""; }
+no_secret_there() { :; }
+for v in empty_pw no_secret_there; do
+  BEFORE=$v run "mg-roles-$v" bash "$WORK/mg.sh" "$WORK/plan-roles.yaml" phase_roles
+done
+for t in mg-roles-empty_pw mg-roles-no_secret_there mg-roles-base64; do
+  check "$t: the run fails" rc_is "$t" 1
+  check "$t: psql gets no statement" test ! -e "$WORK/$t.state/exec.stdin"
+  check "$t: says that the role was not changed" out_has "$t" "role app-owner on fake was not changed"
+done
+STUB_EXEC_FAILS=1 BEFORE=app_db run mg-roles-psql bash "$WORK/mg.sh" "$WORK/plan-roles.yaml" phase_roles
+check "mg-roles-psql: a statement that fails ends the run" rc_is mg-roles-psql 1
+check "mg-roles-psql: says what to do" out_has mg-roles-psql "run this phase again"
 STUB_APPLY_FAILS=1 BEFORE=app_db run mg-refused-x bash -x "$WORK/mg.sh" "$WORK/plan-values.yaml" phase_secrets
 check "mg-refused-x: the run fails" rc_is mg-refused-x 1
 check "mg-refused-x: no secret in an argument" no_secret "$WORK/mg-refused-x.args"
@@ -1110,7 +1165,7 @@ printf 'kind: Secret\nmetadata: {name: sec-1, namespace: vpn}\nstringData: {key:
 { echo 'PLAIN=$ENVS_ROOT/fake/secrets.plain/wireguard.yaml NS=vpn TO_SECRET=sec-1 TO_ENV=fake; kto() { kubectl "$@"; }'
   awk '/^ *kto apply -f "\$PLAIN"/ { on = 1 } on { print } on && /exit 1; }/ { exit }' "$T/k3s/grafana-remote-prometheus.sh"; echo 'echo applied'; } | piece apply-grafana
 { echo 'SRC_ENV=old DST_ENV=fake PLAN=$1; confirm() { :; }; ks() { kubectl "$@"; }; kd() { kubectl "$@"; }'
-  grep '^p() ' "$T/migrate-apps.sh"; fn "$T/migrate-apps.sh" same_secret_data phase_secrets; echo 'phase_secrets; echo applied'; } | piece apply-migrate
+  grep '^pj*() ' "$T/migrate-apps.sh"; echo 'die() { err "$@"; exit 1; }'; fn "$T/migrate-apps.sh" same_secret_data phase_secrets; echo 'phase_secrets; echo applied'; } | piece apply-migrate
 printf 'secrets:\n  - {from: nexus, to: app, names: [nexus-deployment-credentials, nexus-admin-credentials]}\n' >"$WORK/plan-copy.yaml"
 printf 'secretRewrites:\n  - {namespace: nexus, secret: nexus-admin-credentials, key: username, value: LEAKrewritten}\n' >"$WORK/plan-rewrite.yaml"
 apply_ok() { run "$1" bash "$WORK/$2.sh" ${3:-}; check "$1: applied" out_has "$1" applied; check "$1: $4" state_got "$1" "$5" "$6"; }
