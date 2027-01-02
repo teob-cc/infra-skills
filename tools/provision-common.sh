@@ -2974,6 +2974,20 @@ provision::_gh_secret_set() {
 provision::is_set() { provision::without_xtrace provision::_is_set "$1"; }
 provision::_is_set() { [[ -n "${!1:-}" ]]; }
 
+# The value of a variable as a double-quoted YAML (and JSON) string, for a credential in a manifest or a
+# values file: a blank, #, a quote, a backslash, or a value that looks like a number or true arrives
+# unchanged. Call it before the heredoc, where a failure is noticed:
+#   pw_yaml=$(provision::yaml_value app_password) || exit 1
+provision::yaml_value() { provision::without_xtrace provision::_yaml_value "$1"; }
+provision::_yaml_value() { printf '%s' "${!1}" | jq -Rs .; }
+
+# The value of a variable as one single-quoted word for sh, bash and zsh.
+provision::sh_value() { provision::without_xtrace provision::_sh_value "$1"; }
+provision::_sh_value() {
+  local _value="${!1}" _quote="'\\''"
+  printf "'%s'\n" "${_value//\'/$_quote}"
+}
+
 # The id of a Tailscale auth or API key (tskey-<kind>-<id>-<secret>), the handle the API takes to
 # read or revoke it. Prints nothing and returns 1 for anything else. The id is not a secret.
 # Usage: id=$(provision::tailscale_key_id "$key")
