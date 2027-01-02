@@ -43,6 +43,10 @@ tools/k3s/runner-scale-sets.sh <env> back apps       # new pool away, old pool b
 
 - Try a pool first with labels of its own and `up`, without `CI_LEGACY_POOL`, and send it one workflow.
 - After a switch, `github-action-runner.sh` brings the old pool back to life, unless it runs with `RUNNER_REPLICAS=0`.
+- The pods log in at the environment's own Harbor with the Secret `harbor/harbor-robot-runner`, which `harbor.sh` makes.
+  On a cluster without Harbor, set `CI_REGISTRY_LOGIN=false` and name the image in `CI_RUNNER_IMAGE`: a public one, or
+  one that is on the node already. k3s imports the archives in `/var/lib/rancher/k3s/agent/images/` when it starts. Give
+  such an image a fixed tag; with `:latest` the kubelet asks the registry every time.
 - Every pool has a namespace `ci-<pool>`. The alerts take every namespace `ci-*` for a pool; do not use that prefix for
   anything else.
 

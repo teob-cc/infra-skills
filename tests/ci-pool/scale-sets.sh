@@ -76,6 +76,17 @@ bad 'CI_LABELS=""'; refuses "no labels" "CI_LABELS is empty" pool render bad
 bad 'CI_RUNNER_MEMORY_REQUEST=9G'; refuses "memory in another unit" "Memory must be written" pool render bad
 bad 'CI_ENV="TOKEN=abc"'; refuses "a value where a Secret belongs, without repeating it" "this one is not: TOKEN" pool render bad
 bad 'CI_BURST=yes'; refuses "burst is true or false" "CI_BURST must be" pool render bad
+bad 'CI_REGISTRY_LOGIN=no'; refuses "the registry login is true or false" "CI_REGISTRY_LOGIN must be" pool render bad
+bad 'CI_REGISTRY_LOGIN=false'; refuses "no login and no image of its own" "needs CI_RUNNER_IMAGE" pool render bad
+check "a pool logs in at Harbor by default" q '.values.template.spec.imagePullSecrets == [{name: "registry-pull"}]' "$WORK/acme.json"
+bad $'CI_LEGACY_POOL=\nCI_REGISTRY_LOGIN=false\nCI_RUNNER_IMAGE=localhost/github-runner:1'
+pool render bad >"$WORK/nologin.json"
+check "without a login the pod names no pull Secret" q '.values.template.spec | (has("imagePullSecrets") | not) and .containers[0].image == "localhost/github-runner:1"' "$WORK/nologin.json"
+reset 0 0; : >"$STUB_STATE/noharbor"
+refuses "no robot account, and the way without one" "CI_REGISTRY_LOGIN=false" pool up acme
+reset 0 0; : >"$STUB_STATE/noharbor"
+check "a pool without a login comes up on a cluster without Harbor" pool up bad
+check "... with the GitHub App, and no login" jq -es 'map(.metadata.name) | index("github-app") != null and index("registry-pull") == null' "$STUB_STATE/applied.jsonl"
 long=$(printf 'a%.0s' {1..64})
 for entry in ci-backends/kafka kafka:19092 /kafka:1 ns/:1 ns/kafka: ns/kafka:0 ns/kafka:65536 ns/kafka:1/UDP ns/kafka:1:2 \
   ns/a/b:1 ns/kafka-:1 ns/.kafka:1 'ns/ka*:1' -ns/kafka:1 Ns/kafka:1 "ns/$long:1" "$long/kafka:1"; do
