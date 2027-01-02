@@ -124,12 +124,19 @@ fi
 
 # The tailnet tag and the host switches come from this file only, never from the operator's shell.
 unset TAILSCALE_TAG UFW_ALLOW_MINECRAFT UFW_ALLOW_WG1 K3S_AUDIT_LOG PUBLIC_INTERFACES
+provision::xtrace_off  # the file can hold credentials
 # shellcheck disable=SC1090
 source "${ENV_FILE}"
+provision::xtrace_restore
 
 # Allow VLAN_IP without CIDR by defaulting to /24
 if [[ "${VLAN_IP:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   VLAN_IP="${VLAN_IP}/24"
+fi
+
+# Without jq no answer of Robot, Hetzner or Tailscale can be read, or shown without the credentials in it.
+if ! command -v jq >/dev/null 2>&1; then
+  echo -e "${RED}Missing: jq${NC}"; exit 1
 fi
 
 REQUIRED=(HOSTNAME EXTERNAL_IP VLAN_IP)
@@ -246,7 +253,8 @@ function robot::read_credentials__impl(){
 }
 
 # Curl wrapper for Robot API. The answer about a rescue system holds its root password, which nothing
-# here uses: it is left out of the body, so that no caller, message or trace has it.
+# here uses: it is left out of the body, so that no caller, message or trace has it. Of an answer that is
+# not JSON the caller gets only the size (provision::redacted_answer).
 function robot::api(){ provision::without_xtrace robot::api__impl "$@"; }
 function robot::api__impl(){
   local method="$1" path="$2"; shift 2
@@ -258,7 +266,7 @@ function robot::api__impl(){
     -H 'Accept: application/json' \
     "$url" "$@" -w "\n%{http_code}")
   http=$(printf "%s" "$response" | tail -n1)
-  body=$(printf "%s\n" "$response" | sed -E -e '$d' -e 's/("password"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"/\1"(not shown)"/g')
+  body=$(printf "%s\n" "$response" | sed '$d' | provision::redacted_answer)
   # Export last HTTP status/body for callers to inspect on error
   ROBOT_LAST_HTTP="$http"
   ROBOT_LAST_BODY="$body"
@@ -512,37 +520,37 @@ function tailscale::api__impl(){
   # The API key goes in a curl config on a file descriptor, never on the command line (ps).
   response=$(curl -sS -K <(printf 'user = "%s:"\n' "$TS_API_TOKEN") -X "$method" \
     -H 'Content-Type: application/json' \
-    "$url" "$@" -w "\n%{http_code}" 2>&1)
+    "$url" "$@" -w "\n%{http_code}")
   curl_rc=$?
   
   if [[ $curl_rc -ne 0 ]]; then
+    # curl has printed its own message. What it had received by then can hold a key: not shown.
     err "TAILSCALE curl failed with exit code $curl_rc"
-    err "TAILSCALE curl output: $response"
     TS_LAST_HTTP="000"
-    TS_LAST_BODY="curl error: $response"
+    TS_LAST_BODY="(curl failed with exit code $curl_rc)"
     return 22
   fi
   
   http=$(printf "%s" "$response" | tail -n1)
   body=$(printf "%s\n" "$response" | sed '$d')
   TS_LAST_HTTP="$http"
-  TS_LAST_BODY="$body"
+  TS_LAST_BODY=$(printf '%s' "$body" | provision::redacted_answer)
   
   dbg "TAILSCALE status=${http}"
   dbg "TAILSCALE response body length: ${#body}"
   dbg "TAILSCALE response total length: ${#response}"
   
-  if [[ ${#body} -lt 500 ]]; then
-    dbg "TAILSCALE response body: ${body}"
+  if [[ ${#TS_LAST_BODY} -lt 500 ]]; then
+    dbg "TAILSCALE response body: ${TS_LAST_BODY}"
   else
-    dbg "TAILSCALE response body (truncated): ${body:0:500}..."
+    dbg "TAILSCALE response body (truncated): ${TS_LAST_BODY:0:500}..."
   fi
   
   if [[ "$http" =~ ^2[0-9][0-9]$ ]]; then
     printf "%s" "$body"
     return 0
   else
-    dbg "TAILSCALE API error: HTTP ${http}, body: ${body}"
+    dbg "TAILSCALE API error: HTTP ${http}, body: ${TS_LAST_BODY}"
     return 22
   fi
 }
@@ -591,13 +599,13 @@ function tailscale::create_authkey__impl(){
   out=$(curl -sS -K <(printf 'user = "%s:"\n' "$TS_API_TOKEN") -X POST \
     -H 'Content-Type: application/json' \
     "https://api.tailscale.com/api/v2/tailnet/${tailnet}/keys" \
-    -d "${json_data}" -w "\n%{http_code}" 2>&1)
+    -d "${json_data}" -w "\n%{http_code}")
   rc=$?
   set -e
   
   if [[ $rc -ne 0 ]]; then
+    # curl has printed its own message. What it had received by then can be the new auth key: not shown.
     err "Tailscale API curl failed with exit code $rc"
-    err "Response: $out"
     return 1
   fi
   
@@ -3132,7 +3140,9 @@ function fetch_kubeconfig(){
   mkdir -p "${out_dir}" 2>/dev/null || true
   # Read the remote kubeconfig via admin with sudo
   # On a first run k3s may still be starting, so ask 24 times, 5 seconds apart.
+  # The file holds the cluster-admin key: no trace from here until it is written.
   local tries=0
+  provision::xtrace_off
   until KCFG_CONTENT=$(ssh -p ${SSH_PORT_FINAL} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null) \
     && [[ -n "${KCFG_CONTENT}" ]]; do
     tries=$((tries + 1))
@@ -3160,6 +3170,7 @@ function fetch_kubeconfig(){
     ')
   ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" ) && chmod 600 "${out_dir}/kubeconfig.yaml" \
     || kubeconfig_not_fetched "${host}" "${out_dir}/kubeconfig.yaml cannot be written"
+  provision::xtrace_restore
   ok "Wrote kubeconfig to ${out_dir}/kubeconfig.yaml (context: ${env_name}, server: https://${api_server_host}:6443)"
   # The plaintext is git-ignored; commit the encrypted copy so another checkout can restore it.
   "${REPO_ROOT}/tools/sops/kubeconfig.sh" save "${ENV_NAME}" \
@@ -3240,6 +3251,9 @@ if $DEFAULT_RUN_ALL; then
       ok "All VLAN connectivity checks passed"
 
       # Check if K3S_TOKEN is already provided via environment variable
+      # No trace while the token is in a test, an assignment or a command's output. The heredoc
+      # below that passes it on is not in a trace.
+      provision::xtrace_off
       if [[ -n "${K3S_TOKEN:-}" ]]; then
         info "Using K3S_TOKEN from environment variable"
         MASTER_NODE_TOKEN="${K3S_TOKEN}"
@@ -3275,6 +3289,7 @@ if $DEFAULT_RUN_ALL; then
         fi
         ok "Retrieved master node token"
       fi
+      provision::xtrace_restore
 
       info "Installing k3s agent on worker ${HOSTNAME} ..."
       set +e
