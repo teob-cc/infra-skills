@@ -346,12 +346,14 @@ CLOUD="$REPO/tools/provision-hetzner-cloud.sh"
 tenant() { # <case: enrolled|absent|create-fails|later-fails> <xtrace: true|false> [revoke: ok|fail|flaky]
   #   -> rc in $rc, output in $WORK/tenant.out. Runs the script's own tenant::preflight (reads the
   #   API key, tests it, checks the policy) and tenant::create (cleanup_stale_devices, mint, create,
-  #   enrolment, revoke) against the curl stub; only Hetzner, ssh-keygen and sleep are stand-ins.
+  #   enrolment, revoke) with the real hcloud::create_server and hcloud::api against the curl stub; the
+  #   other Hetzner calls, ssh-keygen and sleep are stand-ins. The arguments of every jq are in tenant.log.jq,
+  #   the body of POST /servers is in tenant.log.server.
   local devices=/dev/null
   case "$1" in enrolled) devices="$HERE/devices/all-tagged.json" ;; esac
-  rm -f "$WORK"/tenant.log* "$WORK/tenant.userdata"
+  rm -f "$WORK"/tenant.log*
   rc=0
-  STUB_LOG="$WORK/tenant.log" STUB_DEVICES="$devices" STUB_REVOKE="${3:-ok}" CASE="$1" WORK_DIR="$WORK" bash -c '
+  STUB_LOG="$WORK/tenant.log" STUB_DEVICES="$devices" STUB_REVOKE="${3:-ok}" CASE="$1" bash -c '
     set -euo pipefail
     source "$1/tools/provision-common.sh"
     info(){ echo "info $*" >&2; }; ok(){ echo "ok $*" >&2; }; warn(){ echo "warn $*" >&2; }
@@ -369,8 +371,9 @@ tenant() { # <case: enrolled|absent|create-fails|later-fails> <xtrace: true|fals
     hcloud::token_file(){ echo stub; }; hcloud::read_token(){ HCLOUD_TOKEN=stub; }
     hcloud::get_server(){ :; }; hcloud::check_server_type(){ :; }; hcloud::create_ssh_key(){ echo 11; }
     hcloud::ensure_firewall(){ echo 22; }; hcloud::firewall_applied(){ :; }; hcloud::apply_firewall(){ :; }
-    hcloud::create_server(){ printf "%s" "$6" > "$WORK_DIR/tenant.userdata"
-      [[ $CASE != create-fails ]] || return 1; HCLOUD_SERVER_ID=42; HCLOUD_PUBLIC_IP=192.0.2.60; }
+    HCLOUD_API=https://api.hetzner.cloud/v1; HCLOUD_LABELS_JSON="{\"node\":\"acme-1\"}"
+    HCLOUD_LAST_HTTP=""; HCLOUD_LAST_BODY=""
+    jq(){ printf "jq %s\n" "$*" >> "$STUB_LOG.jq"; command jq "$@"; }
     hcloud::wait_for_running(){ [[ $CASE != later-fails ]]; }
     eval "$(cat)"
     if $2; then set -x; fi
@@ -384,13 +387,23 @@ tenant() { # <case: enrolled|absent|create-fails|later-fails> <xtrace: true|fals
           tailscale::create_authkey__impl tailscale::create_authkey tailscale::devices tailscale::get_device_ip \
           tailscale::delete_device '?tailscale::cleanup_stale_devices__impl' tailscale::cleanup_stale_devices \
           tailscale::policy_problems tailscale::policy_tests \
+          hcloud::api__impl hcloud::api hcloud::last_error hcloud::create_server \
           tenant::preflight tenant::create '?tenant::create_server_with_key' tenant::revoke_key '?tenant::await_enrollment'
         extract_fn "$CLOUD" gen_cloud_init_tenant CLOUDINIT_EOF) >"$WORK/tenant.out" 2>&1 || rc=$?
 }
 revoked_once() { [ "$(cat "$WORK/tenant.log.revoked" 2>/dev/null)" = "$AUTH_ID" ]; }
 tenant enrolled false
 check "enrolled: tenant::create succeeds (rc $rc)" [ "$rc" = 0 ]
-check "enrolled: the key went into the user data (sanity)" grep -qF "$AUTH_KEY" "$WORK/tenant.userdata"
+# The body of POST /servers as `jq --arg user_data` writes it. $ci is the same document (section 5).
+server_body="$(jq -n --arg user_data "$ci" '{name: "acme-1", server_type: "cx33", image: "ubuntu-24.04", location: "hel1",
+  ssh_keys: [11], user_data: $user_data, labels: {node: "acme-1"}, public_net: {enable_ipv4: true, enable_ipv6: true},
+  start_after_create: true, firewalls: [{firewall: 22}]}')"
+check "enrolled: the key went into the user data (sanity)" \
+  bash -c 'jq -r .user_data "$1" | grep -qF "$2"' _ "$WORK/tenant.log.server" "$AUTH_KEY"
+check "enrolled: the request for the server is byte for byte the expected one" \
+  cmp -s "$WORK/tenant.log.server" <(printf '%s' "$server_body")
+check "enrolled: jq built that request (sanity)" grep -q 'start_after_create' "$WORK/tenant.log.jq"
+check "enrolled: no key in an argument of jq or curl" no_secret_in "$WORK/tenant.log.jq" "$WORK/tenant.log"
 check "enrolled: key $AUTH_ID revoked, once" revoked_once
 check "enrolled: revoked by tenant::create itself, not only by the EXIT trap" grep -q "^revoked-before-return" "$WORK/tenant.out"
 check "enrolled: says so" grep -q "Revoked the node's Tailscale auth key $AUTH_ID" "$WORK/tenant.out"
@@ -412,7 +425,7 @@ check "enrolled under set -x: runs (rc $rc)" [ "$rc" = 0 ]
 check "enrolled under set -x: the trace is on (sanity)" grep -q '^+' "$WORK/tenant.out"
 check "enrolled under set -x: no API key or auth key in the output" no_secret_in "$WORK/tenant.out"
 check "enrolled under set -x: the real tenant::preflight and cleanup_stale_devices ran in the trace (sanity)" \
-  bash -c 'grep -q "^+ tenant::preflight" "$1" && grep -q "cleanup_stale_devices" "$1" && grep -q "DELETE https://api.tailscale.com/api/v2/device/3" "$2"' _ "$WORK/tenant.out" "$WORK/tenant.log.writes"
+  bash -c 'grep -q "^+ tenant::preflight" "$1" && grep -q "create_server_with_key 11 22" "$1" && grep -q "cleanup_stale_devices" "$1" && grep -q "DELETE https://api.tailscale.com/api/v2/device/3" "$2"' _ "$WORK/tenant.out" "$WORK/tenant.log.writes"
 check "enrolled: 1 revoke attempt" grep -q "^attempts-before-return: 1$" "$WORK/tenant.out"
 tenant enrolled false flaky
 check "revoke fails once, then succeeds: revoked (rc $rc)" bash -c '[ "$2" = 0 ] && grep -q "^attempts-before-return: 2$" "$1"' _ "$WORK/tenant.out" "$rc"

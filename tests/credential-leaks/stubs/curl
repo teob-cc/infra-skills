@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Stand-in for curl. Arguments go to STUB_LOG. What the server gets goes to STUB_STATE/http, one line per
 # request: METHOD<tab>URL<tab>login or Authorization header<tab>body, whichever way it was passed (-u, -H, -d
-# or a config file, -K). The answer depends on the URL; STUB_CODE sets another HTTP code than 200.
+# or a config file, -K). The answer depends on the URL; STUB_CODE sets another HTTP code than 200, with the
+# answer STUB_ANSWER. STUB_CURL_FAILS is the exit code of a curl whose connection ends before the last byte.
 printf 'curl %s\n' "$*" >>"${STUB_LOG:?}"
 PATH=$REAL_PATH
 method="" url="" auth="" body="" out="" fmt=""
@@ -56,6 +57,7 @@ case "$method $url" in
   *robot-ws*/rescue) answer=$(jq -n --arg p "$STUB_RESCUE_PASSWORD" '{rescue: {server_ip: "192.0.2.10", active: true, password: $p, boot_time: null}}') ;;
   *robot-ws*) answer='{"server":{"server_name":"fake-box","product":"AX41","dc":"FSN1"}}' ;;
   *api.cloudflare.com*) answer='{"success":true,"result":[{"id":"z1","name":"example.com","status":"active"}]}' ;;
+  *harbor*/api/v2.0/robots) code=201 answer=$(jq -n --arg s "$STUB_ROBOT_SECRET" '{name: "robot$runner", secret: $s}') ;;
   *api.tailscale.com*/keys) answer=$(jq -n --arg k "$STUB_AUTHKEY" '{key: $k}') ;;
   *api.tailscale.com*/devices) answer='{"devices":[{"hostname":"fake.example.com","name":"fake","lastSeen":"2026-01-01T00:00:00Z"}]}' ;;
   *api.tailscale.com*/acl) answer='{"ssh":[{"action":"accept"}]}' ;;
@@ -68,6 +70,8 @@ case "$method $url" in
   *) answer="" ;;
 esac
 if [[ -n ${STUB_CODE:-} ]]; then code=$STUB_CODE answer=${STUB_ANSWER:-}; fi
+if [[ -n ${STUB_CURL_FAILS:-} ]]; then answer=${answer%?}; fi
 if [[ -n $out ]]; then [[ $out == /dev/null ]] || printf '%s' "$answer" >"$STUB_STATE/$(basename "$out")"; else printf '%s' "$answer"; fi
 fmt=${fmt//'%{http_code}'/$code}
 printf '%b' "$fmt"
+if [[ -n ${STUB_CURL_FAILS:-} ]]; then echo "curl: ($STUB_CURL_FAILS) transfer closed with outstanding read data remaining" >&2; exit "$STUB_CURL_FAILS"; fi

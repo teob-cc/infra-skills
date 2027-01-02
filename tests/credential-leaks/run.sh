@@ -40,14 +40,15 @@ ROBOT_PW="LEAKrobot$ODD" CF="LEAKcf-Tok_1+/x=" TS="tskey-api-LEAKts-1"
 HARBOR_PW="LEAKharbor$ODD" NEXUS_PW="LEAKnexus$ODD" ADMIN_PW="LEAKadmin$ODD" PG_PW="LEAKpg$ODD" MY_PW="LEAKmy$ODD"
 CQL_PW="LEAKcql$ODD"
 export STUB_INSTALL_TOKEN="ghs_LEAKinst$ODD" STUB_REG_TOKEN='LEAKreg-Tok$x' STUB_RESCUE_PASSWORD="LEAKrescue$ODD"
-export STUB_AUTHKEY='tskey-auth-LEAKkey-1' STUB_RAND='LEAKrand/Gen+1='
+export STUB_ROBOT_SECRET="LEAKhr$ODD" STUB_AUTHKEY='tskey-auth-LEAKkey-1' STUB_RAND='LEAKrand/Gen+1='
 openssl genrsa -out "$WORK/key.pem" 2048 2>/dev/null; openssl rsa -in "$WORK/key.pem" -pubout -out "$WORK/key.pub" 2>/dev/null
 
 ENVS="$WORK/repo/envs"; SHARED="$ENVS/shared/secrets.plain"; FAKE="$ENVS/fake"
 mkdir -p "$SHARED" "$FAKE/secrets.plain" "$FAKE/gpu-worker"
 git init -q "$WORK/repo"; echo 'secrets.plain/' >"$WORK/repo/.gitignore"
-printf 'HOSTNAME=fake.example.com\nEXTERNAL_IP=192.0.2.10\nVLAN_IP=198.51.100.1/24\nACME_EMAIL=ops@example.com\n' >"$FAKE/env.properties"
-printf 'HOSTNAME=gpu.example.com\nEXTERNAL_IP=192.0.2.11\nVLAN_IP=198.51.100.2/24\n' >"$FAKE/gpu-worker/env.properties"
+printf 'HOSTNAME=fake.example.com\nEXTERNAL_IP=192.0.2.10\nVLAN_IP=198.51.100.1/24\nACME_EMAIL=ops@example.com\nHARBOR_ADMIN_PASSWORD="LEAKenv pw"\n' >"$FAKE/env.properties"
+printf 'HOSTNAME=gpu.example.com\nEXTERNAL_IP=192.0.2.11\nVLAN_IP=198.51.100.2/24\nAPI_KEY="LEAKenv pw"\n' >"$FAKE/gpu-worker/env.properties"
+mkdir -p "$FAKE/scopes/s1"; printf 'NODES=3\nAPI_KEY="LEAKenv pw"\n' >"$FAKE/scopes/s1/scope.properties"
 printf 'creation_rules:\n  - age: age1fake\n' >"$WORK/repo/.sops.yaml"
 printf '%s\n%s\n' '#ws+fake' "$ROBOT_PW" >"$SHARED/hetzner-webservice-user.txt"
 printf 'stringData:\n  api-token: "%s"\n' "$CF" >"$SHARED/cloudflare.yaml"
@@ -75,10 +76,10 @@ run() { # run <tag> <command...>: output in $WORK/<tag>.out (stdout alone in .st
   (cd "$WORK" && INFRA_ENVS_ROOT="$ENVS" PATH="$WORK/bin:$PATH" "$@" >"$WORK/$tag.stdout" 2>"$WORK/$tag.stderr" </dev/null) || rc=$?
   cat "$WORK/$tag.stdout" "$WORK/$tag.stderr" >"$WORK/$tag.out"; echo "$rc" >"$WORK/$tag.rc"
 }
-SECRETS='LEAK|TEVBS|eyJhbGci|PRIVATE KEY'   # the marker, the marker in base64, a GitHub JWT, a PEM key
-no_secret() { ! grep -qE -- "$SECRETS" "$1"; }
+# True when has-secret.py read the file and found nothing: its exit code 2 is an error of its own.
+no_secret() { local rc=0; python3 -I "$HERE/has-secret.py" "$1" || rc=$?; [[ $rc == 1 && -f $1 ]]; }
 rc_is() { [[ "$(cat "$WORK/$1.rc")" == "$2" ]]; }
-has_trace() { grep -q '^+* ' "$1"; }
+has_trace() { grep -qE '^[+]+ [^[:space:]]' "$1"; }   # PS4 is "+ ", its first character repeated per level
 has() { [[ "$(cat "$1")" == *"$2"* ]]; }
 hasnt() { [[ -n "$2" && "$(cat "$1")" != *"$2"* ]]; }
 got() { [[ -f "$1" && "$(cat "$1"; echo .)" == "$2." ]]; }           # got <file> <exact content>
@@ -104,6 +105,7 @@ state_got() { got "$WORK/$1.state/$2" "$3"; }
 out_has() { has "$WORK/$1.out" "$2"; }
 out_hasnt() { hasnt "$WORK/$1.out" "$2"; }
 args_have() { has "$WORK/$1.args" "$2"; }
+traced() { grep -qF -- "$2" <(grep -E '^[+]+ ' "$WORK/$1.stderr"); }   # traced <tag> <text of a command>
 args_havent() { hasnt "$WORK/$1.args" "$2"; }
 
 # Parts of a script: fn prints the functions of these names, with the one behind a wrapper that turns the
@@ -128,6 +130,25 @@ piece() { # piece <name>: a script from stdin, behind the shared functions and p
 }
 T="$REPO/tools"
 
+# --- 0. the checks themselves ---------------------------------------------------------------------------------
+finds() { ! no_secret "$WORK/sample" && [[ -s $WORK/sample ]]; }
+i=0
+for before in '' u us use; do for after in '' w wx; do i=$((i+1))
+  printf '%sLEAKpw%s' "$before" "$after" | base64 >"$WORK/sample"
+  check "no_secret: finds the marker in base64 after ${#before} and before ${#after} characters" finds
+done; done
+printf '%070dLEAKpw%070d' 0 0 | openssl base64 >"$WORK/sample"; check "no_secret: finds it in base64 over several lines" finds
+printf '{"auths":{"r":{"auth":"%s"}}}' "$(printf 'robot:LEAKpw' | base64)" | base64 | tr -d '\n' >"$WORK/sample"
+check "no_secret: finds it in base64 in base64" finds
+printf 'auth=%s' "$(printf '??>LEAKpw??>' | base64 | tr '+/' '-_')" >"$WORK/sample"; check "no_secret: finds it in the URL alphabet" finds
+printf '+ kubectl get pods --namespace nexus\nTEVB RUFL xFQU\n' >"$WORK/sample"
+check "no_secret: finds nothing in text without it" no_secret "$WORK/sample"
+not() { ! "$@"; }
+check "no_secret: a file that is not there is no proof" not no_secret "$WORK/none"
+printf ' a line with a blank in front\n- a list\n+1 a number\n' >"$WORK/sample"
+check "has_trace: text with a blank in front is no trace" not has_trace "$WORK/sample"
+bash -xc 'x=$(echo y)' 2>"$WORK/sample"; check "has_trace: a trace is one" has_trace "$WORK/sample"
+
 # --- a. the stand-in for curl reads a config as curl does ---------------------------------------------------
 run config bash -c "source '$T/provision-common.sh'; provision::curl_user_cfg '#ws+fake' \"\$1\" >'$WORK/user.cfg'; provision::curl_auth_cfg Bearer \"\$1\" >'$WORK/auth.cfg'
   curl -K '$WORK/user.cfg' https://a.example.com/; curl -K '$WORK/auth.cfg' https://a.example.com/" _ "$ROBOT_PW"
@@ -142,6 +163,45 @@ curl -s -K "$WORK/user.cfg" -K "$WORK/auth.cfg" --libcurl "$WORK/real.c" file://
 c_text <"$WORK/real.c" >"$WORK/real.txt"
 check "config: the real curl reads the same login" has "$WORK/real.txt" "\"#ws+fake:$ROBOT_PW\""
 check "config: the real curl reads the same header" has "$WORK/real.txt" "\"Authorization: Bearer $ROBOT_PW\""
+
+# --- a2. files with credentials, read with the trace on -----------------------------------------------------------
+# A private age key in the environment, where the shared functions and the sops scripts look for one, and in a file.
+AGE_KEY=AGE-SECRET-KEY-1LEAKAGE
+printf '# a key\n%s\n' "$AGE_KEY" >"$WORK/age.txt"
+printf '#!/bin/sh\n[ "$(cat "$2")" = "$AGE_KEY" ] && echo age1fakepublic\n' >"$WORK/bin/age-keygen"
+printf '#!/bin/sh\necho decrypted\n' >"$WORK/bin/sops"; chmod +x "$WORK"/bin/*
+echo 'provision::age_list_public_recipients "$1"; : "the trace is back"' | piece age
+export AGE_KEY SOPS_AGE_KEY=$AGE_KEY
+both age bash "$WORK/age.sh" "$WORK/age.txt"
+each age "the public key is printed" out_has age1fakepublic
+check "age-x: the trace comes back" traced age-x 'the trace is back'
+mkdir -p "$FAKE/secrets.sops"; : >"$FAKE/secrets.sops/kubeconfig"; : >"$FAKE/secrets.sops/s.yaml"
+printf 'secrets.plain/\nkubeconfig.yaml\n' >"$WORK/repo/.gitignore"
+both sops-kubeconfig bash "$T/sops/kubeconfig.sh" restore fake --force
+both sops-decrypt bash "$T/sops/decrypt.sh" fake s.yaml "$WORK/decrypted"
+rm -rf "$FAKE/secrets.sops" "$FAKE/kubeconfig.yaml"; rm "$WORK/bin/sops"
+unset AGE_KEY SOPS_AGE_KEY
+
+# env.properties can hold credentials. Its variables are global, also when a function reads it.
+is_global='echo "value: ${HARBOR_ADMIN_PASSWORD:+set} ${API_KEY:+set}"; : "the trace is back"'
+echo 'f() { provision::load_env fake; provision::load_scope fake s1; }; f; '"$is_global" | piece load-env
+both load-env bash "$WORK/load-env.sh"
+each load-env "the variables are global" out_has "value: set set"
+check "load-env-x: the trace comes back" traced load-env-x 'the trace is back'
+for f in provision-gpu-host provision-hetzner-baremetal provision-hetzner-cloud k3s/setup-gpu-controld k3s/join-worker \
+  k3s/gpu-local k3s/setup-gh-runner k3s/gpu-nvidia; do
+  t="env-${f##*/}"
+  { echo 'ENV_FILE=$ENVS_ROOT/fake/gpu-worker/env.properties; SCOPE_NODE_ENV_SOURCE=$ENV_FILE'
+    # The lines that read the file, with the ones right before and after that switch the trace.
+    grep -E -B2 -A1 '^ *source "\$\{?(ENV_FILE|SCOPE_NODE_ENV_SOURCE)\}?"' "$T/$f.sh" | grep -E '^ *(source|provision::xtrace_)'
+    echo "$is_global"; } | piece "$t"
+  both "$t" bash "$WORK/$t.sh"
+  each "$t" "the variables are global" out_has "value:  set"
+  check "$t-x: the trace comes back" traced "$t-x" 'the trace is back'
+done
+{ grep '^prop() ' "$T/migrate-apps.sh"; echo 'echo "ip: $(prop "$ENVS_ROOT" fake EXTERNAL_IP)"'; } | piece migrate
+both migrate bash "$WORK/migrate.sh"
+each migrate "the property is read" out_has "ip: 192.0.2.10"
 
 # --- b. whole scripts ---------------------------------------------------------------------------------------
 mkdir -p "$HOME/.config/sops/age"; : >"$HOME/.config/sops/age/keys.txt"
@@ -215,6 +275,89 @@ each robot "Robot gets the login" sent GET /server/192.0.2.10 "#ws+fake:$ROBOT_P
 each robot "the rescue system is seen" out_has "rescue: active"
 each robot "the rest of the answer is kept" out_has "ip: 192.0.2.10"
 each robot "code and body of a refused request are kept" out_has 'failed: 22 401 {"error":{"code":"UNAUTHORIZED"}}'
+
+# An answer with a line break before the value, and one that broke off (curl ends with an error): nothing of the
+# value is shown or kept for the callers' messages, and what the callers use is still there.
+odd_answers() { # odd_answers <tag> <field with a credential> <a field that callers use>
+  local v='LEAK"q" \\ x'; v=$(jq -n --arg v "$v" '$v')
+  export STUB_ANSWER STUB_CODE=200
+  STUB_ANSWER=$(printf '{"server":{"name":"n1","%s":\n  %s,\n"id": 7}}' "$2" "$v")
+  both "$1-break" bash "$WORK/$1.sh"
+  each "$1-break" "says what was kept" out_has '"name":"n1"'
+  each "$1-break" "the caller gets the other fields" out_has 'id: 7'
+  STUB_ANSWER=$(printf '{"server":{"name":"n1","%s":"LEAKcut' "$2")
+  both "$1-cut" bash "$WORK/$1.sh"
+  each "$1-cut" "says that it is not readable" out_has "(no readable JSON, ${#STUB_ANSWER} bytes, not shown)"
+  STUB_CURL_FAILS=18 both "$1-fails" bash "$WORK/$1.sh"
+  each "$1-fails" "curl's message is shown" out_has "curl: (18) transfer closed"
+  unset STUB_ANSWER STUB_CODE
+}
+{ fn "$B" robot::read_credentials robot::api
+  echo 'DEBUG=true; robot::read_credentials; robot::api GET /server >/dev/null || true; echo "last: $ROBOT_LAST_BODY"
+    echo "id: $(robot::api GET /server | jq .server.id 2>/dev/null)"'; } | piece robot-odd
+odd_answers robot-odd password
+for f in baremetal cloud; do
+  { fn "$T/provision-hetzner-$f.sh" tailscale::read_api_token tailscale::api
+    echo 'DEBUG=true; tailscale::read_api_token; tailscale::api GET /tailnet/-/keys/1 >/dev/null || echo "rc: $?"; echo "last: $TS_LAST_BODY"
+      echo "id: $(tailscale::api GET /tailnet/-/keys/1 | jq .server.id 2>/dev/null)"'; } | piece "ts-$f"
+  odd_answers "ts-$f" key
+  each "ts-$f-fails" "the exit code is named" out_has "last: (curl failed with exit code 18)"
+done
+{ fn "$B" tailscale::read_api_token tailscale::get_tailnet tailscale::create_authkey
+  echo 'DEBUG=true; tailscale::read_api_token; tailscale::get_tailnet() { echo t1; }; rc=0
+    provision::xtrace_off; key=$(tailscale::create_authkey h1) || rc=$?; [[ -z $key ]] || echo got-a-key; provision::xtrace_restore; echo "rc: $rc"'; } | piece authkey
+both authkey bash "$WORK/authkey.sh"
+each authkey "the caller gets the key" out_has got-a-key
+STUB_CURL_FAILS=18 both authkey-fails bash "$WORK/authkey.sh"
+each authkey-fails "a failure is a failure" out_has "rc: 1"
+each authkey-fails "curl's message is shown" out_has "curl: (18) transfer closed"
+{ fn "$C" hcloud::api; echo 'DEBUG=true; provision::xtrace_off; HCLOUD_TOKEN=$1; provision::xtrace_restore; HCLOUD_API=https://api.hetzner.cloud/v1
+    hcloud::api GET /servers/7 >/dev/null || echo "rc: $?"; echo "last: $HCLOUD_LAST_BODY"
+    echo "id: $(hcloud::api GET /servers/7 | jq .server.id 2>/dev/null)"'; } | piece hcloud
+set_token() { sed -i.bak 's/HCLOUD_TOKEN=\$1/HCLOUD_TOKEN=LEAKhcloud/' "$WORK/hcloud.sh"; }; set_token
+odd_answers hcloud root_password
+each hcloud-fails "the exit code is named" out_has "last: (curl failed with exit code 18)"
+# Harbor: the answer that creates the robot account of the runners holds its secret.
+harbor_robot=$(awk '/^  info "Creating robot account .runner. for GitHub Actions/ { on = 1 } on { print } /Failed to create robot account/ { last = 1 } last && /^}/ { exit }' "$T/k3s/harbor.sh")
+{ echo 'NAMESPACE_HARBOR=harbor api_url=https://harbor.fake.example.com/api/v2.0 curl_args=(-sS) admin_password=x
+  admin_curl() { shift; curl "$@"; }; create() {'; printf '%s\n' "$harbor_robot"; echo 'provision::without_xtrace create'; } | piece harbor
+both harbor bash "$WORK/harbor.sh"
+each harbor "the Secret has the robot's secret" state_got secrets/harbor/harbor-robot-runner/password "$STUB_ROBOT_SECRET"
+STUB_CURL_FAILS=18 both harbor-fails bash "$WORK/harbor.sh"
+each harbor-fails "says that it failed" out_has "Failed to create robot account (HTTP 000)"
+each harbor-fails "curl's message is shown" out_has "curl: (18) transfer closed"
+
+# The two values that a Hetzner script reads from a server: the kubeconfig, and the token that joins a worker.
+export STUB_KUBECONFIG=$'apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: default\nusers:\n- user:\n    client-key-data: LEAKkubeconfig\n' STUB_NODE_TOKEN='K10LEAKnode::server:x'
+mkdir -p "$WORK/root/tools/sops"; echo 'exit 0' >"$WORK/root/tools/sops/kubeconfig.sh"; chmod +x "$WORK/root/tools/sops/kubeconfig.sh"
+for f in baremetal cloud; do
+  src="$T/provision-hetzner-$f.sh" vars='SSH_PORT=22 SSH_PORT_FINAL=22 SSH_HOST=192.0.2.11 SSH_OPTS=(-q) MASTER_HOSTNAME=m1 TAILSCALE_IP=100.64.0.1 SKIP_TAILSCALE=true K3S_VERSION=v1
+    MASTER_VLAN_IP=198.51.100.1 MASTER_PRIVATE_IP=198.51.100.1 VLAN_IP_ADDR=198.51.100.2 PRIVATE_IP_ADDR=198.51.100.2 NODE_NAME=w1 TAILSCALE_IP_AFTER_REBOOT=""
+    tailscale::read_api_token() { return 1; }'
+  { echo "$vars"; printf 'ENV_DIR=%q REPO_ROOT=%q\n' "$WORK/$f-env" "$WORK/root"; fn "$src" kubeconfig_not_fetched fetch_kubeconfig
+    echo 'fetch_kubeconfig h1 100.64.0.1; : "the trace is back"'; } | piece "kubeconfig-$f"
+  both "kubeconfig-$f" bash "$WORK/kubeconfig-$f.sh"
+  check "kubeconfig-$f: the file is written, with the address of the server" has "$WORK/$f-env/kubeconfig.yaml" "server: https://100.64.0.1:6443"
+  check "kubeconfig-$f: the file has the key" has "$WORK/$f-env/kubeconfig.yaml" "client-key-data: LEAKkubeconfig"
+  check "kubeconfig-$f: only the operator can read it" test "$(ls -l "$WORK/$f-env/kubeconfig.yaml" | cut -c1-10)" = -rw-------
+  check "kubeconfig-$f-x: the trace comes back" traced "kubeconfig-$f-x" 'the trace is back'
+  STUB_SSH_FAILS=1 run "kubeconfig-$f-fails" bash -x "$WORK/kubeconfig-$f.sh"
+  check "kubeconfig-$f-fails: the run stops" rc_is "kubeconfig-$f-fails" 1
+  check "kubeconfig-$f-fails: says why" out_has "kubeconfig-$f-fails" "cannot be read or is empty"
+
+  # From the token to the script that the worker gets on stdin.
+  { echo "$vars"; awk '/^      # (Check if K3S_TOKEN is already provided|Get master node token)/ { on = 1 } on { print } on && /^AGENT$/ { exit }' "$src"
+    echo ': "the trace is back"'; } | piece "join-$f"
+  both "join-$f" bash "$WORK/join-$f.sh"
+  each "join-$f" "the worker gets the token" state_has ssh.stdin "export K3S_TOKEN=\"$STUB_NODE_TOKEN\""
+  check "join-$f-x: the trace comes back" traced "join-$f-x" 'the trace is back'
+  K3S_TOKEN=LEAKown-token both "join-$f-own" bash "$WORK/join-$f.sh"
+  each "join-$f-own" "the worker gets the token of the environment" state_has ssh.stdin 'export K3S_TOKEN="LEAKown-token"'
+  STUB_SSH_FAILS=1 run "join-$f-fails" bash -x "$WORK/join-$f.sh"
+  check "join-$f-fails: the run stops" rc_is "join-$f-fails" 1
+  check "join-$f-fails: says why" out_has "join-$f-fails" "Failed to retrieve master node token"
+done
+
 for f in baremetal cloud; do
   { fn "$T/provision-hetzner-$f.sh" cloudflare::read_token cloudflare::api cloudflare::create_or_update_dns_record
     echo 'DEBUG=true; cloudflare::read_token; cloudflare::create_or_update_dns_record z1 app.example.com 192.0.2.10'; } | piece "cf-$f"

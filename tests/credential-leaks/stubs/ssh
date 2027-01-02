@@ -4,6 +4,8 @@
 printf 'ssh %s\n' "$*" >>"${STUB_LOG:?}"
 PATH=$REAL_PATH
 case "$*" in
+  *"sudo cat /etc/rancher/k3s/k3s.yaml") [[ -z ${STUB_SSH_FAILS:-} ]] || exit 255; printf '%s' "$STUB_KUBECONFIG" ;;
+  *"sudo cat /var/lib/rancher/k3s/server/node-token") [[ -z ${STUB_SSH_FAILS:-} ]] || exit 255; printf '%s\n' "$STUB_NODE_TOKEN" ;;
   *"tailscale up"*) sh -c 'sudo() { printf "%s\n" "$@" >"$STUB_STATE/sudo"; }; '"${!#}" ;;
   *"bash -s"*) cat >"$STUB_STATE/ssh.stdin" ;;
   *".runner && echo yes"*) echo no ;;
