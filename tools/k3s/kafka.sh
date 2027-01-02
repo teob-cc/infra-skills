@@ -299,7 +299,8 @@ secret_field() {
   kubectl -n "$1" get secret "$2" -o json 2>/dev/null | jq -r --arg k "$3" '.data[$k] // empty' | base64 -d 2>/dev/null || true
 }
 
-superuser_creds() {
+superuser_creds() { provision::without_xtrace _superuser_creds; }
+_superuser_creds() {
   SUPERUSER_PASS="$(secret_field "$NAMESPACE_KAFKA" "$SUPERUSER_SECRET" password)"
   [[ -n "$SUPERUSER_PASS" ]]
 }
@@ -308,7 +309,8 @@ superuser_creds() {
 # on stdin (--command-config /dev/stdin), so the password never lands in a file or argv.
 # The container's KAFKA_HEAP_OPTS is the broker's heap (-Xms=-Xmx); a CLI JVM started with
 # it inside the broker's memory limit could get the broker OOM-killed, hence 256m.
-kafka_admin() {
+kafka_admin() { provision::without_xtrace _kafka_admin "$@"; }
+_kafka_admin() {
   local tool="$1"; shift
   superuser_creds || { err "Superuser secret ${SUPERUSER_SECRET} not found in ${NAMESPACE_KAFKA}"; exit 1; }
   printf '%s\n' \
@@ -380,7 +382,8 @@ require_broker() {
 # ============================================================================
 # Show Credentials Mode
 # ============================================================================
-show_credentials() {
+show_credentials() { provision::without_xtrace _show_credentials "$@"; }
+_show_credentials() {
   local app_id="${1:-}"
 
   if [[ -n "$app_id" ]]; then
@@ -534,7 +537,9 @@ fi
 #   secrets.plain/<app>-kafka-<namespace>.secret.yaml and kafka-users/<namespace>/<app>.yaml.
 # The KafkaUser is kept out of secrets.plain on purpose: tools/sops/apply.sh runs before
 # this script and would fail on a kind whose CRD is not installed yet.
-provision_credentials() {
+# Without xtrace: it prints the password.
+provision_credentials() { provision::without_xtrace _provision_credentials "$@"; }
+_provision_credentials() {
   local app_id="$1"
   local app_namespace="${APP_NAMESPACE:-default}"
   # Topics, groups and transactional ids the app may use start with this prefix. The
@@ -573,25 +578,32 @@ provision_credentials() {
   if [[ "$ROTATE_PASSWORD" != "true" ]]; then
     app_password=$(set -o pipefail
       provision::read_live "Secret ${NAMESPACE_KAFKA}/${app_id}-kafka-password" -n "$NAMESPACE_KAFKA" \
-        get secret "${app_id}-kafka-password" -o jsonpath='{.data.password}' | base64 -d) || {
+        get secret "${app_id}-kafka-password" -o jsonpath='{.data.password}' | base64 -d && echo .) || {
       err "Could not read the app's password, so the run stops before it writes another one"
       exit 1
     }
+    app_password="${app_password%.}"   # the dot keeps a line break at the end, which $(...) drops
     pw_source="Secret ${NAMESPACE_KAFKA}/${app_id}-kafka-password"
     if [[ -z "$app_password" && -f "$secret_file" ]]; then
       app_password=$(NAME="${app_id}-kafka-password" yq -r \
         'select(.kind == "Secret" and .metadata.name == strenv(NAME)) | .stringData.password // ""' \
-        "$secret_file" 2>/dev/null | head -1)
+        "$secret_file" 2>/dev/null && echo .) || {
+        err "Could not read the app's password in ${secret_file} (not valid YAML?), so the run stops before it writes another one"
+        exit 1
+      }
+      app_password="${app_password%.}"; app_password="${app_password%$'\n'}"   # yq ends its answer with a line break
       pw_source="${secret_file}"
     fi
   fi
   if [[ -n "$app_password" ]]; then
     info "Keeping the existing password (from ${pw_source}); --rotate-password makes a new one"
   else
-    app_password=$(openssl rand -base64 24 | tr -d '\n')
+    provision::random_base64 app_password 24 || exit 1
     info "Generated a new password$([[ "$ROTATE_PASSWORD" == "true" ]] && echo ' (--rotate-password): restart the app after the Secret is applied')"
   fi
 
+  local password_yaml
+  password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}"; exit 1; }
   info "Creating secret file: ${secret_file}"
   cat > "$secret_file" <<YAML
 apiVersion: v1
@@ -602,7 +614,7 @@ metadata:
 type: Opaque
 stringData:
   # SCRAM-SHA-512 password the Strimzi User Operator sets for KafkaUser ${app_id}
-  password: ${app_password}
+  password: ${password_yaml}
 ---
 apiVersion: v1
 kind: Secret
@@ -615,10 +627,10 @@ stringData:
   KAFKA_BOOTSTRAP_SERVERS: ${BOOTSTRAP_SERVERS}
 
   # SASL/SCRAM-SHA-512 username
-  KAFKA_USERNAME: ${app_id}
+  KAFKA_USERNAME: "${app_id}"
 
   # SASL/SCRAM-SHA-512 password
-  KAFKA_PASSWORD: ${app_password}
+  KAFKA_PASSWORD: ${password_yaml}
 YAML
 
   # ACLs: the app's own topics, consumer groups and transactional ids by prefix, plus
@@ -673,7 +685,10 @@ YAML
   kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace"
 
   info "Applying secrets and KafkaUser..."
-  kubectl apply -f "$secret_file" || { err "Failed to apply ${secret_file}"; exit 1; }
+  kubectl apply -f "$secret_file" 2>/dev/null || {
+    err "Failed to apply ${secret_file} (kubectl's error is not shown, it can hold the password)"
+    exit 1
+  }
   kubectl apply -f "$user_file" || { err "Failed to apply ${user_file}"; exit 1; }
 
   info "Waiting for KafkaUser ${app_id} to be Ready..."

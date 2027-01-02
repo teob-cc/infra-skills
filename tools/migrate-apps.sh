@@ -73,7 +73,7 @@ SRC_ROOT=${SRC_ENVS_ROOT:-$(provision::envs_root)}
 DST_ROOT=${DST_ENVS_ROOT:-$(provision::envs_root)}
 KS=$(INFRA_ENVS_ROOT=$SRC_ROOT provision::ensure_kubeconfig "$SRC_ENV") || exit 1
 KD=$(INFRA_ENVS_ROOT=$DST_ROOT provision::ensure_kubeconfig "$DST_ENV") || exit 1
-prop() { (set +u; source "$1/$2/env.properties"; eval "echo \"\${$3:-}\""); }
+prop() { (set +xu; source "$1/$2/env.properties"; eval "echo \"\${$3:-}\""); }
 SRC_HOSTNAME=$(prop "$SRC_ROOT" "$SRC_ENV" HOSTNAME); DST_HOSTNAME=$(prop "$DST_ROOT" "$DST_ENV" HOSTNAME)
 SRC_IP=$(prop "$SRC_ROOT" "$SRC_ENV" EXTERNAL_IP); DST_IP=$(prop "$DST_ROOT" "$DST_ENV" EXTERNAL_IP)
 SRC_HARBOR="harbor.${SRC_HOSTNAME}"; DST_HARBOR="harbor.${DST_HOSTNAME}"
@@ -222,8 +222,17 @@ phase_artifacts() {
 }
 
 # ---------------------------------------------------------------------------
+# Whether <source ns>/<name> and <target ns>/<name> hold the same data: 0 yes, 1 no, 2 one of them could
+# not be read. Call it with xtrace off.
+same_secret_data() {  # source-namespace target-namespace name
+  local a b
+  a=$(ks -n "$1" get secret "$3" -o json | jq -cS '.data // {}') && [[ -n "$a" ]] || return 2
+  b=$(kd -n "$2" get secret "$3" -o json | jq -cS '.data // {}') && [[ -n "$b" ]] || return 2
+  [[ "$a" == "$b" ]]
+}
+
 phase_secrets() {
-  local n i from to names
+  local n i from to names same rc=0
   n=$(p '.secrets | length // 0')
   local desc=()
   for ((i = 0; i < n; i++)); do desc+=("$(p ".secrets[$i].from") -> $(p ".secrets[$i].to"): $(p ".secrets[$i].names | join(\" \")")"); done
@@ -235,22 +244,38 @@ phase_secrets() {
       if kd -n "$to" get secret "$s" >/dev/null 2>&1 \
          && [[ -z "$(kd -n "$to" get secret "$s" -o json | jq -r '.metadata.labels["infra-skills/migrated-from"] // empty')" ]]; then
         # Same name, not ours: an app of the target already owns it. Never overwrite blindly.
-        if [[ "$(ks -n "$from" get secret "$s" -o json | jq -cS .data | shasum)" == "$(kd -n "$to" get secret "$s" -o json | jq -cS .data | shasum)" ]]; then
-          log "secret $to/$s exists on $DST_ENV with identical data, left alone"
-        else err "secret $to/$s exists on $DST_ENV with different data and is not from a migration: skipped"; fi
+        same=0; provision::without_xtrace same_secret_data "$from" "$to" "$s" || same=$?
+        case $same in
+          0) log "secret $to/$s exists on $DST_ENV with identical data, left alone" ;;
+          1) err "secret $to/$s exists on $DST_ENV with different data and is not from a migration: skipped" ;;
+          *) err "secret $to/$s exists on $DST_ENV and could not be compared with $from/$s: skipped; run this phase again"; rc=1 ;;
+        esac
         continue
       fi
       ks -n "$from" get secret "$s" -o json \
         | jq --arg ns "$to" --arg src "$SRC_ENV" '{apiVersion:"v1", kind:"Secret", type:.type, metadata:{name:.metadata.name, namespace:$ns, labels:{"infra-skills/migrated-from":$src}}, data:.data}' \
-        | kd apply -f - >/dev/null && log "secret $from/$s -> $DST_ENV $to/$s"
+        | kd apply -f - >/dev/null 2>&1 && log "secret $from/$s -> $DST_ENV $to/$s" ||
+        { err "secret $from/$s could not be copied to $DST_ENV $to/$s (the error of kubectl apply is not shown, it can hold the values)"; rc=1; }
     done
   done
   n=$(p '.secretRewrites | length // 0')
   for ((i = 0; i < n; i++)); do
-    local ns sec key val
-    ns=$(p ".secretRewrites[$i].namespace"); sec=$(p ".secretRewrites[$i].secret"); key=$(p ".secretRewrites[$i].key"); val=$(p ".secretRewrites[$i].value")
-    kd -n "$ns" patch secret "$sec" --type merge -p "{\"data\":{\"$key\":\"$(printf '%s' "$val" | base64 | tr -d '\n')\"}}" >/dev/null && log "secret $ns/$sec: $key rewritten"
+    local ns sec key patch
+    ns=$(p ".secretRewrites[$i].namespace"); sec=$(p ".secretRewrites[$i].secret"); key=$(p ".secretRewrites[$i].key")
+    # The value is in no argument (kubectl reads the patch from stdin) and in no trace.
+    provision::xtrace_off
+    # The patch is complete before kubectl runs: a value that cannot be read is no empty value. The value goes as
+    # it is in the plan, with a line break at its end; `value: ""` is an empty one.
+    if ! patch=$(pj ".secretRewrites[$i].value | select(tag != \"!!null\" and tag != \"!!map\" and tag != \"!!seq\") | . tag=\"!!str\"" \
+           | jq -c --arg k "$key" '{data: {($k): @base64}}') || [[ -z "$patch" ]]; then
+      err "secret $ns/$sec on $DST_ENV: $key was not changed, the plan's value for it is missing or could not be read"; rc=1
+    elif printf '%s' "$patch" | kd -n "$ns" patch secret "$sec" --type merge --patch-file /dev/stdin >/dev/null 2>&1; then
+      log "secret $ns/$sec: $key rewritten"
+    else err "secret $ns/$sec on $DST_ENV: $key could not be rewritten (kubectl's error is not shown, it can hold the value)"; rc=1; fi
+    patch=""
+    provision::xtrace_restore
   done
+  return $rc
 }
 
 # ---------------------------------------------------------------------------
@@ -258,17 +283,24 @@ phase_roles() {
   pg_pods
   confirm "owner roles of: $(echo $DBS) (passwords from the plan's passwordFrom secrets on $SRC_ENV)" \
           "NOLOGIN placeholders on $DST_ENV for every other non-system role of $SRC_ENV"
-  local db owner ns sec key pw r
+  local db owner ns sec key pw r q="'"
   for db in $DBS; do
     owner=$(sx psql -XAt -c "select pg_get_userbyid(datdba) from pg_database where datname = '$db'")
     [[ -n "$owner" ]] || die "database $db not found on $SRC_ENV"
     ns=$(p ".databases[] | select(.name == \"$db\") | .passwordFrom.namespace"); sec=$(p ".databases[] | select(.name == \"$db\") | .passwordFrom.secret"); key=$(p ".databases[] | select(.name == \"$db\") | .passwordFrom.key")
     [[ "$sec" != null ]] || die "database $db: plan has no passwordFrom (the app's password must stay the same)"
-    pw=$(ks -n "$ns" get secret "$sec" -o jsonpath="{.data.$key}" | base64 -d | sed "s/'/''/g")
-    # The password travels on stdin into psql only; it is never an argument or printed.
+    provision::xtrace_off
+    # Exactly the password, also with a line break at its end; without one the role is not touched.
+    pw=$(ks -n "$ns" get secret "$sec" -o jsonpath="{.data.$key}" | base64 -d && printf .) && pw=${pw%.} && [[ -n "$pw" ]] \
+      || die "database $db: no password in secret $ns/$sec ($key) on $SRC_ENV, or it could not be read; role $owner on $DST_ENV was not changed"
+    pw=${pw//$q/$q$q}
+    # The password travels on stdin into psql only; it is never an argument or printed: no trace, and a
+    # terse error, because psql quotes the line of the statement in a longer one.
     printf "DO \$\$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '%s') THEN CREATE ROLE \"%s\" LOGIN; END IF; END\$\$;\nALTER ROLE \"%s\" LOGIN PASSWORD '%s';\n" "$owner" "$owner" "$owner" "$pw" \
-      | dx psql -X -q -v ON_ERROR_STOP=1 && log "role $owner (owner of $db) ready on $DST_ENV"
+      | dx psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse && log "role $owner (owner of $db) ready on $DST_ENV" \
+      || die "role $owner (owner of $db) on $DST_ENV: psql failed, its password may not be the one of $SRC_ENV; run this phase again"
     pw=""
+    provision::xtrace_restore
   done
   for r in $(sx psql -XAt -c "select rolname from pg_roles where rolname !~ '^pg_' and rolname not in ('postgres', 'streaming_replica') and not rolsuper"); do
     dx psql -XAq -c "DO \$\$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$r') THEN CREATE ROLE \"$r\" NOLOGIN; END IF; END\$\$"

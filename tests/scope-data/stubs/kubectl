@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # kubectl stand-in for tests/scope-data/run.sh. No cluster: every call is logged to STUB_LOG
 # (one line, env paths shown as <envs>, --from-file paths as their base name, mktemp files as
-# <mktemp>), every manifest
+# <mktemp>; after a call of cqlsh its stdin, as "stdin: " lines), every manifest
 # that `kubectl apply` gets (stdin or a file) is appended to STUB_APPLIED after a
 # "# kubectl apply ..." line, and reads get canned answers:
 #   config current-context        STUB_CONTEXT (default fake)
@@ -116,6 +116,7 @@ case "$args" in
     jq -n --arg p "$(printf 'stub-password' | base64)" --arg j "$(printf 'stub-jaas' | base64)" \
       '{kind: "Secret", data: {password: $p, "sasl.jaas.config": $j}}'; exit 0 ;;
   *" -o json "*) echo '{"items":[]}'; exit 0 ;;
+  *" exec -i "*cqlsh*) sed 's/^/stdin: /' >>"${STUB_LOG:-/dev/null}"; exit 0 ;;
   *" exec "*) [[ "$args" == *" -i "* ]] && cat >/dev/null; exit 0 ;;
 esac
 exit 0

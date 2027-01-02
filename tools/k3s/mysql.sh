@@ -491,8 +491,10 @@ EOF
       fi
 
       local root_pass
+      provision::xtrace_off
       root_pass=$(get_mysql_root_password) || true
-      if [[ -z "$root_pass" ]]; then
+      provision::xtrace_restore
+      if ! provision::is_set root_pass; then
         err "Failed to retrieve MySQL root password"
         exit 1
       fi
@@ -596,8 +598,7 @@ provision_credentials() {
   provision::xtrace_off
   local app_username="${app_id}"
   local app_password first_password
-  app_password=$(openssl rand -base64 24 | tr -d '\n')
-  first_password=$(openssl rand -base64 24 | tr -d '\n')
+  provision::random_base64 app_password 24 && provision::random_base64 first_password 24 || exit 1
   local app_database="${app_id}"
   # MySQL usernames are limited to 32 characters
   if [[ ${#app_username} -gt 32 ]]; then
@@ -616,6 +617,46 @@ provision_credentials() {
     exit 1
   fi
 
+  # The secret file is written first, under another name: a disk that is full or a folder that cannot be
+  # written must not be found out after the old password stopped working. The name is this run's own (two
+  # runs can work on one application) and no *.yaml; the file is removed however the run ends.
+  local secrets_dir="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
+  local secret_file="${secrets_dir}/${app_id}-db.secret.yaml"
+  local new_file
+
+  mkdir -p "$secrets_dir" || { err "Could not create ${secrets_dir}; nothing was changed in MySQL"; exit 1; }
+  local password_yaml
+  password_yaml=$(provision::yaml_value app_password) || { err "Could not write the password to ${secret_file}; nothing was changed in MySQL"; exit 1; }
+  [[ ! -e "$secret_file" || ( -f "$secret_file" && -w "$secret_file" ) ]] || { err "Cannot write ${secret_file}; nothing was changed in MySQL"; exit 1; }
+  new_file=$(mktemp "${secrets_dir}/.${app_id}-db.XXXXXX") || { err "Could not write in ${secrets_dir}; nothing was changed in MySQL"; exit 1; }
+  provision::_guard_add "$new_file"
+  cat > "$new_file" <<YAML || { err "Could not write ${new_file}; nothing was changed in MySQL"; exit 1; }
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ${app_id}-db
+  namespace: ${app_namespace}
+type: Opaque
+stringData:
+  # MySQL host
+  MYSQL_HOST: ${mysql_host}
+
+  # MySQL port
+  MYSQL_PORT: "${mysql_port}"
+
+  # MySQL database name
+  MYSQL_DATABASE: "${app_database}"
+
+  # MySQL username
+  MYSQL_USERNAME: "${app_username}"
+
+  # MySQL password
+  MYSQL_PASSWORD: ${password_yaml}
+YAML
+
+  kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace" || {
+    err "No namespace ${app_namespace}; nothing was changed in MySQL"; exit 1; }
+
   # Create database and user
   info "Creating database '${app_database}' and user '${app_username}'..."
 
@@ -632,56 +673,28 @@ provision_credentials() {
   # is hidden.
   printf '%s\n' "CREATE USER IF NOT EXISTS '${app_username}'@'%' IDENTIFIED BY '${first_password}'; GRANT ALL PRIVILEGES ON \`${app_database}\`.* TO '${app_username}'@'%'; FLUSH PRIVILEGES; ALTER USER '${app_username}'@'%' IDENTIFIED BY '${app_password}';" | mysql_root "$mysql_pod" 2>/dev/null || {
     err "Failed to create the database user, to grant its privileges or to set its password (mysql's error is not shown, it can quote the password)"
+    err "  If the application cannot log in now (MySQL took the change, but its answer was lost), a re-run sets a new password."
     exit 1
   }
 
   info "Database and user created"
 
-  # Create secret file
-  local secrets_dir="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
-  local secret_file="${secrets_dir}/${app_id}-db.secret.yaml"
-
-  # Ensure secrets directory exists
-  mkdir -p "$secrets_dir"
-
-  # Create secret YAML file
-  info "Creating secret file: ${secret_file}"
-  cat > "$secret_file" <<YAML
-apiVersion: v1
-kind: Secret
-metadata:
-  name: ${app_id}-db
-  namespace: ${app_namespace}
-type: Opaque
-stringData:
-  # MySQL host
-  MYSQL_HOST: ${mysql_host}
-
-  # MySQL port
-  MYSQL_PORT: "${mysql_port}"
-
-  # MySQL database name
-  MYSQL_DATABASE: ${app_database}
-
-  # MySQL username
-  MYSQL_USERNAME: ${app_username}
-
-  # MySQL password
-  MYSQL_PASSWORD: ${app_password}
-YAML
-
-  info "Secret file created"
-
-  # Ensure namespace exists
-  kubectl get ns "$app_namespace" >/dev/null 2>&1 || kubectl create ns "$app_namespace"
+  # From here on the old password is gone, so a failure says so.
+  local gone="MySQL has the new password of '${app_username}' already: the old one no longer works. A re-run sets a new one."
+  # Copied, not moved: the file keeps the mode it has.
+  cat "$new_file" > "$secret_file" || { err "Could not write ${secret_file}"; err "  ${gone}"; exit 1; }
+  info "Secret file created: ${secret_file}"
 
   # Apply to kubectl
   info "Applying secret to Kubernetes..."
+  # What this run wrote, not the secret file: another run may have replaced that by now.
   # kubectl's error can hold the password: a refused update prints the patch.
-  kubectl apply -f "$secret_file" 2>/dev/null || {
+  kubectl apply -f - <"$new_file" 2>/dev/null || {
     err "Failed to apply secret ${app_namespace}/${app_id}-db to Kubernetes (kubectl's error is not shown, it can hold the password)"
+    err "  ${gone}"
     exit 1
   }
+  provision::_guard_drop "$new_file"
 
   provision::xtrace_restore
 
@@ -721,7 +734,9 @@ fi
 # ============================================================================
 # Dump Table Mode
 # ============================================================================
-dump_table() {
+# Without xtrace: it prints the root password.
+dump_table() { provision::without_xtrace _dump_table "$@"; }
+_dump_table() {
   local table_name="$1"
   local database="${2:-app}"
   local output_file="${3:-}"
@@ -945,12 +960,11 @@ create_mysql_instance() {
     else
       info "Generating MySQL credentials (all required keys)..."
       provision::xtrace_off
-      local root_pass
-      root_pass=$(openssl rand -base64 24 | tr -d '\n')
-
-      local extra=()
+      local root_pass pass extra=()
+      provision::random_base64 root_pass 24 || exit 1
       for k in operator monitor replication orchestrator heartbeat xtrabackup; do
-        extra+=("$k" "$(openssl rand -base64 24 | tr -d '\n')")
+        provision::random_base64 pass 24 || exit 1
+        extra+=("$k" "$pass")
       done
       apply_mysql_secret "${MYSQL_CLUSTER_NAME}-secrets" root "$root_pass" "${extra[@]}"
       provision::xtrace_restore
@@ -1865,9 +1879,11 @@ if [[ "$SKIP_ADMINER" != "true" ]]; then
   info "  System:     MySQL"
   info "  Server:     $(get_mysql_host) (pre-filled)"
   info "  Username:   root"
-  _adminer_pass=$(get_mysql_root_password) || true
-  if [[ -n "$_adminer_pass" ]]; then
-    info "  Password:   ${_adminer_pass}"
+  provision::xtrace_off
+  root_pass=$(get_mysql_root_password) || true
+  provision::xtrace_restore
+  if provision::is_set root_pass; then
+    info "  Password:   shown by tools/k3s/mysql.sh ${ENV_NAME} --show-credentials"
   else
     info "  Password:   (not yet available — cluster still initializing)"
   fi
@@ -1881,16 +1897,18 @@ info "  Cluster status:    kubectl -n ${NAMESPACE_MYSQL} get perconaservermysql 
 info "  Connect via mysql: tools/k3s/mysql.sh ${ENV_NAME} --watch sql"
 info ""
 
-# Output actual credentials for easy copy-paste
+# Where to connect, and where the password is. The password itself is not in the output of a normal run.
 info "=== Admin Credentials ==="
+provision::xtrace_off
 root_pass=$(get_mysql_root_password) || true
-if [[ -n "$root_pass" ]]; then
+provision::xtrace_restore
+if provision::is_set root_pass; then
   mysql_host=$(get_mysql_host)
   echo "MYSQL_HOST=${mysql_host}"
   echo "MYSQL_PORT=3306"
   echo "MYSQL_USERNAME=root"
-  echo "MYSQL_PASSWORD=${root_pass}"
-  echo "MYSQL_URL=mysql://root:${root_pass}@${mysql_host}:3306/mysql"
+  info "Password: Secret ${NAMESPACE_MYSQL}/${MYSQL_CLUSTER_NAME}-secrets, key root"
+  info "Show it, with a connection string: tools/k3s/mysql.sh ${ENV_NAME} --show-credentials"
 else
   info "MySQL root credentials not yet available"
 fi

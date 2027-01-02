@@ -246,12 +246,11 @@ provision_cert_manager() {
   # (every provisioning script parses it with provision::cloudflare_read_token), NOT a
   # Kubernetes Secret manifest -- piping it through sops/apply.sh fails kubectl validation.
   log "Applying Cloudflare API token secret..."
-  if [[ -z "${CF_API_TOKEN:-}" ]] && ! provision::cloudflare_read_token; then
+  if ! provision::is_set CF_API_TOKEN && ! provision::cloudflare_read_token; then
     echo "[identity] ERROR: Cloudflare API token not found in envs/shared/secrets.plain/cloudflare.yaml" >&2
     exit 1
   fi
-  kubectl -n "$NAMESPACE_CERT_MANAGER" create secret generic cloudflare-api-token \
-    --from-literal=api-token="$CF_API_TOKEN" --dry-run=client -o yaml | kubectl apply -f -
+  provision::apply_secret_value "$NAMESPACE_CERT_MANAGER" cloudflare-api-token api-token CF_API_TOKEN || exit 1
   
   # Create ClusterIssuer
   log "Creating Let's Encrypt ClusterIssuer..."
@@ -569,8 +568,7 @@ read_pomerium_secrets() {
     return
   fi
   # shellcheck disable=SC2015  # not if-then-else: any step that fails ends in the error
-  POMERIUM_SHARED_SECRET=$(openssl rand -base64 32 | tr -d '\n') && [[ ${#POMERIUM_SHARED_SECRET} -ge 40 ]] &&
-    POMERIUM_COOKIE_SECRET=$(openssl rand -base64 32 | tr -d '\n') && [[ ${#POMERIUM_COOKIE_SECRET} -ge 40 ]] || {
+  provision::random_base64 POMERIUM_SHARED_SECRET 32 && provision::random_base64 POMERIUM_COOKIE_SECRET 32 || {
     err "Could not generate new secrets for Pomerium"
     return 1
   }

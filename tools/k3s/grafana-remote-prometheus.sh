@@ -176,6 +176,7 @@ fi
 
 # The new reading Secret, built by jq from the documents on its stdin: [exporting Secret,]
 # reading Secret, SOPS copy. Kept in memory, never in argv; jq gets only names as arguments.
+provision::xtrace_off  # the passwords
 if [[ "$MODE" == link ]]; then
   new_secret=$( { kfrom -n "$NS" get secret "$FROM_SECRET" -o json 2>/dev/null || echo null; to_live; to_sops; } | \
     jq -s --arg n "$NAME" --arg s "$TO_SECRET" --arg ns "$NS" '
@@ -186,6 +187,7 @@ if [[ "$MODE" == link ]]; then
       {apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {name: $s, namespace: $ns},
        data: (($sops | d) + ($live | d)
               + {($n + "-username"): $from.data.username, ($n + "-password"): $from.data.password})}') || {
+    provision::xtrace_restore
     err "Could not read ${NS}/${FROM_SECRET} on ${FROM_ENV} (does its env set PROMETHEUS_EXPORT_ALLOWED_CIDRS,"
     err "and has tools/k3s/observability.sh ${FROM_ENV} run?), or the reading side could not be read. Nothing changed."
     exit 1
@@ -196,9 +198,11 @@ else
       .[0] as $live | .[1] as $sops |
       {apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {name: $s, namespace: $ns},
        data: (($sops | d) + ($live | d) | del(.[$n + "-username"], .[$n + "-password"]))}') || {
+    provision::xtrace_restore
     err "Could not read the reading side's Secret or SOPS copy. Nothing changed."; exit 1; }
 fi
 names=$(printf '%s' "$new_secret" | jq -r '.data | keys[] | select(endswith("-password")) | sub("-password$"; "")' | tr '\n' ' ')
+provision::xtrace_restore
 
 # Apply and SOPS-encrypt the new Secret through the git-ignored secrets.plain, removed whatever
 # happens (the subshell's EXIT trap). Every step is checked by hand.
@@ -207,8 +211,11 @@ provision::assert_plaintext_ignored "$PLAIN" || exit 1
   trap 'rm -f "$PLAIN"' EXIT
   umask 077
   mkdir -p "$(dirname "$PLAIN")" || exit 1
-  printf '%s' "$new_secret" | yq -p json -o yaml '.' - > "$PLAIN" || exit 1
-  kto apply -f "$PLAIN" >/dev/null || { err "Could not apply ${NS}/${TO_SECRET} on ${TO_ENV}"; exit 1; }
+  provision::xtrace_off  # the passwords
+  printf '%s' "$new_secret" | yq -p json -o yaml '.' - > "$PLAIN" || { provision::xtrace_restore; exit 1; }
+  provision::xtrace_restore
+  kto apply -f "$PLAIN" >/dev/null 2>&1 || {
+    err "Could not apply Secret ${NS}/${TO_SECRET} on ${TO_ENV} (kubectl's error is not shown, it can hold the passwords)"; exit 1; }
   info "✓ Secret ${NS}/${TO_SECRET} applied on ${TO_ENV} (names: ${names:-none})"
   INFRA_ENVS_ROOT="$TO_ROOT" "$REPO_ROOT/tools/sops/encrypt.sh" "$TO_ENV" "$FILE" >/dev/null || {
     err "tools/sops/encrypt.sh failed on ${FILE}; the cluster has the new Secret, the SOPS copy is the old one"; exit 1; }

@@ -92,7 +92,9 @@ if [[ ! -f "$ENV_FILE" ]]; then
   err "Environment file not found: ${ENV_FILE}"
   exit 1
 fi
+provision::xtrace_off  # the file can hold credentials
 source "$ENV_FILE"
+provision::xtrace_restore
 ENV_NAME="$ENV_ARG"
 export ENV_NAME
 

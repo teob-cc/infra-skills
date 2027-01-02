@@ -254,7 +254,9 @@ ALERTMANAGER_TRIAGE_WEBHOOK_URL="${ALERTMANAGER_TRIAGE_WEBHOOK_URL:-}"
 #     it into that Secret. Keep it out of env.properties, which is committed in plain.
 # With neither, the Watchdog goes to a null receiver and is visible only in the
 # Alertmanager UI.
+provision::xtrace_off
 ALERTMANAGER_DEADMAN_URL="${ALERTMANAGER_DEADMAN_URL:-}"
+provision::xtrace_restore
 
 # Slack as a third channel for p1 and p2 alerts, next to Telegram and email. Off by
 # default. It switches on when a Secret `alertmanager-slack` (namespace observability,
@@ -516,11 +518,7 @@ _ensure_grafana_pg_readonly() {
   fi
 
   if [[ -z "$pw" ]]; then
-    if command -v openssl >/dev/null 2>&1; then
-      pw="$(openssl rand -base64 32 | tr -d '\n' | tr -d '=/+' | cut -c1-32)"
-    else
-      pw="$(dd if=/dev/urandom bs=1 count=48 2>/dev/null | base64 | tr -d '\n' | tr -d '=/+' | cut -c1-32)"
-    fi
+    provision::random_without '+/=' pw 32 32 || return 1
     log "Generated a ${UCE_PG_RO_ROLE} password for this cluster."
   fi
 
@@ -542,13 +540,18 @@ _ensure_grafana_pg_readonly() {
   fi
 
   # Password goes in on stdin, never in argv - `-v pw=...` would expose it in the
-  # pod's process list. Single quotes are doubled for the psql \set literal.
-  local pw_sql="${pw//"'"/"''"}"
+  # pod's process list. In the quoted value of \set, psql takes a backslash as the start of an
+  # escape, so each one is doubled, and so is each single quote.
+  local pw_sql quote="'"
+  pw_sql=${pw//\\/\\\\}
+  pw_sql=${pw_sql//$quote/$quote$quote}
 
   if ! kubectl -n "$pg_ns" exec -i "$pg_pod" -c postgres -- \
          psql -U postgres -d "$UCE_PG_DATABASE" -v ON_ERROR_STOP=1 -q \
          -v role="$UCE_PG_RO_ROLE" -v db="$UCE_PG_DATABASE" >/dev/null 2>&1 <<SQL
 \set pw '${pw_sql}'
+-- One transaction: with ON_ERROR_STOP a statement that fails takes the new password back too.
+BEGIN;
 -- CREATE ROLE has no IF NOT EXISTS; \gexec runs the statement only when the
 -- SELECT yields a row. A DO block can't be used here because psql does not
 -- interpolate :variables inside dollar-quoted strings.
@@ -560,9 +563,12 @@ GRANT CONNECT ON DATABASE :"db" TO :"role";
 GRANT USAGE ON SCHEMA public TO :"role";
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO :"role";
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO :"role";
+COMMIT;
 SQL
   then
     warn "Could not provision the ${UCE_PG_RO_ROLE} role on ${pg_ns}/${pg_pod} (db '${UCE_PG_DATABASE}')."
+    # The answer to COMMIT can be lost after the change took effect.
+    warn_role_differs
     warn "Skipping the Postgres-UCE datasource; the shops dashboard will stay empty."
     UCE_PG_DATASOURCE_READY="false"
     return 0
@@ -573,6 +579,7 @@ SQL
   printf '%s' "$pw" | opaque_secret_object "$UCE_GRAFANA_PG_SECRET" password \
     | kubectl apply -f - >/dev/null 2>&1 || {
     warn "Could not write Secret ${ns}/${UCE_GRAFANA_PG_SECRET} (kubectl's error is not shown, it can hold the password)."
+    warn_role_differs   # the role already has the password of this run
     warn "Skipping the Postgres-UCE datasource; the shops dashboard will stay empty."
     UCE_PG_DATASOURCE_READY="false"
     return 0
@@ -581,6 +588,12 @@ SQL
   UCE_GRAFANA_PG_PASSWORD="$pw"
   UCE_PG_DATASOURCE_READY="true"
   info "✓ ${UCE_PG_RO_ROLE} ready on db '${UCE_PG_DATABASE}'; password stored in secret/${UCE_GRAFANA_PG_SECRET}"
+}
+
+# A re-run takes the password in the Secret, or a new one when there is no Secret, and sets the role to it.
+warn_role_differs() {
+  warn "The role ${UCE_PG_RO_ROLE} may have a password now that the Secret does not hold. A re-run repairs this:"
+  warn "  it sets the role and the Secret to one password again${UCE_GRAFANA_PG_PASSWORD:+ (to the one in UCE_GRAFANA_PG_PASSWORD when that is set again)}."
 }
 
 # --- Upsert Grafana dashboards from repo (envs/shared/dashboards/*.json) ---
@@ -641,7 +654,7 @@ upsert_repo_dashboards() {
 # configured admin is then refused (the UI login, and the API calls of the
 # mcp-grafana step). Check the configured admin against the API and, only when Grafana
 # answers 401, reset the stored password to the configured one with grafana's own CLI:
-# the value is expanded inside the pod and never leaves it. Best-effort.
+# the pod's shell gives it to the CLI on stdin, so it is in no argument and never leaves the pod. Best-effort.
 ensure_grafana_admin_login() {
   local ns="${NAMESPACE_OBSERVABILITY}" pod
   if ! pod=$(provision::grafana_pod "$ns"); then
@@ -665,13 +678,14 @@ ensure_grafana_admin_login() {
   # shellcheck disable=SC2016  # expanded by the pod's shell
   if kubectl -n "$ns" exec "$pod" -c grafana -- sh -c '
        if command -v grafana >/dev/null 2>&1; then set -- grafana cli; else set -- grafana-cli; fi
-       "$@" --homepath /usr/share/grafana --config /etc/grafana/grafana.ini \
-         admin reset-admin-password "$GF_SECURITY_ADMIN_PASSWORD"' >/dev/null 2>&1 &&
+       printf "%s\n" "$GF_SECURITY_ADMIN_PASSWORD" |
+         "$@" --homepath /usr/share/grafana --config /etc/grafana/grafana.ini \
+         admin reset-admin-password --password-from-stdin' >/dev/null 2>&1 &&
      provision::grafana_api "$ns" GET /api/user >/dev/null 2>&1; then
     info "✓ Grafana's stored admin password reset to the one in secret/grafana"
   else
     warn "Could not align Grafana's admin password; the mcp-grafana step will fail until it is."
-    warn "  kubectl -n ${ns} exec deploy/grafana -c grafana -- sh -c 'grafana cli admin reset-admin-password \"\$GF_SECURITY_ADMIN_PASSWORD\"'"
+    warn "  kubectl -n ${ns} exec deploy/grafana -c grafana -- sh -c 'printf \"%s\\n\" \"\$GF_SECURITY_ADMIN_PASSWORD\" | grafana cli admin reset-admin-password --password-from-stdin'"
   fi
 }
 
@@ -1106,7 +1120,9 @@ _prometheus_export_ensure_secret() {
       ;;
     *) log "Generating the export credential (Secret ${ns}/${PROMETHEUS_EXPORT_SECRET}, user ${PROMETHEUS_EXPORT_USER})" ;;
   esac
-  openssl rand -base64 48 | tr -d '\n=/+' | head -c 40 | \
+  local pw
+  provision::random_without '+/=' pw 48 40 || return 1
+  printf '%s' "$pw" | \
     jq -Rs --arg n "$PROMETHEUS_EXPORT_SECRET" --arg ns "$ns" --arg u "$PROMETHEUS_EXPORT_USER" \
       '{apiVersion: "v1", kind: "Secret", type: "kubernetes.io/basic-auth",
         metadata: {name: $n, namespace: $ns}, stringData: {username: $u, password: .}}' | \
@@ -1321,19 +1337,16 @@ _resolve_grafana_admin_password() {
     return 0
   fi
   b64=$(provision::read_live "Secret ${ns}/grafana" -n "$ns" get secret grafana -o jsonpath='{.data.admin-password}') || return 1
-  GRAFANA_ADMIN_PASSWORD=$(printf '%s' "$b64" | base64 -d 2>/dev/null) || {
+  GRAFANA_ADMIN_PASSWORD=$(printf '%s' "$b64" | base64 -d 2>/dev/null && echo .) || {
     err "The admin-password in Secret ${ns}/grafana is not base64; nothing was changed."
     return 1
   }
+  GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD%.}   # the dot keeps a line break at the end, which $(...) drops
   if [[ -n "$GRAFANA_ADMIN_PASSWORD" ]]; then
     log "Grafana admin password: reusing the one in secret/grafana (admin-password)."
     return 0
   fi
-  if command -v openssl >/dev/null 2>&1; then
-    GRAFANA_ADMIN_PASSWORD="$(openssl rand -base64 32 | tr -d '\n' | tr -d '=/' | cut -c1-24)"
-  else
-    GRAFANA_ADMIN_PASSWORD="$(dd if=/dev/urandom bs=1 count=32 2>/dev/null | base64 | tr -d '\n' | tr -d '=/' | cut -c1-24)"
-  fi
+  provision::random_without '/=' GRAFANA_ADMIN_PASSWORD 32 24 || return 1
   log "Grafana admin password: none in secret/grafana yet (first install) - generated one."
 }
 
@@ -1904,17 +1917,12 @@ if [[ "$SKIP_PROMETHEUS" != "true" ]]; then
   # Dead-man's switch (see ALERTMANAGER_DEADMAN_URL above). The Secret must exist
   # before the chart mounts it, so this runs ahead of the values file.
   DEADMAN_ENABLED=false
-  if [[ -n "$ALERTMANAGER_DEADMAN_URL" ]]; then
+  if provision::is_set ALERTMANAGER_DEADMAN_URL; then
     if [[ "$DRY_RUN" == "true" ]]; then
       info "Dry run: would write ALERTMANAGER_DEADMAN_URL into Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman"
     else
       info "Writing ALERTMANAGER_DEADMAN_URL into Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman"
-      kubectl -n "$NAMESPACE_OBSERVABILITY" create secret generic alertmanager-deadman \
-        --from-literal=url="$ALERTMANAGER_DEADMAN_URL" --dry-run=client -o yaml \
-        | kubectl apply -f - >/dev/null 2>&1 || {
-        err "Could not write Secret ${NAMESPACE_OBSERVABILITY}/alertmanager-deadman (kubectl's error is not shown, it can hold the URL)"
-        exit 1
-      }
+      provision::apply_secret_value "$NAMESPACE_OBSERVABILITY" alertmanager-deadman url ALERTMANAGER_DEADMAN_URL >/dev/null || exit 1
     fi
     DEADMAN_ENABLED=true
   else
@@ -4765,8 +4773,11 @@ if [[ "$SKIP_GRAFANA" != "true" ]]; then
     fi
   fi
 
+  provision::xtrace_off   # admin_password_yaml holds the password
+  admin_password_yaml=$(provision::yaml_value GRAFANA_ADMIN_PASSWORD) || { err "Could not write the Grafana admin password to the values file"; exit 1; }
+  provision::xtrace_restore
   cat > "$grafana_values" <<EOF
-adminPassword: ${GRAFANA_ADMIN_PASSWORD}
+adminPassword: ${admin_password_yaml}
 
 image:
   tag: "${GRAFANA_IMAGE_TAG}"

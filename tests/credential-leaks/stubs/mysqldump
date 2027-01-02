@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stand-in for mysqldump in a container: arguments to STUB_LOG, the password it gets to STUB_STATE/mysql.password.
+printf 'mysqldump %s\n' "$*" >>"${STUB_LOG:?}"
+printf '%s' "${MYSQL_PWD:-}" >"$STUB_STATE/mysql.password"
+echo "-- a dump"

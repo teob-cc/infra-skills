@@ -22,7 +22,8 @@ source "$REPO_ROOT/tools/provision-common.sh"
 ENVS_ROOT=$(provision::envs_root)
 
 # --- setup-local mode ---
-setup_local() {
+setup_local() { provision::without_xtrace _setup_local; }
+_setup_local() {
   local namespace="${NAMESPACE_NEXUS:-nexus}"
   local envs_root
   envs_root="$(provision::envs_root)"
@@ -74,13 +75,17 @@ setup_local() {
   fi
 
   local nexus_user nexus_pass
-  nexus_user=$(kubectl -n "$namespace" get secret nexus-deployment-credentials -o jsonpath='{.data.username}' | base64 -d)
-  nexus_pass=$(kubectl -n "$namespace" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' | base64 -d)
+  nexus_user=$(kubectl -n "$namespace" get secret nexus-deployment-credentials -o jsonpath='{.data.username}' | base64 -d && echo .)
+  nexus_pass=$(kubectl -n "$namespace" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' | base64 -d && echo .)
+  # The dot keeps a line break at the end, which $(...) drops.
+  nexus_user="${nexus_user%.}" nexus_pass="${nexus_pass%.}"
 
   if [[ -z "$nexus_user" || -z "$nexus_pass" ]]; then
     echo "ERROR: Nexus credentials are empty." >&2
     exit 1
   fi
+  nexus_user=$(provision::sh_value nexus_user)
+  nexus_pass=$(provision::sh_value nexus_pass)
 
   local out="$HOME/nexus-env.sh"
   cat > "$out" <<EOF
@@ -188,9 +193,12 @@ if ! kubectl -n "$NAMESPACE_HARBOR" get secret harbor-robot-runner >/dev/null 2>
 fi
 
 HARBOR_USERNAME=$(kubectl -n "$NAMESPACE_HARBOR" get secret harbor-robot-runner -o jsonpath='{.data.username}' | base64 -d)
-HARBOR_PASSWORD=$(kubectl -n "$NAMESPACE_HARBOR" get secret harbor-robot-runner -o jsonpath='{.data.password}' | base64 -d)
+provision::xtrace_off
+HARBOR_PASSWORD=$(kubectl -n "$NAMESPACE_HARBOR" get secret harbor-robot-runner -o jsonpath='{.data.password}' | base64 -d && echo .)
+HARBOR_PASSWORD=${HARBOR_PASSWORD%.}   # the dot keeps a line break at the end, which $(...) drops
+provision::xtrace_restore
 
-if [[ -z "$HARBOR_USERNAME" || -z "$HARBOR_PASSWORD" ]]; then
+if [[ -z "$HARBOR_USERNAME" ]] || ! provision::is_set HARBOR_PASSWORD; then
   err "Failed to retrieve Harbor robot credentials from secret"
   exit 1
 fi
@@ -212,9 +220,11 @@ if [[ ! -f "$app_file" ]]; then
 fi
 
 gh_app_id=$(provision::yaml_get "$app_file" .stringData.githubAppID)
+provision::xtrace_off
 gh_app_private_key=$(provision::yaml_get "$app_file" .stringData.githubAppPrivateKey)
+provision::xtrace_restore
 
-if [[ -z "$gh_app_id" || -z "$gh_app_private_key" ]]; then
+if [[ -z "$gh_app_id" ]] || ! provision::is_set gh_app_private_key; then
   err "GitHub App credentials incomplete in github-app-credentials.yaml"
   exit 1
 fi
@@ -238,7 +248,9 @@ info "Target repository: ${github_org}/${GITHUB_REPO}"
 
 # Generate JWT and get installation token
 info "Generating GitHub App token..."
+provision::xtrace_off
 gh_jwt=$(provision::github_app_mint_jwt "$gh_app_id" "$gh_app_private_key")
+provision::xtrace_restore
 
 gh_install_id=$(provision::yaml_get "$app_file" .stringData.githubAppInstallationID)
 
@@ -247,16 +259,20 @@ if [[ -z "$gh_install_id" ]]; then
   exit 1
 fi
 
+provision::xtrace_off
 gh_token_response=$(curl -sS -X POST \
-  -H "Authorization: Bearer ${gh_jwt}" \
+  -K <(provision::curl_auth_cfg Bearer "$gh_jwt") \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/app/installations/${gh_install_id}/access_tokens")
 
 gh_token=$(echo "$gh_token_response" | jq -r '.token // empty')
+# Of a response without a token, GitHub's own message is shown: the rest can hold a credential.
+gh_token_message=$(echo "$gh_token_response" | jq -r '.message // empty' 2>/dev/null || true)
+provision::xtrace_restore
 
-if [[ -z "$gh_token" || "$gh_token" == "null" ]]; then
+if ! provision::is_set gh_token; then
   err "Failed to get GitHub App installation token"
-  err "Response: ${gh_token_response}"
+  err "GitHub says: ${gh_token_message:-(no message)}"
   exit 1
 fi
 
@@ -270,10 +286,12 @@ log "=== Step 3: Validate GitHub App Permissions ==="
 
 # Check if the GitHub App has the required permissions
 info "Checking GitHub App permissions..."
+provision::xtrace_off
 app_permissions=$(curl -sS \
-  -H "Authorization: Bearer ${gh_jwt}" \
+  -K <(provision::curl_auth_cfg Bearer "$gh_jwt") \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/app")
+provision::xtrace_restore
 
 app_name=$(echo "$app_permissions" | jq -r '.name // empty')
 secrets_permission=$(echo "$app_permissions" | jq -r '.permissions.secrets // empty')
@@ -328,11 +346,13 @@ info "✓ GitHub App has required permissions"
 
 log "=== Step 4: Verify Repository ==="
 
+provision::xtrace_off
 repo_check=$(curl -sS \
-  -H "Authorization: token ${gh_token}" \
+  -K <(provision::curl_auth_cfg token "$gh_token") \
   -H "Accept: application/vnd.github+json" \
   -w "\n%{http_code}" \
   "https://api.github.com/repos/${github_org}/${GITHUB_REPO}" 2>&1 || echo -e "\n000")
+provision::xtrace_restore
 
 repo_http_code=$(echo "$repo_check" | tail -n 1)
 
@@ -351,7 +371,9 @@ info "✓ Repository ${github_org}/${GITHUB_REPO} verified"
 log "=== Step 5: Configure GitHub Environment Secrets ==="
 
 # Authenticate gh CLI with the installation token
+provision::xtrace_off
 export GH_TOKEN="${gh_token}"
+provision::xtrace_restore
 
 # Create environment first. Creating one needs the repository "Administration: write"
 # permission, which the CI App deliberately does not have (Environments/Secrets write is
@@ -376,10 +398,9 @@ info "  ✓ Environment '${ENV_NAME}' ready"
 
 # Set environment secrets using gh CLI
 info "Setting HARBOR_USERNAME environment secret..."
-if gh secret set HARBOR_USERNAME \
+if provision::gh_secret_set HARBOR_USERNAME HARBOR_USERNAME \
   --repo "${github_org}/${GITHUB_REPO}" \
-  --env "${ENV_NAME}" \
-  --body "${HARBOR_USERNAME}" 2>&1; then
+  --env "${ENV_NAME}" 2>&1; then
   info "  ✓ HARBOR_USERNAME configured"
 else
   err "  Failed to configure HARBOR_USERNAME"
@@ -388,10 +409,9 @@ else
 fi
 
 info "Setting HARBOR_PASSWORD environment secret..."
-if gh secret set HARBOR_PASSWORD \
+if provision::gh_secret_set HARBOR_PASSWORD HARBOR_PASSWORD \
   --repo "${github_org}/${GITHUB_REPO}" \
-  --env "${ENV_NAME}" \
-  --body "${HARBOR_PASSWORD}" 2>&1; then
+  --env "${ENV_NAME}" 2>&1; then
   info "  ✓ HARBOR_PASSWORD configured"
 else
   err "  Failed to configure HARBOR_PASSWORD"
@@ -408,24 +428,26 @@ log "=== Step 6: Configure Nexus Credentials (optional) ==="
 if kubectl get ns "$NAMESPACE_NEXUS" >/dev/null 2>&1 && \
    kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials >/dev/null 2>&1; then
   NEXUS_USERNAME=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.username}' | base64 -d)
-  NEXUS_PASSWORD=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' | base64 -d)
+  provision::xtrace_off
+  # shellcheck disable=SC2034  # read by name (provision::is_set)
+  NEXUS_PASSWORD=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' | base64 -d && echo .)
+  NEXUS_PASSWORD=${NEXUS_PASSWORD%.}   # the dot keeps a line break at the end, which $(...) drops
+  provision::xtrace_restore
 
-  if [[ -n "$NEXUS_USERNAME" && -n "$NEXUS_PASSWORD" ]]; then
+  if [[ -n "$NEXUS_USERNAME" ]] && provision::is_set NEXUS_PASSWORD; then
     info "Setting NEXUS_USERNAME environment secret..."
-    if gh secret set NEXUS_USERNAME \
+    if provision::gh_secret_set NEXUS_USERNAME NEXUS_USERNAME \
       --repo "${github_org}/${GITHUB_REPO}" \
-      --env "${ENV_NAME}" \
-      --body "${NEXUS_USERNAME}" 2>&1; then
+      --env "${ENV_NAME}" 2>&1; then
       info "  ✓ NEXUS_USERNAME configured"
     else
       warn "  Failed to configure NEXUS_USERNAME"
     fi
 
     info "Setting NEXUS_PASSWORD environment secret..."
-    if gh secret set NEXUS_PASSWORD \
+    if provision::gh_secret_set NEXUS_PASSWORD NEXUS_PASSWORD \
       --repo "${github_org}/${GITHUB_REPO}" \
-      --env "${ENV_NAME}" \
-      --body "${NEXUS_PASSWORD}" 2>&1; then
+      --env "${ENV_NAME}" 2>&1; then
       info "  ✓ NEXUS_PASSWORD configured"
     else
       warn "  Failed to configure NEXUS_PASSWORD"

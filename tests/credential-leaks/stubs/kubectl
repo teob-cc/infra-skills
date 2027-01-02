@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Stand-in for kubectl. Arguments go to STUB_LOG. Secrets are folders, STUB_STATE/secrets/<ns>/<name>/<key>:
+# `get secret` reads them, `create` and `apply` (a file or a folder) write them, `delete secret`
+# removes them, `patch secret` changes one. As the API server does, `apply` refuses a value that is not a string. STUB_APPLY_FAILS,
+# STUB_CREATE_FAILS and STUB_DELETE_FAILS make these fail, with the Secret in the error; STUB_NS_FAILS is a namespace that cannot be made. `exec` of curl and cqlsh goes to their
+# stand-ins and of `sh -c` to a real sh (in a container: the arguments there are logged as well); of another
+# command its stdin is kept in STUB_STATE/exec.stdin and STUB_EXEC_OUT is printed, or it fails (STUB_EXEC_FAILS). STUB_BEFORE_APPLY is a script
+# that runs before `apply` reads its file.
+printf 'kubectl %s\n' "$*" >>"${STUB_LOG:?}"
+STUBS_PATH=$PATH PATH=$REAL_PATH
+line=" $* " ns=default kc=""
+args=()
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -n|--namespace) ns=$2; shift 2 ;;
+    --kubeconfig) kc=$2; shift 2 ;;
+    --context) shift 2 ;;
+    --request-timeout=*|--server-side|--force-conflicts|--field-manager=*) shift ;;
+    --) args+=("$@"); break ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+set -- "${args[@]}"
+store() { # a Secret document, JSON on stdin
+  local doc dir k
+  doc=$(cat)
+  if jq -e 'select(.kind == "Secret") | (.data // {}) + (.stringData // {}) | any(type != "string")' <<<"$doc" >/dev/null; then
+    echo "Error from server (BadRequest): json: cannot unmarshal number into Go struct field: $doc" >&2; return 1
+  fi
+  dir="$STUB_STATE/secrets/$(jq -r '.metadata.namespace // "'"$ns"'"' <<<"$doc")/$(jq -r .metadata.name <<<"$doc")"
+  rm -rf "$dir"; mkdir -p "$dir"
+  for k in $(jq -r 'select(.kind == "Secret") | (.data // {}) + (.stringData // {}) | keys[]' <<<"$doc"); do
+    jq -j --arg k "$k" '.stringData[$k] // (.data[$k] | @base64d)' <<<"$doc" >"$dir/$k"
+  done
+}
+case "$1 $2" in
+  "config current-context") echo stub-fake ;;
+  "config view") [[ -z ${STUB_MEANWHILE:-} ]] || bash "$STUB_MEANWHILE"
+    echo "https://192.0.2.10:6443${kc:+/${kc##*/}}" ;;   # every kubeconfig is of another cluster
+  "get secret")
+    dir="$STUB_STATE/secrets/$ns/$3"
+    if [[ $line == *" -o json "* && -d $dir ]]; then
+      for k in "$dir"/*; do jq -n --arg k "${k##*/}" --arg v "$(base64 <"$k" | tr -d '\n')" '{($k): $v}'; done | jq -s --arg n "$3" --arg ns "$ns" '{apiVersion: "v1", kind: "Secret", metadata: {name: $n, namespace: $ns}, type: "Opaque", data: add}'; exit
+    fi
+    [[ -d $dir || $line != *--ignore-not-found* ]] || exit 0
+    [[ -d $dir ]] || { echo "Error from server (NotFound): secrets \"$3\" not found" >&2; exit 1; }
+    [[ "$line " != *" -o name "* ]] || { echo "secret/$3"; exit; }
+    key=$(sed -nE "s/.*\{\.data\.([A-Za-z_.-]+)\}.*/\1/p" <<<"$line")
+    [[ -z $key || ! -f $dir/$key ]] || base64 <"$dir/$key" | tr -d '\n' ;;
+  "create secret")
+    name=$4; doc=$(jq -n --arg n "$name" --arg ns "$ns" '{apiVersion: "v1", kind: "Secret", metadata: {name: $n, namespace: $ns}, data: {}}')
+    shift 4; dry=""
+    for a in "$@"; do
+      case $a in
+        --from-literal=*) a=${a#--from-literal=}; v=$(printf '%s' "${a#*=}" | base64 | tr -d '\n') ;;
+        --from-file=*=/dev/stdin) a=${a#--from-file=}; v=$(base64 | tr -d '\n') ;;
+        --dry-run=client) dry=1; continue ;;
+        *) continue ;;
+      esac
+      doc=$(jq --arg k "${a%%=*}" --arg v "$v" '.data[$k] = $v' <<<"$doc")
+    done
+    if [[ -z $dry && -n ${STUB_CREATE_FAILS:-} ]]; then echo "error: the patch: $(jq -r '.data[] | @base64d' <<<"$doc")" >&2; exit 1; fi
+    if [[ -n $dry ]]; then printf '%s\n' "$doc"; else store <<<"$doc"; echo "secret/$name created"; fi ;;
+  "create -f") yq -o=json . | store ;;   # JSON or YAML on stdin
+  "patch secret")   # patch secret <name> --type merge, and -p <JSON> or --patch-file /dev/stdin
+    patch=${!#}; [[ $line != *" --patch-file /dev/stdin "* ]] || patch=$(cat)
+    if [[ -n ${STUB_APPLY_FAILS:-} ]]; then echo "error: the patch: $patch" >&2; exit 1; fi
+    jq -e '.data | type == "object"' <<<"$patch" >/dev/null 2>&1 || { echo "error: unable to parse the patch" >&2; exit 1; }
+    jq -r '.data | keys[]' <<<"$patch" | while IFS= read -r k; do
+      jq -j --arg k "$k" '.data[$k] | @base64d' <<<"$patch" >"$STUB_STATE/secrets/$ns/$3/$k"; done ;;
+  "delete secret")
+    [[ -z ${STUB_DELETE_FAILS:-} ]] || { echo "Error from server (Forbidden)" >&2; exit 1; }
+    rm -r "$STUB_STATE/secrets/$ns/$3" ;;
+  "apply --dry-run=client"|"apply -f")
+    [[ -z ${STUB_BEFORE_APPLY:-} ]] || bash "$STUB_BEFORE_APPLY"
+    [[ -z ${STUB_APPLY_WARNS:-} ]] || echo "Warning: $STUB_APPLY_WARNS" >&2
+    [[ $2 == -f ]] || { echo "secret/x configured (dry run)"; exit; }
+    if [[ -d $3 ]]; then cat "$3"/* >/dev/null; echo "secret configured"; exit; fi
+    if [[ -n ${STUB_APPLY_FAILS:-} ]]; then echo "error: the patch: $(cat "${3/#-//dev/stdin}")" >&2; exit 1; fi
+    yq -o=json -I=0 . "${3/#-//dev/stdin}" | while IFS= read -r doc; do store <<<"$doc" || exit 1; done || exit 1
+    echo "secret configured" ;;
+  "exec "*)
+    while [[ $1 != -- ]]; do shift; done; shift
+    printf 'in the container: %s\n' "$*" >>"$STUB_LOG"
+    PATH=$STUBS_PATH
+    case $1 in
+      curl|cqlsh|sh) exec "$@" ;;
+      cat) cat "$STUB_STATE/$(basename "$2")" ;;
+      *) [[ $line != *" -i "* ]] || cat >"$STUB_STATE/exec.stdin"; [[ -z ${STUB_EXEC_FAILS:-} ]] || exit 1
+         printf '%s\n' "${STUB_EXEC_OUT-1}" ;;
+    esac ;;
+  "get perconaservermysql") echo ready ;;
+  "get ns"|"create ns") [[ -z ${STUB_NS_FAILS:-} ]] || { echo "Error from server (Forbidden): namespaces" >&2; exit 1; } ;;
+  "get node")   # STUB_NODE: the node is there, and Ready
+    case $line in *" -o name "*) echo "${STUB_NODE:+node/$3}" ;; *conditions*) echo "${STUB_NODE:+True}" ;; *" -o json "*) echo '{}' ;; esac ;;
+  "get validatingadmissionpolicy") jq -n '{spec: {variables: [{name: "tenant", expression: "[\"acme\"]"}]}}' ;;
+  "get validatingadmissionpolicybinding") echo '{"spec": {"validationActions": ["Deny"]}}' ;;
+  "get nodes") case $line in *--no-headers*) echo "node Ready" ;; *conditions*) echo True ;; *) echo v1.33 ;; esac ;;
+  "get pods"|"get pod") case $line in *status.phase*) printf Running ;; *conditions*) printf True ;; *) printf 'pod-0' ;; esac ;;
+  "logs "*) echo 1400 ;;
+esac
+exit 0

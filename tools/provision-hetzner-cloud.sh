@@ -458,12 +458,16 @@ if $SCOPE_MODE; then
     if ! $DESTROY; then
       SCOPE_NODE_ENV_SOURCE=$(scope::write_node_env "$ENV_FILE") || exit 1
       unset PUBLIC_INTERFACES  # from the file only, like the keys of the other modes below
+      provision::xtrace_off  # the file can hold credentials
       # shellcheck disable=SC1090
       source "$SCOPE_NODE_ENV_SOURCE"
+      provision::xtrace_restore
       $DRY_RUN && rm -f "$SCOPE_NODE_ENV_SOURCE"
     elif [[ -f "$ENV_FILE" ]]; then
+      provision::xtrace_off  # the file can hold credentials
       # shellcheck disable=SC1090
       source "$ENV_FILE"
+      provision::xtrace_restore
     fi
     TAILSCALE_TAG="${SCOPE_TS_TAG}"
   fi
@@ -482,8 +486,10 @@ else
   $TENANT_MODE && unset HOSTNAME
   # The tailnet tag, the tenant and the audit switch come from this file only, never from the operator's shell.
   unset TAILSCALE_TAG TENANT K3S_AUDIT_LOG PUBLIC_INTERFACES
+  provision::xtrace_off  # the file can hold credentials
   # shellcheck disable=SC1090
   source "${ENV_FILE}"
+  provision::xtrace_restore
 fi
 # Names of interfaces, checked now rather than on a server that has been created.
 $DESTROY || provision::nodeport_guard_script "${PUBLIC_INTERFACES:-}" >/dev/null || exit 1
@@ -627,11 +633,11 @@ function hcloud::read_token__impl(){
   local token_file sops_file
   token_file=$(hcloud::token_file)
   if [[ -f "$token_file" ]]; then
-    HCLOUD_TOKEN=$(tr -d '\n\r' < "$token_file" | xargs)
+    HCLOUD_TOKEN=$(tr -d '\n\r' < "$token_file" | provision::trim)
   else
     sops_file="${token_file/\/secrets.plain\//\/secrets.sops\/}"
     if [[ "$sops_file" != "$token_file" && -f "$sops_file" ]]; then
-      HCLOUD_TOKEN=$(sops -d "$sops_file" 2>/dev/null | tr -d '\n\r' | xargs) || HCLOUD_TOKEN=""
+      HCLOUD_TOKEN=$(sops -d "$sops_file" 2>/dev/null | tr -d '\n\r' | provision::trim) || HCLOUD_TOKEN=""
       [[ -z "$HCLOUD_TOKEN" ]] && { err "Cannot decrypt ${sops_file} (SOPS_AGE_KEY_FILE?)"; return 1; }
     else
       err "Hetzner Cloud API token not found: $token_file"
@@ -661,7 +667,9 @@ function hcloud::redact_body(){
 # Curl wrapper for the Hetzner Cloud API.
 # Usage: hcloud::api METHOD PATH [JSON_BODY]
 # The token goes to curl through a config on a file descriptor and the body through a 0600 temp file,
-# so neither shows up in the process list.
+# so neither shows up in the process list. The answer that creates or rebuilds a server holds its root
+# password, which nothing here uses: it is left out of the body, so that no caller, message or trace has it. Of
+# an answer that is not JSON the caller gets only the size (provision::redacted_answer).
 # --dry-run: a GET runs when a token is loaded (read-only) and is only printed otherwise; every other
 # method is printed and never sent, and answers with a stand-in so the plan can go on.
 function hcloud::api__impl(){
@@ -696,35 +704,36 @@ function hcloud::api__impl(){
   response=$(curl -sS -X "$method" "$url" \
     -K <(printf 'header = "Authorization: Bearer %s"\n' "$HCLOUD_TOKEN") \
     -H "Content-Type: application/json" \
-    ${data_args[@]+"${data_args[@]}"} -w "\n%{http_code}" 2>&1)
+    ${data_args[@]+"${data_args[@]}"} -w "\n%{http_code}")
   curl_rc=$?
   set -e
   [[ -n "$body_file" ]] && rm -f "$body_file"
 
   if [[ $curl_rc -ne 0 ]]; then
+    # curl has printed its own message. What it had received by then can hold a root password: not shown.
     err "HCLOUD curl failed with exit code $curl_rc"
     HCLOUD_LAST_HTTP="000"
-    HCLOUD_LAST_BODY="curl error: $response"
+    HCLOUD_LAST_BODY="(curl failed with exit code $curl_rc)"
     return 22
   fi
 
   http=$(printf "%s" "$response" | tail -n1)
-  body=$(printf "%s\n" "$response" | sed '$d')
+  body=$(printf "%s\n" "$response" | sed '$d' | provision::redacted_answer)
   HCLOUD_LAST_HTTP="$http"
   HCLOUD_LAST_BODY="$body"
 
   dbg "HCLOUD status=${http}"
-  if [[ ${#body} -lt 500 ]]; then
-    dbg "HCLOUD response: ${body}"
+  if [[ ${#HCLOUD_LAST_BODY} -lt 500 ]]; then
+    dbg "HCLOUD response: ${HCLOUD_LAST_BODY}"
   else
-    dbg "HCLOUD response (truncated): ${body:0:500}..."
+    dbg "HCLOUD response (truncated): ${HCLOUD_LAST_BODY:0:500}..."
   fi
 
   if [[ "$http" =~ ^2[0-9][0-9]$ ]]; then
     printf "%s" "$body"
     return 0
   else
-    dbg "HCLOUD API error: HTTP ${http}, body: ${body}"
+    dbg "HCLOUD API error: HTTP ${http}, body: ${HCLOUD_LAST_BODY}"
     return 22
   fi
 }
@@ -983,20 +992,20 @@ function hcloud::create_server(){
 
   info "Creating Hetzner Cloud server '${name}' (${server_type} in ${location})..."
 
-  # Build request body. A firewall given here is in force from the first boot.
+  # Build request body. A firewall given here is in force from the first boot. The user data goes to jq on
+  # stdin: a tenant or scope worker's holds its Tailscale auth key, and arguments are in the process list.
   local request_body
-  request_body=$(jq -n \
+  request_body=$(printf '%s' "$user_data" | jq -Rs \
     --arg name "$name" \
     --arg server_type "$server_type" \
     --arg image "$image" \
     --arg location "$location" \
     --arg ssh_key "$ssh_key_id" \
-    --arg user_data "$user_data" \
     --arg firewall "$firewall_id" \
     --arg pg "$placement_group" \
     --argjson start "$start" \
     --argjson labels "$HCLOUD_LABELS_JSON" \
-    '{
+    '. as $user_data | {
       name: $name,
       server_type: $server_type,
       image: $image,
@@ -1024,7 +1033,12 @@ function hcloud::create_server(){
   fi
 
   local server_id public_ip
-  server_id=$(printf '%s' "$create_out" | jq -r '.server.id' 2>/dev/null)
+  server_id=$(printf '%s' "$create_out" | jq -r '.server.id // empty' 2>/dev/null) || server_id=""
+  if [[ -z "$server_id" ]]; then
+    err "Hetzner accepted the request for server '${name}', but its answer has no server id: ${create_out:-(empty)}"
+    err "The server may exist: look for it in the Hetzner console before you create it again"
+    return 1
+  fi
   public_ip=$(printf '%s' "$create_out" | jq -r '.server.public_net.ipv4.ip' 2>/dev/null)
 
   ok "Created server '${name}' (ID: ${server_id}, IP: ${public_ip})"
@@ -1114,7 +1128,7 @@ function tailscale::read_api_token__impl(){
     return 1
   fi
   dbg "Reading Tailscale API token from: $ts_file"
-  TS_API_TOKEN=$(tr -d '\n\r' < "$ts_file" | xargs)
+  TS_API_TOKEN=$(tr -d '\n\r' < "$ts_file" | provision::trim)
   [[ -n "${TS_API_TOKEN:-}" ]]
 }
 # Holds the Tailscale API key or an auth key: runs with xtrace off, so `bash -x` cannot print them.
@@ -1149,28 +1163,29 @@ function tailscale::api__impl(){
   response=$(curl -sS -X "$method" \
     -K <(printf 'user = "%s:"\n' "$TS_API_TOKEN") \
     -H 'Content-Type: application/json' -H 'Accept: application/json' \
-    "$url" ${data_args[@]+"${data_args[@]}"} -w "\n%{http_code}" 2>&1)
+    "$url" ${data_args[@]+"${data_args[@]}"} -w "\n%{http_code}")
   curl_rc=$?
   set -e
 
   if [[ $curl_rc -ne 0 ]]; then
+    # curl has printed its own message. What it had received by then can hold a key: not shown.
     err "TAILSCALE curl failed with exit code $curl_rc"
     TS_LAST_HTTP="000"
-    TS_LAST_BODY="curl error: $response"
+    TS_LAST_BODY="(curl failed with exit code $curl_rc)"
     return 22
   fi
 
   http=$(printf "%s" "$response" | tail -n1)
   body=$(printf "%s\n" "$response" | sed '$d')
   TS_LAST_HTTP="$http"
-  TS_LAST_BODY="$body"
+  TS_LAST_BODY=$(printf '%s' "$body" | provision::redacted_answer)
   dbg "TAILSCALE status=${http}"
 
   if [[ "$http" =~ ^2[0-9][0-9]$ ]]; then
     printf "%s" "$body"
     return 0
   else
-    dbg "TAILSCALE API error: HTTP ${http}, body: ${body}"
+    dbg "TAILSCALE API error: HTTP ${http}, body: ${TS_LAST_BODY}"
     return 22
   fi
 }
@@ -1414,25 +1429,27 @@ function tailscale::cleanup_stale_devices(){ provision::without_xtrace tailscale
 # Cloudflare DNS functions (reuse from baremetal pattern)
 # ============================================================================
 
-function cloudflare::read_token(){
+function cloudflare::read_token(){ provision::without_xtrace cloudflare::read_token__impl; }
+function cloudflare::read_token__impl(){
   local cf_file="${ENV_ROOT}/shared/secrets.plain/cloudflare.yaml"
   if [[ ! -f "$cf_file" ]]; then
     return 1
   fi
-  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '"' | tr -d "'" | xargs)
+  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | provision::trim)
   if [[ -z "${CF_API_TOKEN:-}" || "${CF_API_TOKEN}" == "cloudflare-api-token" ]]; then
     CF_API_TOKEN=$(grep -oE '[A-Za-z0-9_-]{32,}' "$cf_file" | head -1)
   fi
   [[ -n "${CF_API_TOKEN:-}" && "${CF_API_TOKEN}" != "cloudflare-api-token" ]]
 }
 
-function cloudflare::api(){
+function cloudflare::api(){ provision::without_xtrace cloudflare::api__impl "$@"; }
+function cloudflare::api__impl(){
   local method="$1" path="$2"; shift 2
   local url="https://api.cloudflare.com/client/v4${path}"
   dbg "CLOUDFLARE ${method} ${url}"
   if $DRY_RUN && [[ "$method" != GET ]]; then plan "CLOUDFLARE ${method} ${url} $*"; printf "%s" '{"success":true,"result":[]}'; return 0; fi
   curl -sS -X "$method" "$url" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" \
+    -K <(provision::curl_auth_cfg Bearer "$CF_API_TOKEN") \
     -H "Content-Type: application/json" \
     "$@"
 }
@@ -2441,7 +2458,9 @@ function fetch_kubeconfig(){
   mkdir -p "${out_dir}" 2>/dev/null || true
 
   # On a first run k3s may still be starting, so ask 24 times, 5 seconds apart.
+  # The file holds the cluster-admin key: no trace from here until it is written.
   local tries=0
+  provision::xtrace_off
   until KCFG_CONTENT=$(ssh -p ${SSH_PORT} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null) \
     && [[ -n "${KCFG_CONTENT}" ]]; do
     tries=$((tries + 1))
@@ -2470,16 +2489,24 @@ function fetch_kubeconfig(){
     ')
   ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" ) && chmod 600 "${out_dir}/kubeconfig.yaml" \
     || kubeconfig_not_fetched "${host}" "${out_dir}/kubeconfig.yaml cannot be written"
+  provision::xtrace_restore
   ok "Wrote kubeconfig to ${out_dir}/kubeconfig.yaml (context: ${ENV_NAME}, server: https://${api_server_host}:6443)"
   # The plaintext is git-ignored; commit the encrypted copy so another checkout can restore it.
   "${REPO_ROOT}/tools/sops/kubeconfig.sh" save "${ENV_NAME}" \
     || warn "Could not save an encrypted copy; run: tools/sops/kubeconfig.sh save ${ENV_NAME}"
 
-  local kube_home="${HOME}/.kube"
+  local kube_home="${HOME}/.kube" merged=""
   mkdir -p "${kube_home}"
   if command -v kubectl >/dev/null 2>&1; then
     if [[ -f "${kube_home}/config" ]]; then
-      KUBECONFIG="${out_dir}/kubeconfig.yaml:${kube_home}/config" kubectl config view --flatten >"${kube_home}/config.tmp" 2>/dev/null && mv "${kube_home}/config.tmp" "${kube_home}/config" && ok "Merged ${ENV_NAME} context into ${kube_home}/config" || warn "Failed to merge kubeconfig"
+      # The name is this run's own, and only the operator can read it: it holds the key of every cluster.
+      if merged=$(mktemp "${kube_home}/.config.XXXXXX") && provision::_guard_add "$merged" &&
+          KUBECONFIG="${out_dir}/kubeconfig.yaml:${kube_home}/config" kubectl config view --flatten >"$merged" 2>/dev/null && mv "$merged" "${kube_home}/config"; then
+        ok "Merged ${ENV_NAME} context into ${kube_home}/config"
+      else
+        warn "Failed to merge kubeconfig"
+      fi
+      provision::_guard_drop "$merged"
     else
       cp "${out_dir}/kubeconfig.yaml" "${kube_home}/config"
       ok "Created ${kube_home}/config with ${ENV_NAME} context"
@@ -3789,6 +3816,9 @@ if $PROVISION_SERVER; then
       ok "k3s API port reachable on master"
 
       # Get master node token
+      # No trace while the token is in a test, an assignment or a command's output. The heredoc
+      # below that passes it on is not in a trace.
+      provision::xtrace_off
       if [[ -n "${K3S_TOKEN:-}" ]]; then
         MASTER_NODE_TOKEN="${K3S_TOKEN}"
       else
@@ -3811,6 +3841,7 @@ if $PROVISION_SERVER; then
         fi
         ok "Retrieved master node token"
       fi
+      provision::xtrace_restore
 
       # Install k3s agent — detect Cloud Network interface dynamically
       info "Installing k3s agent on worker ${HOSTNAME}..."

@@ -40,7 +40,7 @@ if [[ -z "${SOPS_AGE_KEY_FILE:-}" && -f "$DEFAULT_AGE_KEY_FILE" ]]; then
 fi
 
 # If neither age key env nor SSH-plugin env is set, warn if default not found.
-if [[ -z "${SOPS_AGE_KEY_FILE:-}" && -z "${SOPS_AGE_KEY:-}" && -z "${SOPS_AGE_SSH_PRIVATE_KEY_FILE:-}" ]]; then
+if [[ -z "${SOPS_AGE_KEY_FILE:-}" && -z "${SOPS_AGE_KEY:+set}" && -z "${SOPS_AGE_SSH_PRIVATE_KEY_FILE:-}" ]]; then
   if [[ ! -f "$DEFAULT_AGE_KEY_FILE" ]]; then
     echo "Error: No SOPS age key found." >&2
     echo "Looked for: \$SOPS_AGE_KEY_FILE, \$SOPS_AGE_KEY, \$SOPS_AGE_SSH_PRIVATE_KEY_FILE, and ${DEFAULT_AGE_KEY_FILE}" >&2

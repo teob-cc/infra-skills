@@ -86,13 +86,29 @@ done
 check "... and none of these changed anything" bash -c '! grep -qE "POST|DELETE|kubectl .*(apply|delete)" "$STUB_LOG"'
 check "check" up check
 check "... changes nothing" bash -c '! grep -qE "POST|DELETE|kubectl .*(apply|delete)" "$STUB_LOG"'
+: >"$STUB_STATE/no-secret"
+refuses "up: the token's Secret is refused" "Could not write Secret cluster-autoscaler/ci-autoscaler-token" up up
+check "... and the token is not shown" bash -c '! "$@" 2>&1 | grep -q stubtoken' _ env PATH="$HERE/up:$PATH" CI_DOWN_SECONDS=0 "$AS" fake up --ssh-key "$WORK/key"
+rm -f "$STUB_STATE/no-secret" "$STUB_STATE/firewall"; : >"$STUB_LOG"
 check "up" up up
 check "the firewall is made" grep -q "POST /firewalls" "$STUB_LOG"
 check "the keeper gets its settings from the cluster" q '.k3sVersion == "v1.36.7+k3s1" and .natIps == ["203.0.113.7"] and .gate.server == "10.90.0.1"' "$STUB_STATE/host/config.json"
 check "it gets the token as a file" grep -qx stubtoken "$STUB_STATE/host/hcloud-token"
 check "the token is in no command" bash -c '! grep -q stubtoken "$STUB_LOG"'
+traced() { grep -qE "^[+]+ $1" "$WORK/trace"; } # <start of a command, a pattern>
+up_x() { PATH="$HERE/up:$PATH" CI_DOWN_SECONDS=0 bash -x "$AS" fake "$@" --ssh-key "$WORK/key" >"$WORK/trace" 2>&1; }
+check "up with a trace" up_x up
+check "... which does not show the token" bash -c '[[ -s "$0" ]] && ! grep -q stubtoken "$0"' "$WORK/trace"
+check "... and goes on after the token is read" traced check_cluster
+check "... after a request" traced "jq -e '.ssh_keys"
+check "... after the Secret" traced apply_manifest
+check "... and after the keeper's file" traced "tar -C|^[+]+ COPYFILE_DISABLE=1"
 echo '[{"id":7,"name":"ci-fake-1-cpx42-aa","labels":{"infra-skills/ci-pool":"fake"}},{"id":9,"name":"other","labels":{}}]' >"$STUB_STATE/servers.json"
 : >"$STUB_LOG"; check "down" up down --confirm fake
+cp "$STUB_STATE/servers.json" "$WORK/servers-after"
+check "down with a trace" up_x down --confirm fake
+check "... which does not show the token" bash -c '[[ -s "$0" ]] && ! grep -q stubtoken "$0"' "$WORK/trace"
+cp "$WORK/servers-after" "$STUB_STATE/servers.json"
 check "it deletes the pool's servers and no other" q 'map(.id) == [9]' "$STUB_STATE/servers.json"
 check "it stops the keeper before anything else" bash -c 'grep -m1 -E "^ssh|^DELETE|delete" "$STUB_LOG" | grep -q "^ssh.*disable"'
 finish

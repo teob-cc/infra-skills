@@ -97,6 +97,25 @@ check "... and no key changes under it" bash -c '[[ $(cat "$STUB_STATE/keys-made
 rm "$S/no-stop"; run
 check "... and the next run puts it right" bash -c '[[ $(cat "$STUB_STATE/replicas") == 1 && $(cat "$STUB_STATE/tokens") == 2 ]]'
 
+fresh; : >"$S/no-secret"
+check "node settings that the API server refuses are a problem" bash -c '! "$0" run >"$1" 2>&1' "$KEEPER" "$WORK/out"
+check "... which names the Secret" says "Secret cluster-autoscaler/ci-autoscaler-nodes"
+check "... and shows no key or join token" bash -c '! grep -qE "PRIVATE_KEY|JOIN_TOKEN|the patch" "$0"' "$WORK/out"
+rm "$S/no-secret"; run
+check "... and the next run puts it right" test -s "$S/secret.json"
+
+# With a trace: no key, no join token, no API token, and the trace goes on after each of them.
+traced() { grep -qE "^[+]+ $1" "$WORK/out"; } # <start of a command, a pattern>
+fresh
+check "a run with a trace" bash -c 'bash -x "$0" run >"$1" 2>&1' "$KEEPER" "$WORK/out"
+check "... which shows no API token" bash -c '[[ -s "$0" ]] && ! grep -q stub-token "$0"' "$WORK/out"
+check "... no join token" bash -c '[[ -s "$0" ]] && ! grep -q "K10abc" "$0"' "$WORK/out"
+check "... no key of a server and none of the gate" bash -c '[[ -s "$0" ]] && ! grep -qE "private-[0-9]|gate-secret" "$0"' "$WORK/out"
+check "... goes on after a request" traced "\\[\\[ 200 == 200"
+check "... after the join token" traced "cp $V/state.json"
+check "... after the first-start script" traced "size="
+check "... and its servers get the keys" cluster 'all(.nodeConfigs[].cloudInit; contains("JOIN_TOKEN=K10abc::id1.secret") and contains("PRIVATE_KEY=private-"))'
+
 fresh; run
 servers "$(server 7 $A-aa $A 0)"; nodes "$(node $A-aa hcloud://7 10.90.0.50)"; at 3700; run
 check "started hours are counted whole" metric month_cost_euros 0.2

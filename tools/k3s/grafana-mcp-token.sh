@@ -154,7 +154,10 @@ EOF
   # From here on the plaintext goes, whatever happens.
   trap 'rm -f "$PLAIN"' EXIT
   if [[ "$apply" == "true" ]]; then
-    kubectl apply -f "$PLAIN" >/dev/null
+    kubectl apply -f "$PLAIN" >/dev/null 2>&1 || {
+      err "Could not write Secret ${ns}/${SECRET} (kubectl's error is not shown, it can hold the token)"
+      return 1
+    }
     info "✓ Secret ${ns}/${SECRET} applied"
   fi
   "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$FILE" >/dev/null
@@ -190,35 +193,45 @@ case "$MODE" in
     if [[ "$MODE" == "--ensure" ]]; then
       info "No usable token in ${ns}/${SECRET} (missing, or refused by Grafana) - minting one"
     fi
+    provision::xtrace_off
     TOKEN=$(mint_token "$account_id")
-    [[ -n "$TOKEN" ]] || { err "Grafana returned no token"; exit 1; }
+    provision::xtrace_restore
+    provision::is_set TOKEN || { err "Grafana returned no token"; exit 1; }
     info "✓ Token minted for ${ACCOUNT}"
     store_token true
     ;;
   --from-cluster)
+    provision::xtrace_off
     TOKEN=$(kubectl -n "$ns" get secret "$SECRET" -o jsonpath='{.data.token}' 2>/dev/null | base64 -d | extract_token)
-    [[ -n "$TOKEN" ]] || { err "No Grafana token in the Secret ${ns}/${SECRET}"; exit 1; }
+    provision::xtrace_restore
+    provision::is_set TOKEN || { err "No Grafana token in the Secret ${ns}/${SECRET}"; exit 1; }
     store_token false
     ;;
   --clipboard|"")
     if [[ "$MODE" == "--clipboard" ]]; then
       need pbpaste
+      provision::xtrace_off
       TOKEN=$(pbpaste | extract_token)
+      provision::xtrace_restore
     else
       [[ -t 0 ]] || { err "No terminal to ask on; pass --ensure, --clipboard or a file"; exit 1; }
       read -rs -p "Grafana service-account token (glsa_...): " raw || true
       echo
+      provision::xtrace_off
       TOKEN=$(printf '%s' "${raw:-}" | extract_token)
       unset raw
+      provision::xtrace_restore
     fi
-    [[ -n "$TOKEN" ]] || { err "No Grafana service-account token (glsa_...) in what came; nothing changed"; exit 1; }
+    provision::is_set TOKEN || { err "No Grafana service-account token (glsa_...) in what came; nothing changed"; exit 1; }
     store_token true
     ;;
   -*) err "Unknown option: $MODE"; exit 1 ;;
   *)
     [[ -f "$MODE" ]] || { err "No such file: $MODE"; exit 1; }
+    provision::xtrace_off
     TOKEN=$(extract_token < "$MODE")
-    [[ -n "$TOKEN" ]] || { err "No Grafana service-account token (glsa_...) in $MODE; nothing changed"; exit 1; }
+    provision::xtrace_restore
+    provision::is_set TOKEN || { err "No Grafana service-account token (glsa_...) in $MODE; nothing changed"; exit 1; }
     store_token true
     ;;
 esac

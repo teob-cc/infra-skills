@@ -99,7 +99,7 @@ write() { # write <apply|replace> <file>
   esac
 }
 fail_after() { [[ "${STUB_FAIL_AFTER:-}" != "$1" ]] || { echo "Unable to connect to the server: EOF" >&2; exit 1; }; }
-[[ "${1:-}" == -n ]] && shift 2
+NS=""; [[ "${1:-}" == -n ]] && { NS=$2; shift 2; }
 if [[ -n "${STUB_READ:-}" && "$*" == "get "*"$STUB_READ"* ]]; then
   case "${STUB_READ_IS:-}" in
     timeout) echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1 ;;
@@ -184,6 +184,9 @@ case "$*" in
   "get secret argocd-secret "*) secret argocd-secret webhook.github.secret "${STUB_WEBHOOK:-stub-value}" server.secretkey other ;;
   "get certificate "*jsonpath*) printf True ;;
   get\ *) ;;
+  "create secret generic "*"=/dev/stdin "*) # the value on stdin, to the byte
+    k=""; for a in "$@"; do [[ "$a" != --from-file=*=/dev/stdin ]] || { k=${a#--from-file=}; k=${k%%=*}; }; done
+    NS=$NS N=$4 K=$k V=$(base64 | tr -d '\n') yq -n '.kind = "Secret" | .metadata.name = strenv(N) | .metadata.namespace = strenv(NS) | .data[strenv(K)] = strenv(V)' ;;
   "create secret generic "*)
     v=""; for a in "$@"; do [[ "$a" == --from-literal=secret=* ]] && v=${a#--from-literal=secret=}; done
     N=$4 V=$v yq -n '.kind = "Secret" | .metadata.name = strenv(N) | .stringData.secret = strenv(V)' ;;

@@ -48,10 +48,13 @@ API_SERVER="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.se
 ROBOT_LINE=""
 rf="${ENVS_ROOT}/shared/secrets.plain/hetzner-webservice-user.txt"
 if [[ -n "${EXTERNAL_IP:-}" && -f "$rf" && -z "${HCLOUD_SERVER_TYPE:-}" ]]; then
+  provision::xtrace_off
   l1=$(sed -n 1p "$rf" | tr -d '\r\n'); l2=$(sed -n 2p "$rf" | tr -d '\r\n')
-  if [[ "$l1" == *:* ]]; then cred="$l1"; else cred="${l1}:${l2}"; fi
-  ROBOT_LINE="$(curl -sS -m 15 -u "$cred" "https://robot-ws.your-server.de/server/${EXTERNAL_IP}" 2>/dev/null \
+  if [[ "$l1" == *:* ]]; then l2="${l1#*:}"; l1="${l1%%:*}"; fi
+  ROBOT_LINE="$(curl -sS -m 15 -K <(provision::curl_user_cfg "$l1" "$l2") "https://robot-ws.your-server.de/server/${EXTERNAL_IP}" 2>/dev/null \
     | jq -r '.server | "Hetzner bare-metal **\(.product)**, datacenter **\(.dc)**, Robot name `\(.server_name)`"' 2>/dev/null)"
+  unset l1 l2
+  provision::xtrace_restore
 fi
 [[ -n "$ROBOT_LINE" ]] || ROBOT_LINE="${HCLOUD_SERVER_TYPE:+Hetzner Cloud **${HCLOUD_SERVER_TYPE}** in ${HCLOUD_LOCATION:-?}}"
 [[ -n "$ROBOT_LINE" ]] || ROBOT_LINE="(server record unavailable — no Robot credentials decrypted)"

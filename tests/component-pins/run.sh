@@ -43,6 +43,9 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
+own_proxy="$(export -p | grep -iE ' (http|https|all|no)_proxy=' || true)"   # for the charts of section 5 only
+# shellcheck source=tests/no-network.sh
+source "$REPO/tests/no-network.sh"
 for tool in yq jq helm openssl; do
   command -v "$tool" >/dev/null 2>&1 || { echo "Missing: $tool" >&2; exit 1; }
 done
@@ -118,11 +121,14 @@ cnpg_pins() { # [VAR=value...] -> "<chart> <image tag>" for these env.properties
   env -u CNPG_VERSION -u CNPG_IMAGE_TAG "$@" bash --norc -euc 'source "$1"; echo "$CNPG_VERSION $CNPG_IMAGE_TAG"' _ "$WORK/cnpg-settings.sh"
 }
 read -r PIN_CHART PIN_TAG < <(cnpg_pins)
-{ for f in provision::error provision::without_xtrace provision::xtrace_off provision::xtrace_restore provision::read_live provision::read_secret; do
+{ sed -n '/^PROVISION_GUARD_[A-Z]*=/p' "$COMMON"
+  for f in provision::error provision::without_xtrace provision::xtrace_off provision::xtrace_restore provision::read_live provision::read_secret \
+    provision::apply_secret_value provision::is_set provision::yaml_value provision::random_base64 provision::random_without provision::random_hex provision::_guard_add provision::_guard_drop \
+    provision::_guard_clean provision::_guard_on_exit provision::_guard_on_signal; do
     grep -E "^$f\\(\\) \\{.*\\}\$" "$COMMON" || fn_if "$COMMON" "$f"
   done
   for f in provision::_read_live provision::_read_secret provision::helm_releases provision::read_helm_release \
-    provision::_secret_write_error provision::curl_auth_cfg provision::grafana_api provision::yaml_get; do fn_if "$COMMON" "$f"; done
+    provision::_secret_write_error provision::_apply_secret_value provision::_is_set provision::_yaml_value provision::_random_base64 provision::_random_without provision::_random_hex provision::curl_auth_cfg provision::grafana_api provision::yaml_get; do fn_if "$COMMON" "$f"; done
 } > "$WORK/xtrace.sh"
 
 # --- 1. form of the pins ------------------------------------------------------------------------
@@ -185,8 +191,12 @@ pg() {
     enable_pgvector_extension() { :; }; warn_pg_hba_md5() { :; }
     provision::assert_plaintext_ignored() { :; }
     sleep() { :; }
-    # Another password at every call, so that a second one shows.
-    openssl() { echo "openssl $*" >> "$CALLS"; echo x >> "$WORK/openssl"; echo "generated$(grep -c x "$WORK/openssl")"; }
+    # Another password at every call, so that a second one shows, as long as `openssl rand -base64 <bytes>` gives it.
+    openssl() {
+      local v p
+      echo "openssl $*" >> "$CALLS"; echo x >> "$WORK/openssl"
+      v="generated$(grep -c x "$WORK/openssl")$(printf 'x%.0s' {1..64})"; p="=="; echo "${v:0:($3*4+2)/3}${p:0:(3-$3%3)%3}"
+    }
     # <file>.clear is the decrypted text of a file whose metadata is encrypted too. SOPS=real: sops itself.
     sops() {
       case "${SOPS:-present}" in
@@ -221,7 +231,7 @@ pg() {
         *"get secret postgres-cluster-app"*) answer "${APP:-present}" secret/app "$@" ;;
         *"get secret ro "*) answer "${RO:-${SECRET:-present}}" secret/ro "$@" ;;
         *"get deploy minio"*) answer "${MINIO:-present}" deployment/minio "$@" ;;
-        *"get secret s3 "*ACCESS*) answer "${S3_FIELDS:-present}" bWFya2VyLXMz "$@" ;;
+        *"get secret s3 "*ACCESS*) answer "${S3_FIELDS:-present}" "${S3_VALUE:-bWFya2VyLXMz}" "$@" ;;
         *"get secret"*) answer "${SECRET:-present}" secret/x "$@" ;;
         *"get pod"*) answer "${PODS:-present}" postgres-cluster-1 "$@" ;;
         *"rollout status"*) ;;
@@ -696,6 +706,9 @@ for st in fail forbidden; do
   check "MinIO: the plugin's key cannot be read ($st) -> exit 1, names the Secret, no MinIO user" \
     bash -c '[[ "$1" == *"Could not read Secret postgres/s3"*rc=1 && "$1" != *lacks* && ! -s "$2" ]]' _ "$out" "$CALLS"
 done
+out="$(S3_VALUE=bWFya2VyLXMzCg== COND=1 pg x x ensure_minio_bucket_and_user)"
+check "MinIO: a line break in the plugin's key -> exit 1, names the Secret, no MinIO user" \
+  bash -c '[[ "$1" == *"Secret postgres/s3: "*"has a line break"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
 out="$(MINIO=absent pg x x ensure_backup_object_store)"
 check "MinIO: absent -> exit 1, says that there is none" bash -c '[[ "$1" == *"there is no MinIO"*rc=1 && ! -s "$2" ]]' _ "$out" "$CALLS"
 out="$(pg x x ensure_backup_object_store)"
@@ -765,6 +778,10 @@ my() {
   got_manifest() { # stdin
     cat > "$WORK/got.yaml"
     [[ "$(yq -N .kind "$WORK/got.yaml")" == Secret ]] || { echo "kubectl $*" >> "$CALLS"; mv "$WORK/got.yaml" "$WORK/exporter.yaml"; [[ "${APPLY:-ok}" == ok ]]; return; }
+    if [[ "$(yq -N '.stringData.MYSQL_PASSWORD // ""' "$WORK/got.yaml")" != "" ]]; then   # an application's Secret
+      echo "kubectl $*" >> "$CALLS"; mv "$WORK/got.yaml" "$WORK/app-secret.yaml"
+      [[ "${APPLY:-ok}" == ok ]] || { echo "error: refused, the patch: $(cat "$WORK/app-secret.yaml")" >&2; return 1; }; return 0
+    fi
     echo "secret $(yq -N .metadata.name "$WORK/got.yaml")" >> "$CALLS"; [[ "${SECRET_WRITE:-ok}" == ok ]] || { echo "error: refused, the patch: $(cat "$WORK/got.yaml")" >&2; return 1; }
     mv "$WORK/got.yaml" "$WORK/secret.yaml"
     yq -N '.data.MYSQL_PASSWORD // "" | @base64d' "$WORK/secret.yaml" | tr -d '\n' > "$WORK/secret-password"
@@ -986,7 +1003,7 @@ check "app credentials: failed GRANT -> exit 1, no Secret" \
 check "app credentials: the password is set after the grant" contains "$(sed '/GRANT/!d; s/.*GRANT//' "$WORK/sql")" "ALTER USER"
 out="$(TRACE=1 my "" "provision_credentials shop")"
 pw="$(yq -r '.stringData.MYSQL_PASSWORD // ""' "$WORK/envs/fake/secrets.plain/shop-db.secret.yaml" 2>/dev/null || true)"
-check "app credentials: applied" bash -c '[[ "$1" == *rc=0 ]] && grep -q "^kubectl apply -f " "$2"' _ "$out" "$CALLS"
+check "app credentials: applied" bash -c '[[ "$1" == *rc=0 ]] && grep -q "^kubectl apply -f " "$2" && [[ "$(yq .stringData.MYSQL_PASSWORD "$3")" == "$4" ]]' _ "$out" "$CALLS" "$WORK/app-secret.yaml" "$pw"
 check "app credentials: bash -x does not print the password" bash -c '[[ -n "$1" && "$2" != *"$1"* ]]' _ "$pw" "$out"
 check "app credentials: a new user has the password of the Secret" [ "$pw" = "$(cat "$WORK/users/shop")" ]
 SHOP_PW=other-pw my "" "provision_credentials shop" >/dev/null
@@ -1147,7 +1164,8 @@ check "a name that only starts like such a word is fine" \
   for f in opaque_secret_object write_grafana_dex_secret mirror_resend_key; do fn_if "$OBS" "$f"; done
 } > "$WORK/obs-fn.sh"
 obs_piece() { sed -n "/$1/,/$2/p" "$OBS" | sed '$d'; }
-obs_piece 'create secret generic alertmanager-deadman ' '^    fi$' > "$WORK/deadman.sh"
+{ obs_piece 'create secret generic alertmanager-deadman ' '^    fi$'
+  sed -n '/^ *provision::apply_secret_value .* alertmanager-deadman /p' "$OBS"; } > "$WORK/deadman.sh"
 echo 'mirror_resend_key || exit 1' > "$WORK/resend.sh"
 echo 'write_grafana_dex_secret || exit 1' > "$WORK/dex.sh"
 # shellcheck disable=SC2034,SC2329  # read by the pieces of the script
@@ -1213,12 +1231,24 @@ between observability.sh 'generated, on first install only' '^  ensure_grafana_p
 { between observability.sh 'on shutdown and Alloy picks them up' 'log "Uninstalling the promtail'; echo 'echo two-shippers; else echo one-shipper; fi'; } > "$WORK/promtail.sh"
 echo 'grafana_values_guard "$WORK/new-values.yaml"; echo upgrades' > "$WORK/guard.sh"
 echo 'prometheus_export_ensure_secret' > "$WORK/export.sh"
-between minio.sh '^# Root credentials: generate once' '^kubectl -n "\$NS" apply -f - <<EOF' > "$WORK/minio.sh"
+{ fn_if "$K3S/minio.sh" create_root_secret
+  between minio.sh '^# Root credentials: generate once' '^kubectl -n "\$NS" apply -f - <<EOF'; } > "$WORK/minio.sh"
 { echo 'volume() {'; between nexus.sh '^  # Determine PVC behavior' '^  # Build temporary values'; echo 'echo "claim=${existing_pvc:-new}"; }; volume'; } > "$WORK/nexus-pvc.sh"
 { fn "$K3S/nexus.sh" store_admin_password; echo 'store_admin_password'; } > "$WORK/nexus-admin.sh"
-{ fn "$K3S/scylla.sh" ensure_superuser_secret; echo 'ensure_superuser_secret'; } > "$WORK/scylla.sh"
+{ fn_if "$K3S/scylla.sh" cqlsh_stdin; fn "$K3S/scylla.sh" ensure_superuser_secret; echo 'ensure_superuser_secret'; } > "$WORK/scylla.sh"
 { fn "$K3S/grafana-mcp-token.sh" cluster_token_valid; sed -n '/^case "\$MODE" in/,/^esac/p' "$K3S/grafana-mcp-token.sh"; } > "$WORK/mcp.sh"
 between setup-gpu-controld.sh '^# --- Token' '^# --- Install daemon' > "$WORK/gpu.sh"
+# ... and with the steps that send the token to the machine (with the lines around it, when they are about the trace)
+# and to the cluster.
+{ cat "$WORK/gpu.sh"; grep -B1 -A1 '^printf .*"\$TOKEN" | ssh ' "$K3S/setup-gpu-controld.sh" | grep '^printf \|^provision::xtrace_'
+  sed -n -e '/^kubectl .*create secret generic "\$SECRET_NAME"/,/apply -f -/p' -e '/^provision::apply_secret_value /p' "$K3S/setup-gpu-controld.sh"; } > "$WORK/gpu-token.sh"
+between observability.sh "^  # Dead-man's switch (see" '^  if .*"\$DEADMAN_ENABLED" == "true"' > "$WORK/deadman-step.sh"
+# grafana-mcp-token.sh from the new token to its Secret; the stand-in of encrypt.sh writes SOPS_FILE.
+{ echo 'MODE=--rotate FILE=mcp-grafana-token.yaml'
+  echo 'PLAIN="$ENVS_ROOT/fake/secrets.plain/$FILE" SOPS_FILE="$ENVS_ROOT/fake/secrets.sops/$FILE"'
+  grep '^extract_token() {.*}$' "$K3S/grafana-mcp-token.sh"
+  for f in mint_token store_token; do fn "$K3S/grafana-mcp-token.sh" "$f"; done
+  sed -n '/^TOKEN=""/,/^esac/p' "$K3S/grafana-mcp-token.sh"; } > "$WORK/mcp-token.sh"
 { between join-worker.sh '^# --- Check if already joined' '^  NODE_STATUS='; echo 'echo already-joined; else echo installs-agent; fi'; } > "$WORK/join.sh"
 RUNNERS_SH="$K3S/github-action-runner.sh"
 { echo 'regular_runner_replicas() { echo 2; }'; fn "$RUNNERS_SH" create_runner_deployment; echo create_runner_deployment; } > "$WORK/runner.sh"
@@ -1259,22 +1289,33 @@ piece() { # <piece> [<the read under test: a part of its arguments>] [<what it p
       yq() { echo "yq ${*//$'\n'/ }" >> "$CALLS"; command yq "$@"; }
       provision::github_get_installation_token() { printf '%s' "$MARK"; }
       sops() { return 1; }
+      # GENERATED is the answer in base64 or, when it is hex, in hex; the other kind is a real one.
+      openssl() {
+        if [[ "$2" == -hex && ! "${GENERATED:-}" =~ ^[0-9a-f]+$ || -z "${GENERATED:-}" ]]; then command openssl "$@"; else printf '%s\n' "$GENERATED"; fi
+      }
+      ssh() { { echo "ssh $*"; echo "on ssh's stdin: $(cat)"; } >> "$CALLS"; }
       ensure_account() { echo 7; }
       mint_token() { echo minted; }
       store_token() { echo "WRITE token" >> "$CALLS"; }
       kubectl() {
-        local a=" $* "
-        echo "kubectl $*" >> "$CALLS"
+        local a=" $* " key
+        key="${a##* --from-file=}"; key="${key%%=*}"   # the key that gets the value on stdin
+        echo "kubectl ${*//$'\n'/ }" >> "$CALLS"
         case "$a" in
-          *" exec "*"admin.password"*) echo initial; return 0 ;;
+          *" exec "*"admin.password"*) echo "${GENERATED:-initial}"; return 0 ;;
           *" exec "*wget*) cat > /dev/null; printf '%s' "${GRAFANA_SAYS-accepted}"; return 0 ;;
-          *" exec "*cqlsh*) echo WRITE >> "$CALLS"; return 0 ;;
+          # Asking whether a password works (a SELECT on stdin, after the password) is no change.
+          *" exec "*cqlsh*) a=$([[ "$a" != *" -i "* ]] || cat); [[ "$a" == *$'\n'SELECT\ * ]] || echo WRITE >> "$CALLS"
+            printf '%s\n' "$a" >> "$CALLS"; return 0 ;;
           *" exec "*) { echo WRITE; cat; } >> "$CALLS"; return 0 ;;
           *" get ns "*) answer "${NS_STATE:-present}" namespace/x "$@"; return ;;
           *" get pod"*) echo pod-0; return 0 ;;
           *" rollout "*) return 0 ;;
           *" label --local "*) cat; return 0 ;;
+          *" create secret "*=/dev/stdin*" --dry-run=client "*) printf '{kind: Secret, args: "%s", value: %s}\n' "$*" "$(base64 | tr -d '\n')"; return 0 ;;
           *" create secret "*" --dry-run=client "*) echo "{kind: Secret, args: \"$*\"}"; return 0 ;;
+          *" create secret "*=/dev/stdin" "*) { echo "WRITE $*"; echo "$key=$(cat)"; } >> "$CALLS"; return 0 ;;
+          *" apply -f /"*) { echo "WRITE $*"; cat "${!#}"; } >> "$CALLS"; return 0 ;;
           *" apply "*|*" create -f - "*|*" replace -f - "*) { echo "WRITE $*"; cat; } >> "$CALLS"; return 0 ;;
           *" create "*) echo "WRITE $*" >> "$CALLS"; return 0 ;;
         esac
@@ -1299,7 +1340,7 @@ piece() { # <piece> [<the read under test: a part of its arguments>] [<what it p
       BOOTSTRAP_MODE=false CUSTOM_RUNNER_IMAGE=false KEPT_RUNNER_IMAGE='' KEPT_RUNNER_PULL_POLICY='' EXPORT_ONLY="${EXPORT_ONLY:-false}" EXPORT_FAILED=false RULES_ONLY=false
       PROMETHEUS_EXPORT_ALLOWED_CIDRS="${CIDRS-10.0.0.0/8}" PROMETHEUS_EXPORT_HOST=prometheus.example.com GRAFANA_REMOTE_PROMETHEUS_SECRET=remote
       PROMETHEUS_EXPORT_SECRET=export PROMETHEUS_EXPORT_USER=u UCE_GRAFANA_PG_SECRET=uce UCE_PG_DATABASE=d UCE_PG_RO_ROLE=r UCE_PG_DATASOURCE_READY=''
-      CLUSTER_ISSUER=letsencrypt INGRESS_CLASS=traefik
+      CLUSTER_ISSUER=letsencrypt INGRESS_CLASS=traefik ALERTMANAGER_DEADMAN_URL="${DEADMAN:-}" SSH_OPTS=(-o BatchMode=yes) SSH_TARGET=box
       # shellcheck disable=SC1091
       source "$WORK/xtrace.sh"
       # shellcheck disable=SC1091
@@ -1322,7 +1363,7 @@ export_json="$(jq -nc --arg p "$MARK64" '{kind: "Secret", type: "kubernetes.io/b
 fresh_envs; mkdir -p "$WORK/repo/tools/sops"   # an encrypt.sh that writes what the script checks for
 cat > "$WORK/repo/tools/sops/encrypt.sh" <<EOF
 #!/bin/sh
-echo 'data: {password: "ENC[x]"}' > "$WORK/envs/\$1/secrets.sops/\$2"
+printf '%s\n' 'data: {password: "ENC[x]"}' 'token: ENC[x]' > "$WORK/envs/\$1/secrets.sops/\$2"
 EOF
 chmod +x "$WORK/repo/tools/sops/encrypt.sh"
 mkdir -p "$WORK/envs/fake/secrets.plain"
@@ -1717,7 +1758,7 @@ echo 'register_dex_grafana_client' > "$WORK/register.sh"
 between observability.sh 'Create a secret for the Dex client secret' 'cat >> "\$grafana_values" <<EOF$' > "$WORK/dex-secret.sh"
 fn "$OBS" register_dex_grafana_client >> "$WORK/reads-fn.sh"
 unseen() { # <output>: the trace is there, without the value, and no call has it as an argument
-  [[ "$1" == *"+ "*rc=0 && "$1" != *"$MARK"* && "$1" != *"$MARK64"* ]] && ! grep -E '^(kubectl|helm|WRITE|curl|jq|yq) ' "$CALLS" | grep -qF -e "$MARK" -e "$MARK64"
+  [[ "$1" == *"+ "*rc=0 && "$1" != *"$MARK"* && "$1" != *"$MARK64"* ]] && ! grep -E '^(kubectl|helm|WRITE|curl|jq|yq|ssh) ' "$CALLS" | grep -qF -e "$MARK" -e "$MARK64"
 }
 STATE=present
 got="$(TRACE=1 piece register.sh)"; check "bash -x: the Dex client secret of Grafana is not shown when it is registered" unseen "$got"
@@ -1735,6 +1776,43 @@ got="$(TRACE=1 HARBOR_SAYS='{"runner_groups": [{"id": 1, "name": "Default", "vis
 check "bash -x: nor the GitHub installation token, and no argument has it" unseen "$got"
 check "... and curl gets it" grep -qF "Bearer $MARK" "$WORK/curl.cfg"
 
+# The values that go to a Secret on stdin: neither in the trace nor in an argument, and the Secret has them.
+# One with the characters that a shell, JSON or a curl file could change; minio.sh and scylla.sh make theirs
+# without "/" and "+".
+URL_MARK="https://hc.example.com/marker-Zq7?a=\$b&c=\"d\\e\" f+é"
+MARK='marker-Zq7/+x'; got="$(TRACE=1 GENERATED="$MARK" piece nexus-admin.sh)"
+check "bash -x: nor Nexus' first admin password, and no argument has it" unseen "$got"
+check "... and the Secret has it" grep -qxF "password=$MARK" "$CALLS"
+MARK=0123abcd4567ef890123abcd4567ef890123abcd4567ef890123abcd4567ef89; MARK64="$(printf '%s' "$MARK" | base64 | tr -d '\n')"   # 32 bytes in hex
+got="$(TRACE=1 GENERATED="$MARK" piece gpu-token.sh)"
+check "bash -x: nor the new token of the GPU daemon, and no argument has it" unseen "$got"
+check "... and the machine and the Secret have it" \
+  bash -c 'grep -qxF "on ssh'"'"'s stdin: $1" "$3" && grep -qF "value: $2}" "$3"' _ "$MARK" "$MARK64" "$CALLS"
+STATE=present; got="$(TRACE=1 piece gpu-token.sh 'get secret gpu-token' "$MARK64")"
+check "bash -x: nor the token that is kept, and no argument has it" unseen "$got"
+check "... and the Secret keeps it" grep -qF "value: $MARK64}" "$CALLS"
+# The scripts take only what that many random bytes in base64 look like: 36 for minio.sh, 24 for scylla.sh.
+for v in "minio.sh|markerZq7/+xmarkerZq7/+xmarkerZq7/+xmarkerZq7/+x|MINIO_ROOT_PASSWORD=markerZq7xmarkerZq7xmarkerZq7xmarkerZq7x|MinIO's root password" \
+         "scylla.sh|markerZq7/+xmarkerZq7/+xmarkerZq|password=markerZq7_-xmarkerZq7_-xmarkerZq|the new password of Scylla's superuser"; do
+  IFS='|' read -r file made want what <<< "$v"
+  STATE=absent MARK="${want#*=}"; MARK64="$(printf '%s' "$MARK" | base64 | tr -d '\n')"
+  got="$(TRACE=1 GENERATED="$made" piece "$file")"
+  check "bash -x: nor $what, and no argument has it" unseen "$got"
+  check "... and the Secret has it" grep -qxF "$want" "$CALLS"
+done
+check "... and cqlsh gets it in the statement" grep -qxF "ALTER ROLE cassandra WITH PASSWORD = '$MARK';" "$CALLS"
+MARK="$URL_MARK" MARK64="$(printf '%s' "$URL_MARK" | base64 | tr -d '\n')"
+got="$(TRACE=1 DEADMAN="$URL_MARK" piece deadman-step.sh)"
+check "bash -x: nor the URL of the dead-man's switch, and no argument has it" unseen "$got"
+check "... nor a part of it" bash -c '[[ "$1" != *marker-Zq7* ]] && ! grep -q "^[a-zA-Z]* .*marker-Zq7" "$2"' _ "$got" "$CALLS"
+check "... and the Secret has it" grep -qF "value: $MARK64}" "$CALLS"
+MARK="glsa_marker0Zq7marker0Zq7marker0Zq7_0123abcd"; MARK64="$(printf '%s' "$MARK" | base64 | tr -d '\n')"
+got="$(TRACE=1 GRAFANA_SAYS="{\"id\": 1, \"key\": \"$MARK\"}" piece mcp-token.sh)"
+check "bash -x: nor mcp-grafana's new token, and no argument has it" unseen "$got"
+check "... and the Secret has it" grep -qxF "  token: \"$MARK\"" "$CALLS"
+check "... and no plain file is left" test ! -e "$WORK/envs/fake/secrets.plain/mcp-grafana-token.yaml"
+MARK='marker-Zq7/+x' MARK64="$(printf '%s' 'marker-Zq7/+x' | base64)"
+
 # --- 5. the pins in the rendered manifests -------------------------------------------------------------
 echo "== 5. rendered manifests"
 CHARTS="${COMPONENT_PINS_CHARTS:-$WORK/charts}"
@@ -1747,7 +1825,8 @@ if [[ -z "${COMPONENT_PINS_CHARTS:-}" ]]; then
   mkdir -p "$CHARTS"
   for w in "${want[@]}"; do
     read -r c v r <<< "$w"
-    helm pull "$c" --version "$v" --repo "$r" -d "$CHARTS" >/dev/null 2>"$WORK/pull-$c.err" &
+    ( unset http_proxy https_proxy HTTPS_PROXY ALL_PROXY; eval "$own_proxy"
+      helm pull "$c" --version "$v" --repo "$r" -d "$CHARTS" >/dev/null 2>"$WORK/pull-$c.err" ) &
   done
   wait
 fi
@@ -1773,7 +1852,7 @@ EOF"; }
 
 # shellcheck disable=SC2031,SC2034,SC2153  # set by the loop above; read by the pieces of the script
 {
-GRAFANA_ADMIN_PASSWORD=x
+GRAFANA_ADMIN_PASSWORD=x admin_password_yaml=x
 values_piece '^kube-state-metrics:$' '^EOF$' > "$WORK/exporters.yaml"
 got="$(render prometheus "$PROMETHEUS_CHART_VERSION" -f "$WORK/exporters.yaml" | images)"
 check "kube-state-metrics runs the pinned tag and digest" has_image "$got" \
@@ -1781,7 +1860,7 @@ check "kube-state-metrics runs the pinned tag and digest" has_image "$got" \
 check "node-exporter runs the pinned tag and digest" has_image "$got" \
   "quay.io/prometheus/node-exporter:${NODE_EXPORTER_IMAGE_TAG}@${NODE_EXPORTER_IMAGE_DIGEST}"
 
-values_piece '^adminPassword: \${GRAFANA_ADMIN_PASSWORD}$' '^\${grafana_env_value_from}$' > "$WORK/grafana.yaml"
+values_piece '^adminPassword: ' '^\${grafana_env_value_from}$' > "$WORK/grafana.yaml"
 got="$(render grafana "$GRAFANA_CHART_VERSION" -f "$WORK/grafana.yaml" --set dashboards.default.x.gnetId=1 | images)"
 check "Grafana runs the pinned tag and digest" has_image "$got" "docker.io/grafana/grafana:${GRAFANA_IMAGE_TAG}@sha256:${GRAFANA_IMAGE_SHA}"
 check "its dashboard download runs the pinned curl" has_image "$got" "docker.io/curlimages/curl:${CURL_IMAGE_TAG}@sha256:${CURL_IMAGE_SHA}"
@@ -1790,7 +1869,7 @@ check "its dashboard download runs the pinned curl" has_image "$got" "docker.io/
 # download, on the same volume, and keeps exactly the files that the download writes.
 grafana_env_value_from='envValueFrom: {}' grafana_extra_datasources='' GRAFANA_STORAGE_CLASS=x GRAFANA_STORAGE_SIZE=1Gi
 NAMESPACE_OBSERVABILITY=observability
-values_piece '^adminPassword: \${GRAFANA_ADMIN_PASSWORD}$' '^EOF$' > "$WORK/grafana-full.yaml"
+values_piece '^adminPassword: ' '^EOF$' > "$WORK/grafana-full.yaml"
 out="$(prune_step "$WORK/grafana-full.yaml")"
 render grafana "$GRAFANA_CHART_VERSION" -f "$WORK/grafana-full.yaml" > "$WORK/grafana-out.yaml"
 gf() { yq -N -o=json 'select(.kind == "Deployment")' "$WORK/grafana-out.yaml" | jq -r ".spec.template.spec | $1"; }
@@ -1879,6 +1958,7 @@ EOF
 cat > "$APPLY_ROOT/bin/kubectl" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$APPLY_ROOT/kubectl.calls"
+if [[ -n "${APPLY_SAYS:-}" && "$1" == apply ]]; then printf "${APPLY_SAYS//FOLDER/${@: -1}}\n" >&2; exit "${APPLY_EXIT:-1}"; fi
 [[ "$1" == apply ]] && { cat "${@: -1}"/* >> "$APPLY_ROOT/applied"; while read -r d; do ls -ld "$d"; done < "$APPLY_ROOT/folders" > "$APPLY_ROOT/modes"; }
 exit 0
 EOF
@@ -1922,6 +2002,30 @@ check "a good run applies the committed value" \
 check "a good run used two private folders, and leaves neither" \
   bash -c '[[ "$(wc -l < "$1" | tr -d " ")" == 2 ]]' _ "$APPLY_ROOT/folders"
 check "a good run leaves no decrypted file" none_left
+
+# What kubectl says about a refused Secret can hold the Secret.
+says() { # <what> <text of the report>: kubectl refuses with $APPLY_SAYS -> exit 1, the report, no value
+  sops_apply fake
+  check "kubectl apply fails, $1: exit 1, says $2" bash -c '[[ "$1" == 1 ]] && grep -qF -e "$3" "$2" && ! grep -q "^Secrets applied" "$2"' _ "$APPLY_RC" "$APPLY_ROOT/out" "$2"
+  check "kubectl apply fails, $1: no value in the output" \
+    bash -c '! grep -qE "committed|Y29tbWl0dGVk" "$1"' _ "$APPLY_ROOT/out"
+  check "kubectl apply fails, $1: no decrypted file is left" none_left
+}
+export APPLY_SAYS
+APPLY_SAYS='Error from server (Forbidden): error when applying patch:\n{"stringData":{"key":"committed"}}\nto:\nResource: "/v1, Resource=secrets", GroupVersionKind: "/v1, Kind=Secret"\nName: "one", Namespace: "default"\nfor: "FOLDER/one.yaml": error when patching "FOLDER/one.yaml": quota'
+says "a refused patch" "Object(s):  default/one"
+says "a refused patch, the file" "File(s):    one.yaml"
+says "a refused patch, the kind" "not allowed (Forbidden)"
+APPLY_SAYS='The Secret "one" is invalid: data[key]: Invalid value: "committed": no'
+says "an invalid field" "Object(s):  Secret one"
+APPLY_SAYS='Error from server (BadRequest): error when creating "FOLDER/one.yaml": Secret in version "v1" cannot be handled as a Secret: illegal base64 data at input byte 4, error found in #10 byte of ...|"committed"|...'
+says "no base64" "a value under 'data' is not base64"
+APPLY_SAYS='error: something new about committed'
+says "a message that is not known" "Kind:       not recognised"
+APPLY_SAYS='Warning: something about committed' APPLY_EXIT=0 sops_apply fake
+check "kubectl apply succeeds with a message: exit 0, says that there was one, without its text" \
+  bash -c '[[ "$1" == 0 ]] && grep -q "message that is not shown" "$2" && ! grep -q committed "$2"' _ "$APPLY_RC" "$APPLY_ROOT/out"
+unset APPLY_SAYS
 
 echo
 if (( failures > 0 )); then echo "$failures check(s) failed"; exit 1; fi

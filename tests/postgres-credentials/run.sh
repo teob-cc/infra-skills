@@ -66,7 +66,7 @@ export KUBECONFIG=/dev/null PATH="$HERE/stubs:$PATH"
 unset PG_READONLY_ROLE PG_TENANT_CONNECTION_LIMIT PG_APP_CONNECTION_LIMIT PG_MIGRATION_CONNECTION_LIMIT \
       STUB_DB_OWNERS STUB_ROLES STUB_NEED STUB_OPEN_DBS STUB_PGHOST STUB_PGPORT STUB_NO_NS STUB_NO_POOLER_ROLE \
       STUB_OPENSSL_FAIL STUB_OPENSSL_SHORT APP_NAMESPACE STUB_INTENTS STUB_LEDGER STUB_VERIFIERS STUB_VERIFIERS_LATER STUB_CUT STUB_CUT_BEFORE STUB_OBJECTS STUB_NO_NS_CREATE STUB_APPLY_FAIL
-PW_RE='Pw0Stub[0-9]+AbCdEfGhIjKlMn\+/='
+PW_RE='Pw0Stub[0-9]+AbCdEfGhIjKlMn\+/'
 US=$'\x1f'
 
 RUN_SEQ=0   # each run gets its own password prefix (Pw0Stub<run>), so passwords never repeat across runs
@@ -620,9 +620,10 @@ STUB_NO_NS=1 STUB_NO_NS_CREATE=1 STUB_DB_OWNERS="$(dbrow evse scala_owner)" \
 # --- 6. openssl failures (P2-b) -----------------------------------------------------------
 echo "== 6. password generation failures"
 STUB_OPENSSL_FAIL=1 bad "openssl fails, default path" "Could not make a password" my-app
-STUB_OPENSSL_SHORT=1 bad "openssl prints a short password, default path" "Could not make a password" my-app
+STUB_OPENSSL_SHORT=8 bad "openssl prints a short password, default path" "Could not make a password" my-app
+STUB_OPENSSL_SHORT=31 bad "openssl's answer lacks the last character, default path" "Could not make a password" my-app
 STUB_OPENSSL_FAIL=1 STUB_DB_OWNERS="$(dbrow evse scala_owner)" bad "openssl fails, --database" "Could not make a password" x --database evse
-STUB_OPENSSL_SHORT=1 STUB_DB_OWNERS="$(dbrow evse scala_owner)" bad "openssl short, migration role" "Could not make a password" x --database evse --migration-role
+STUB_OPENSSL_SHORT=29 STUB_DB_OWNERS="$(dbrow evse scala_owner)" bad "openssl short, migration role" "Could not make a password" x --database evse --migration-role
 
 # --- 6a. a Secret that the API server refuses --------------------------------------------
 echo "== 6a. refused Secrets"

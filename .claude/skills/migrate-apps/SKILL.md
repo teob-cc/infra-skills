@@ -55,6 +55,7 @@ secrets:
   - {from: default, to: default, names: [shop-db, shop-api-keys, dashboard-db]}
 secretRewrites:
   - {namespace: default, secret: shop-db, key: POSTGRES_HOST, value: apps-postgres-rw.apps.svc.cluster.local}
+  # The value goes as it is written: with `value: |` the line break at the end belongs to it, `value: ""` is empty.
 volumes:                                 # non-Postgres state, copied at the freeze
   - {source: {namespace: default, pvc: data-shop-minio-0},
      target: {namespace: default, pvc: data-shop-minio-0, statefulset: shop-minio}}

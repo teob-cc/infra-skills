@@ -9,6 +9,9 @@
 #                           ("<id>") in $STUB_LOG.revoked; STUB_REVOKE=fail answers 500 every time,
 #                           STUB_REVOKE=flaky answers 500 to the first attempt only
 #   DELETE anything else    recorded in $STUB_LOG.writes
+# Hetzner API:
+#   POST .../v1/servers     records the request body (a file, @<path>) in $STUB_LOG.server and answers
+#                           with server 42; CASE=create-fails answers 422
 # Every other URL fails as if offline (exit 7). The arguments are logged to $STUB_LOG, so a test
 # can show that no key is ever on curl's command line.
 set -uo pipefail
@@ -45,6 +48,13 @@ case "$method $url" in
       out='{"message":"stub: internal error"}'; code=500
     else
       printf '%s\n' "${url##*/}" >> "${STUB_LOG}.revoked"
+    fi ;;
+  "POST https://api.hetzner.cloud/v1/servers")
+    cat "${body#@}" > "${STUB_LOG}.server"
+    if [[ "${CASE:-}" == create-fails ]]; then
+      out='{"error":{"code":"resource_unavailable","message":"stub: no such server now"}}'; code=422
+    else
+      out='{"server":{"id":42,"public_net":{"ipv4":{"ip":"192.0.2.60"}}},"action":{"id":7},"root_password":null}'; code=201
     fi ;;
   "DELETE "*)
     echo "DELETE $url" >> "${STUB_LOG}.writes" ;;

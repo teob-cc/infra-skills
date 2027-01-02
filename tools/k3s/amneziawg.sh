@@ -111,12 +111,23 @@ rand_between() { # inclusive
   echo $(( lo + n % (hi - lo + 1) ))
 }
 
+# curl inside the Nexus pod, logged in as admin. The login is a curl config on stdin, so the password
+# is in no argument here or in the pod; a body that holds a secret (one line) goes the same way, in
+# nexus_private_body. Runs with xtrace off (generate_secrets).
+nexus_curl() {
+  local body="${nexus_private_body:-}"
+  body="${body//\\/\\\\}"
+  body="${body//\"/\\\"}"
+  { provision::curl_user_cfg admin "$NEXUS_ADMIN_PASSWORD"; [[ -z "$body" ]] || printf 'data = "%s"\n' "$body"; } \
+    | kubectl -n "$NAMESPACE_NEXUS" exec -i "$NEXUS_POD" -- curl -K - "$@"
+}
+
 nexus_api() { # METHOD PATH [JSON]  -> prints the HTTP code; the body stays in /tmp/awg-nexus-body in the Nexus pod
   local method=$1 path=$2 data=${3:-}
-  local args=(-sS -o /tmp/awg-nexus-body -w '%{http_code}' -u "admin:${NEXUS_ADMIN_PASSWORD}" --max-time 20
+  local args=(-sS -o /tmp/awg-nexus-body -w '%{http_code}' --max-time 20
     -H 'Content-Type: application/json' -X "$method")
   [[ -n "$data" ]] && args+=(-d "$data")
-  kubectl -n "$NAMESPACE_NEXUS" exec "$NEXUS_POD" -- curl "${args[@]}" "http://localhost:8081/service/rest/v1${path}" 2>/dev/null || echo 000
+  nexus_curl "${args[@]}" "http://localhost:8081/service/rest/v1${path}" 2>/dev/null || echo 000
 }
 
 # Creates (or resets the password of) the read-only Nexus account; echoes nothing, sets NEXUS_READER_PASSWORD.
@@ -125,6 +136,7 @@ ensure_nexus_reader() {
   [[ -n "$NEXUS_POD" ]] || { err "No Nexus pod in namespace $NAMESPACE_NEXUS; run nexus.sh first"; return 1; }
   NEXUS_ADMIN_PASSWORD=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-admin-credentials -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
   [[ -n "$NEXUS_ADMIN_PASSWORD" ]] || { err "Secret nexus-admin-credentials not found in $NAMESPACE_NEXUS"; return 1; }
+  provision::random_without '+/=' NEXUS_READER_PASSWORD 30 32 || { err "No password for ${NEXUS_READER_USER}; nothing was changed in Nexus"; return 1; }
 
   local code role_json
   role_json=$(jq -cn --arg id "$NEXUS_READER_ROLE" \
@@ -139,30 +151,31 @@ ensure_nexus_reader() {
     info "✓ Nexus role ${NEXUS_READER_ROLE} created (read + browse)"
   fi
 
-  NEXUS_READER_PASSWORD=$(openssl rand -base64 30 | tr -d '\n/+=' | cut -c1-32)
   local exists
   code=$(nexus_api GET "/security/users?userId=${NEXUS_READER_USER}")
   [[ "$code" == "200" ]] || { err "Listing Nexus users failed (HTTP ${code})"; return 1; }
   exists=$(kubectl -n "$NAMESPACE_NEXUS" exec "$NEXUS_POD" -- cat /tmp/awg-nexus-body 2>/dev/null \
     | jq -r --arg u "$NEXUS_READER_USER" '[.[] | select(.userId == $u)] | length')
   if [[ "$exists" == "1" ]]; then
-    code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$NEXUS_POD" -- curl -sS -o /dev/null -w '%{http_code}' \
-      -u "admin:${NEXUS_ADMIN_PASSWORD}" --max-time 20 -H 'Content-Type: text/plain' -X PUT -d "$NEXUS_READER_PASSWORD" \
+    code=$(nexus_private_body="$NEXUS_READER_PASSWORD" nexus_curl -sS -o /dev/null -w '%{http_code}' \
+      --max-time 20 -H 'Content-Type: text/plain' -X PUT \
       "http://localhost:8081/service/rest/v1/security/users/${NEXUS_READER_USER}/change-password" 2>/dev/null || echo 000)
     [[ "$code" == "204" || "$code" == "200" ]] || { err "Resetting the password of ${NEXUS_READER_USER} failed (HTTP ${code})"; return 1; }
     info "✓ Nexus user ${NEXUS_READER_USER} existed; password reset"
   else
     local user_json
-    user_json=$(jq -cn --arg u "$NEXUS_READER_USER" --arg p "$NEXUS_READER_PASSWORD" --arg r "$NEXUS_READER_ROLE" \
-      '{userId: $u, firstName: "VPN", lastName: "Reader", emailAddress: "vpn-reader@local", password: $p, status: "active", roles: [$r]}')
-    code=$(nexus_api POST /security/users "$user_json")
+    user_json=$(printf '%s' "$NEXUS_READER_PASSWORD" | jq -Rsc --arg u "$NEXUS_READER_USER" --arg r "$NEXUS_READER_ROLE" \
+      '{userId: $u, firstName: "VPN", lastName: "Reader", emailAddress: "vpn-reader@local", password: ., status: "active", roles: [$r]}')
+    code=$(nexus_private_body="$user_json" nexus_api POST /security/users)
     [[ "$code" == "200" || "$code" == "201" ]] || { err "Creating Nexus user ${NEXUS_READER_USER} failed (HTTP ${code})"; return 1; }
     info "✓ Nexus user ${NEXUS_READER_USER} created with role ${NEXUS_READER_ROLE}"
   fi
   kubectl -n "$NAMESPACE_NEXUS" exec "$NEXUS_POD" -- rm -f /tmp/awg-nexus-body >/dev/null 2>&1 || true
 }
 
-generate_secrets() {
+# Without xtrace: it prints the keys and passwords.
+generate_secrets() { provision::without_xtrace _generate_secrets; }
+_generate_secrets() {
   log "Generating the gateway key, obfuscation parameters and the Nexus read-only account"
   provision::assert_plaintext_ignored "$PLAIN_FILE" || return 1
   ensure_nexus_reader
@@ -180,6 +193,8 @@ generate_secrets() {
   while (( h3 == h1 || h3 == h2 )); do h3=$(rand_between 5 2147483647); done
   while (( h4 == h1 || h4 == h2 || h4 == h3 )); do h4=$(rand_between 5 2147483647); done
 
+  local password_yaml
+  password_yaml=$(provision::yaml_value NEXUS_READER_PASSWORD) || { err "Could not write the password to ${PLAIN_FILE}"; return 1; }
   mkdir -p "$(dirname "$PLAIN_FILE")"
   ( umask 077
     cat > "$PLAIN_FILE" <<YAML
@@ -211,9 +226,9 @@ metadata:
   namespace: ${NAMESPACE_VPN}
 type: Opaque
 stringData:
-  username: ${NEXUS_READER_USER}
-  password: ${NEXUS_READER_PASSWORD}
-  basic: $(printf '%s:%s' "$NEXUS_READER_USER" "$NEXUS_READER_PASSWORD" | base64 | tr -d '\n')
+  username: "${NEXUS_READER_USER}"
+  password: ${password_yaml}
+  basic: "$(printf '%s:%s' "$NEXUS_READER_USER" "$NEXUS_READER_PASSWORD" | base64 | tr -d '\n')"
 YAML
   )
   "$REPO_ROOT/tools/sops/encrypt.sh" "$ENV_NAME" "$SECRET_FILE"
@@ -226,7 +241,7 @@ if [[ ! -f "$SOPS_FILE" ]]; then
   generate_secrets
 fi
 provision::use_default_age_key 2>/dev/null || true
-sops -d "$SOPS_FILE" | kubectl apply -f - >/dev/null
+provision::apply_sops_secrets "$SOPS_FILE" "Secrets awg-server and awg-nexus-reader" >/dev/null || exit 1
 info "✓ Secrets awg-server and awg-nexus-reader applied from secrets.sops/${SECRET_FILE}"
 
 # ============================================================================

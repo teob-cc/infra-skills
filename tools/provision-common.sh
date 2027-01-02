@@ -119,10 +119,11 @@ provision::default_age_key_file() {
 # (restoring a Secret from its SOPS copy, merging into one) could not decrypt on a Mac
 # whose key sits where this repo's README puts it. Runs when this file is sourced, so
 # every such script gets the same default; a caller's own SOPS_AGE_KEY_FILE or
-# SOPS_AGE_KEY is left alone.
+# SOPS_AGE_KEY is left alone. SOPS_AGE_KEY holds the private key itself: `:+set` keeps the
+# key out of a `bash -x` trace.
 provision::use_default_age_key() {
   local default="${HOME:-}/.config/sops/age/keys.txt"
-  if [[ -z "${SOPS_AGE_KEY_FILE:-}" && -z "${SOPS_AGE_KEY:-}" && -f "$default" ]]; then
+  if [[ -z "${SOPS_AGE_KEY_FILE:-}" && -z "${SOPS_AGE_KEY:+set}" && -f "$default" ]]; then
     export SOPS_AGE_KEY_FILE="$default"
   fi
 }
@@ -130,7 +131,8 @@ provision::use_default_age_key
 
 # Print age public recipients derived from a keys.txt (non-sensitive)
 # If multiple private keys are present, prints all corresponding recipients.
-provision::age_list_public_recipients() {
+provision::age_list_public_recipients() { provision::without_xtrace provision::_age_list_public_recipients "$@"; }
+provision::_age_list_public_recipients() {
   local keyfile="$1"
   if ! command -v age-keygen >/dev/null 2>&1; then
     echo "age-keygen not found"
@@ -309,8 +311,9 @@ provision::load_env() {
     ENV_NAME="$first_arg"
     # A node's tailnet tag and its host switches come from its own file only, never from the operator's shell.
     unset TAILSCALE_TAG UFW_ALLOW_MINECRAFT UFW_ALLOW_WG1 K3S_AUDIT_LOG
+    # Without a trace: the file can hold credentials (HARBOR_ADMIN_PASSWORD, for example).
     # shellcheck disable=SC1090
-    source "$env_file"
+    provision::without_xtrace source "$env_file"
     export ENV_NAME
     return 0
   fi
@@ -353,7 +356,7 @@ provision::load_scope() {
     return 1
   fi
   # shellcheck disable=SC1090
-  source "$file"
+  provision::without_xtrace source "$file"
   SCOPE_NAME="$scope"
   : "${NODES:=3}"
   : "${HCLOUD_LOCATION:=hel1}"
@@ -495,10 +498,15 @@ provision::validate_kubectl_context() {
   return 0
 }
 
+# Stdin without quotes and backslashes, and without blanks at the ends: what `xargs` makes of a
+# credential file. xargs itself starts /bin/echo with the text as an argument.
+provision::trim() { awk '{ gsub(/["\047\\]/, ""); $1 = $1; print }'; }
+
 # --- Cloudflare DNS Management ---
 # Read Cloudflare API token from secrets file
 # Sets CF_API_TOKEN global variable if successful
-provision::cloudflare_read_token() {
+provision::cloudflare_read_token() { provision::without_xtrace provision::_cloudflare_read_token; }
+provision::_cloudflare_read_token() {
   local envs_root
   envs_root=$(provision::envs_root)
   local cf_file="${envs_root}/shared/secrets.plain/cloudflare.yaml"
@@ -508,7 +516,7 @@ provision::cloudflare_read_token() {
   
   # Try multiple parsing strategies for YAML
   # 1. Look for 'cloudflare-api-token: <value>' or similar
-  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '"' | tr -d "'" | xargs)
+  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | provision::trim)
   
   # 2. If not found, try looking for any line with a token-like value (long alphanumeric string)
   if [[ -z "${CF_API_TOKEN:-}" || "${CF_API_TOKEN}" == "cloudflare-api-token" ]]; then
@@ -524,12 +532,13 @@ provision::cloudflare_read_token() {
 
 # Curl wrapper for Cloudflare API
 # Usage: provision::cloudflare_api METHOD PATH [curl-args...]
-provision::cloudflare_api() {
+provision::cloudflare_api() { provision::without_xtrace provision::_cloudflare_api "$@"; }
+provision::_cloudflare_api() {
   local method="$1" path="$2"; shift 2
   local url="https://api.cloudflare.com/client/v4${path}"
   local response
   response=$(curl -sS -X "$method" "$url" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" \
+    -K <(provision::curl_auth_cfg Bearer "$CF_API_TOKEN") \
     -H "Content-Type: application/json" \
     "$@")
   printf "%s" "$response"
@@ -1291,8 +1300,7 @@ provision::_dex_register_attempt() {
       client_secret="$stored_secret"
     else
       provision::info "Generating new Dex client secret for '${client_id}'"
-      client_secret=$(openssl rand -base64 32 | tr -d '\n') || client_secret=""
-      [[ ${#client_secret} -ge 40 ]] || { provision::error "Could not generate a client secret"; return 1; }
+      provision::random_base64 client_secret 32 || { provision::error "Could not generate a client secret"; return 1; }
     fi
   fi
 
@@ -2927,11 +2935,126 @@ provision::xtrace_restore() {
   if [[ "${PROVISION_XTRACE_WAS:-0}" == 1 ]]; then PROVISION_XTRACE_WAS=0; set -x; fi
   return 0
 }
+# Create or update an Opaque Secret whose value for KEY is in the variable VAR. The value goes to
+# kubectl on stdin, so it is in no argument and, with xtrace off, in no trace. The kubectl arguments
+# (other keys with --from-literal) must not be secrets. Prints what kubectl apply prints.
+# Usage: provision::apply_secret_value NAMESPACE NAME KEY VAR [kubectl create secret generic args...]
+# Returns 1 after an error for an empty value or a failed write.
+provision::apply_secret_value() { provision::without_xtrace provision::_apply_secret_value "$@"; }
+provision::_apply_secret_value() {
+  local _ns="$1" _name="$2" _key="$3" _var="$4" _doc
+  shift 4
+  [[ -n "${!_var:-}" ]] || { provision::error "Secret ${_ns}/${_name}: no value for ${_key}; not written"; return 1; }
+  _doc=$(printf '%s' "${!_var}" | kubectl -n "$_ns" create secret generic "$_name" "$@" \
+    --from-file="${_key}=/dev/stdin" --dry-run=client -o yaml) || {
+    provision::error "Could not prepare Secret ${_ns}/${_name}"
+    return 1
+  }
+  printf '%s\n' "$_doc" | kubectl apply -f - 2>/dev/null || {
+    provision::error "Could not write Secret ${_ns}/${_name} (kubectl's error is not shown, it can hold the values)"
+    return 1
+  }
+}
+
+# Applies an encrypted manifest of Secrets. sops's own error is shown; kubectl's is not, because a refused
+# update prints the Secret's patch. Prints what kubectl apply prints.
+# Usage: provision::apply_sops_secrets FILE "Secrets awg-server and awg-nexus-reader"
+provision::apply_sops_secrets() {
+  local _st
+  sops -d "$1" | kubectl apply -f - 2>/dev/null || {
+    _st=("${PIPESTATUS[@]}")
+    if [[ ${_st[0]} != 0 ]]; then
+      provision::error "Could not decrypt $1 (sops's error is above); $2 not applied"
+    else
+      provision::error "Could not apply $2 from $1 (kubectl's error is not shown, it can hold the values)"
+    fi
+    return 1
+  }
+}
+
+# Sets a GitHub secret to the value of a variable. The value goes to gh on stdin, not as --body, which
+# every user of this machine could read in the process list. Arguments after the variable go to gh.
+# Usage: provision::gh_secret_set NEXUS_PASSWORD NEXUS_PASSWORD --repo org/app --env prod
+provision::gh_secret_set() { provision::without_xtrace provision::_gh_secret_set "$@"; }
+provision::_gh_secret_set() {
+  local _name="$1" _var="$2"
+  shift 2
+  [[ -n "${!_var:-}" ]] || { provision::error "GitHub secret ${_name}: no value; not set"; return 1; }
+  case "${!_var}" in
+    *$'\n'|*$'\r') provision::warn "GitHub secret ${_name}: the value ends in a line break, which gh takes off: workflows get it without" ;;
+  esac
+  printf '%s' "${!_var}" | gh secret set "$_name" "$@"
+}
+
 # True when the named variable is non-empty, tested with xtrace off: `[[ -n "$TS_API_TOKEN" ]]`
 # under bash -x prints the key, inside a condition as anywhere else.
 # Usage: if provision::is_set TS_API_TOKEN; then ...
 provision::is_set() { provision::without_xtrace provision::_is_set "$1"; }
 provision::_is_set() { [[ -n "${!1:-}" ]]; }
+
+# The value of a variable as a double-quoted YAML (and JSON) string, for a credential in a manifest or a
+# values file: a blank, #, a quote, a backslash, or a value that looks like a number or true arrives
+# unchanged. Call it before the heredoc, where a failure is noticed:
+#   pw_yaml=$(provision::yaml_value app_password) || exit 1
+provision::yaml_value() { provision::without_xtrace provision::_yaml_value "$1"; }
+provision::_yaml_value() { printf '%s' "${!1}" | jq -Rs .; }
+
+# The value of a variable as one single-quoted word for sh, bash and zsh.
+provision::sh_value() { provision::without_xtrace provision::_sh_value "$1"; }
+provision::_sh_value() {
+  local _value="${!1}" _quote="'\\''"
+  printf "'%s'\n" "${_value//\'/$_quote}"
+}
+
+# Put BYTES random bytes in the variable VAR: random_base64 in base64 on one line, random_hex in hex.
+# Returns 1, and leaves VAR alone, when openssl fails or its answer is empty or cut off: call it before
+# anything is changed; for a value without some characters, or of a length, there is random_without below.
+# On a machine without openssl, random_base64 reads /dev/urandom; random_hex returns 1.
+# Usage: provision::random_base64 app_password 24 || exit 1
+provision::random_base64() { provision::without_xtrace provision::_random_base64 "$@"; }
+provision::_random_base64() {
+  local _rand _from="openssl rand" _chars=$(( ($2 * 4 + 2) / 3 )) _pad=""   # a "=" for each byte that the last three lack
+  case $(( $2 % 3 )) in 1) _pad="==" ;; 2) _pad="=" ;; esac
+  if command -v openssl >/dev/null 2>&1; then
+    _rand=$(openssl rand -base64 "$2" 2>/dev/null) || _rand=""
+  else
+    _from="/dev/urandom (there is no openssl)"
+    _rand=$(head -c "$2" /dev/urandom 2>/dev/null | base64) || _rand=""
+  fi
+  _rand=${_rand//[$'\r\n']/}
+  if [[ "${_rand:_chars}" != "$_pad" || ${#_rand} -ne $(( _chars + ${#_pad} )) || "${_rand:0:_chars}" == *[!A-Za-z0-9+/]* ]]; then
+    provision::error "${_from} gave no usable random value (empty, cut off or failed)"
+    return 1
+  fi
+  printf -v "$1" '%s' "$_rand"
+}
+# The same without some characters, cut to LENGTH (`30+`: 30 or more, not cut). How many of them a random value has
+# is chance: when too little is left it takes another one, and after five it returns 1 and leaves VAR alone.
+# Usage: provision::random_without '+/=' app_password 36 40 || exit 1     (36 bytes, 40 characters)
+provision::random_without() { provision::without_xtrace provision::_random_without "$@"; }
+provision::_random_without() {
+  local _value _try
+  for _try in 1 2 3 4 5; do
+    provision::_random_base64 _value "$3" || return 1
+    _value=${_value//["$1"]/}
+    [[ ${#_value} -ge ${4%+} ]] || continue
+    [[ $4 == *+ ]] || _value=${_value:0:$4}
+    printf -v "$2" '%s' "$_value"
+    return 0
+  done
+  provision::error "no random value of ${4%+} characters after ${_try} tries"
+  return 1
+}
+provision::random_hex() { provision::without_xtrace provision::_random_hex "$@"; }
+provision::_random_hex() {
+  local _rand
+  _rand=$(openssl rand -hex "$2" 2>/dev/null) || _rand=""
+  if [[ ${#_rand} -ne $(( $2 * 2 )) || "$_rand" == *[!0-9a-f]* ]]; then
+    provision::error "openssl rand gave no usable random value (empty, cut off or failed)"
+    return 1
+  fi
+  printf -v "$1" '%s' "$_rand"
+}
 
 # The id of a Tailscale auth or API key (tskey-<kind>-<id>-<secret>), the handle the API takes to
 # read or revoke it. Prints nothing and returns 1 for anything else. The id is not a secret.
@@ -2979,6 +3102,31 @@ provision::tailscale_key_response_summary() {
       {id, expires, tags: .capabilities.devices.create.tags, message} | with_entries(select(.value != null))
     else empty end' <<<"${1:-}" 2>/dev/null) || s=""
   printf '%s\n' "${s:-(no JSON object, ${#1} bytes)}"
+}
+
+# An API's answer, read from stdin, without the credentials in it: compact JSON in which the value of every
+# password, secret, token, key and user_data field is "(not shown)" (null stays null, and an object keeps its
+# fields: Robot has {"key": {"name": ...}}). An answer that is not one JSON object or array (an error page, or one
+# that was cut off) cannot be searched for credentials: only its size is printed. An empty answer stays empty.
+# Usage: body=$(printf '%s' "$body" | provision::redacted_answer)
+provision::redacted_answer() { provision::without_xtrace provision::_redacted_answer; }
+provision::_redacted_answer() {
+  local _text _out
+  _text=$(cat)
+  [[ -n "$_text" ]] || return 0
+  _out=$(printf '%s' "$_text" | jq -cs '
+    def redact:
+      if type == "object" then
+        with_entries(
+          if .value == null then .
+          elif (.key | ascii_downcase | IN("password", "root_password", "secret", "token", "user_data", "authkey")) then .value = "(not shown)"
+          elif (.key | ascii_downcase) == "key" and (.value | type) == "string" then .value = "(not shown)"
+          else .value |= redact end)
+      elif type == "array" then map(redact)
+      else . end;
+    if length == 1 and (.[0] | type == "object" or type == "array") then .[0] | redact else error("no") end' 2>/dev/null) \
+    || _out="(no readable JSON, ${#_text} bytes, not shown)"
+  printf '%s\n' "$_out"
 }
 
 # --- Host defaults -------------------------------------------------------------------------------

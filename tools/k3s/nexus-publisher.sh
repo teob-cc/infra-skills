@@ -88,8 +88,8 @@ nx() {
 }
 body() { printf '%s' "${1%$'\n'*}"; }
 code() { printf '%s' "${1##*$'\n'}"; }
-# write METHOD PATH BODY WHAT: a change; printed instead in a dry run. The body is printed only when it holds
-# no password (the user create and the password change pass "-").
+# write METHOD PATH BODY WHAT [secret [CONTENT-TYPE]]: a change; printed instead in a dry run. `secret`: the body
+# holds the password, so neither it nor Nexus's answer, which can repeat it, is printed.
 write() {
   local method=$1 path=$2 data=$3 what=$4 out shown=$3
   [[ "${5:-}" == secret ]] && shown='<password>'
@@ -100,7 +100,12 @@ write() {
   out=$(nx "$method" "$path" "$data" "${6:-application/json}")
   case "$(code "$out")" in
     200|201|204) info "✓ $what" ;;
-    *) err "$what: HTTP $(code "$out") $(body "$out" | head -c 300)"; exit 1 ;;
+    *) if [[ "${5:-}" == secret ]]; then
+         err "$what: HTTP $(code "$out") (000 = no answer; what Nexus says is not shown, it can repeat the password)"
+         [[ "$new_password" != true ]] ||
+           err "  The new password is in no file. If Nexus took it all the same, run again with --rotate-password"
+       else err "$what: HTTP $(code "$out") $(body "$out" | provision::redacted_answer | head -c 300)"; fi
+       exit 1 ;;
   esac
 }
 
@@ -125,6 +130,23 @@ for r in "${REPOS[@]}"; do
   GRANTS+=("${r}:$(jq -r .format <<<"$row")")
 done
 (( ${#GRANTS[@]} > 0 )) || { err "no repository to grant"; exit 1; }
+
+# --- password: the working copy in secrets.plain unless --rotate-password; before anything is changed ---
+SECRETS_DIR="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
+SECRET_FILE="${SECRETS_DIR}/nexus-publisher-${USER_ID}.secret.yaml"
+PASSWORD=""
+if [[ "$ROTATE" != true && -f "$SECRET_FILE" ]]; then
+  # The dot keeps the line breaks at the end, which $(...) drops: one is yq's own.
+  PASSWORD=$(yq -r 'select(di == 0) | .stringData.password // ""' "$SECRET_FILE" 2>/dev/null && echo .) || {
+    err "cannot read the password in ${SECRET_FILE} (not valid YAML?)"; exit 1; }
+  PASSWORD=${PASSWORD%.}; PASSWORD=${PASSWORD%$'\n'}
+  [[ "$PASSWORD" != *[$'\r\n']* ]] || { err "the password in ${SECRET_FILE} has a line break; take it out, or pass --rotate-password"; exit 1; }
+fi
+new_password=false
+if [[ -z "$PASSWORD" ]]; then
+  provision::random_without '+/=' PASSWORD 30 30+ || exit 1
+  new_password=true
+fi
 
 # --- content selector ---
 EXPR=$(printf '%s\n' "${PATHS[@]}" | jq -Rrs 'split("\n") | map(select(length > 0) | "path =^ \"/\(.)/\"") | join(" or ")')
@@ -171,22 +193,14 @@ case "$(code "$out")" in
   *) err "role ${USER_ID}: HTTP $(code "$out")"; exit 1 ;;
 esac
 
-# --- password: the working copy in secrets.plain unless --rotate-password ---
-SECRETS_DIR="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
-SECRET_FILE="${SECRETS_DIR}/nexus-publisher-${USER_ID}.secret.yaml"
-PASSWORD=""
-if [[ "$ROTATE" != true && -f "$SECRET_FILE" ]]; then
-  PASSWORD=$(yq -r '.stringData.password // ""' "$SECRET_FILE" 2>/dev/null | head -1)
-fi
-new_password=false
-if [[ -z "$PASSWORD" ]]; then PASSWORD=$(openssl rand -base64 30 | tr -d '\n/+='); new_password=true; fi
-
+# --- user ---
 out=$(nx GET "/v1/security/users?userId=${USER_ID}")
 [[ "$(code "$out")" == 200 ]] || { err "users: HTTP $(code "$out")"; exit 1; }
 existing=$(body "$out" | jq -c --arg u "$USER_ID" '[.[] | select(.userId == $u)][0] // empty')
 if [[ -z "$existing" ]]; then
-  ub=$(jq -nc --arg u "$USER_ID" --arg p "$PASSWORD" \
-    '{userId: $u, firstName: $u, lastName: "publisher", emailAddress: "\($u)@nexus.invalid", password: $p,
+  # The password goes to jq on stdin, not as an argument.
+  ub=$(printf '%s' "$PASSWORD" | jq -Rsc --arg u "$USER_ID" \
+    '{userId: $u, firstName: $u, lastName: "publisher", emailAddress: "\($u)@nexus.invalid", password: .,
       status: "active", roles: [$u]}')
   write POST /v1/security/users "$ub" "user ${USER_ID} (role ${USER_ID} only)" secret
 else
@@ -210,6 +224,7 @@ fi
 if [[ "$DRY_RUN" == true ]]; then
   log "(dry run) write ${SECRET_FILE}"
 else
+  password_yaml=$(provision::yaml_value PASSWORD) || { err "could not write the password to ${SECRET_FILE}"; exit 1; }
   mkdir -p "$SECRETS_DIR"
   ( umask 077
     cat >"$SECRET_FILE" <<YAML
@@ -222,11 +237,27 @@ type: Opaque
 stringData:
   # Nexus user ${USER_ID}: publishes to $(printf '%s ' "${GRANTS[@]%%:*}")under ${EXPR} (tools/k3s/nexus-publisher.sh)
   registry: ${NEXUS_API_HOST}
-  username: ${USER_ID}
-  password: ${PASSWORD}
+  username: "${USER_ID}"
+  password: ${password_yaml}
 YAML
-  )
+  ) || { err "could not write ${SECRET_FILE}: run again with --rotate-password when that is repaired"; exit 1; }
   info "✓ ${SECRET_FILE} (encrypt: tools/sops/encrypt.sh ${ENV_NAME} $(basename "$SECRET_FILE"))"
+fi
+
+# --- check: Nexus takes the login, and refuses it outside its paths; before GitHub gets the password ---
+if [[ "$DRY_RUN" != true ]]; then
+  first=${GRANTS[0]%%:*}
+  probe="org/example/nexus-publisher-probe/0/nexus-publisher-probe-0.pom"
+  c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X PUT --data-binary @- \
+    -K <(provision::curl_user_cfg "$USER_ID" "$PASSWORD") "https://${NEXUS_API_HOST}/repository/${first}/${probe}" \
+    < <(printf '<project/>') || echo 000)
+  unsent=""
+  (( ${#GH_REPOS[@]} == 0 )) || unsent=". GitHub was not changed; re-run when this is repaired"
+  case "$c" in
+    403) info "✓ refused outside its paths (PUT ${first}/${probe}: 403)" ;;
+    401) err "Nexus does not accept the user with this password (401): correct it in ${SECRET_FILE}, or pass --rotate-password${unsent}"; exit 1 ;;
+    *) err "a PUT outside the paths returned HTTP ${c}, expected 403: check the selector, and delete ${first}/${probe} if it landed${unsent}"; exit 1 ;;
+  esac
 fi
 
 # --- GitHub environments ---
@@ -241,18 +272,4 @@ for r in ${GH_REPOS[@]+"${GH_REPOS[@]}"}; do
   gh variable set NEXUS_REGISTRY --env "$GH_ENV" -R "$r" --body "$NEXUS_API_HOST" >/dev/null
   info "✓ ${r}: environment ${GH_ENV} has NEXUS_USERNAME, NEXUS_PASSWORD, NEXUS_REGISTRY"
 done
-
-# --- check: the user can read, and is refused outside its paths ---
-if [[ "$DRY_RUN" != true ]]; then
-  first=${GRANTS[0]%%:*}
-  probe="org/example/nexus-publisher-probe/0/nexus-publisher-probe-0.pom"
-  c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X PUT --data-binary @- \
-    -K <(provision::curl_user_cfg "$USER_ID" "$PASSWORD") "https://${NEXUS_API_HOST}/repository/${first}/${probe}" \
-    < <(printf '<project/>') || echo 000)
-  case "$c" in
-    403) info "✓ refused outside its paths (PUT ${first}/${probe}: 403)" ;;
-    401) err "the new user is not accepted (401): check the user and its password"; exit 1 ;;
-    *) err "a PUT outside the paths returned HTTP ${c}, expected 403: check the selector, and delete ${first}/${probe} if it landed"; exit 1 ;;
-  esac
-fi
 log "done"

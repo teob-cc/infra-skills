@@ -190,7 +190,7 @@ resolve_admin_password() {
     exit 1
   fi
   info "HARBOR_ADMIN_PASSWORD not set - generating random password..."
-  HARBOR_ADMIN_PASSWORD=$(openssl rand -base64 32 | tr -d '\n')
+  provision::random_base64 HARBOR_ADMIN_PASSWORD 32 || exit 1
   info "Generated Harbor admin password (length: ${#HARBOR_ADMIN_PASSWORD})"
   info "This password will be stored in Harbor's secret and can be retrieved with:"
   info "  kubectl -n harbor get secret harbor-core -o jsonpath='{.data.HARBOR_ADMIN_PASSWORD}' | base64 -d"
@@ -505,10 +505,10 @@ EOF
     -H "Content-Type: application/json" \
     -X POST \
     -d "${registry_payload}" \
-    "${api_url}/registries" 2>&1 || echo -e "\n000")
+    "${api_url}/registries" || echo -e "\n000")
   
   registry_http_code=$(echo "$registry_response" | tail -n 1)
-  registry_body=$(echo "$registry_response" | sed '$d')
+  registry_body=$(echo "$registry_response" | sed '$d' | provision::redacted_answer)
   
   registry_id=""
   if [[ "$registry_http_code" == "201" ]]; then
@@ -561,10 +561,10 @@ EOF
       -H "Content-Type: application/json" \
       -X POST \
       -d "${proxy_payload}" \
-      "${api_url}/projects" 2>&1 || echo -e "\n000")
+      "${api_url}/projects" || echo -e "\n000")
     
     proxy_http_code=$(echo "$proxy_response" | tail -n 1)
-    proxy_body=$(echo "$proxy_response" | sed '$d')
+    proxy_body=$(echo "$proxy_response" | sed '$d' | provision::redacted_answer)
     
     if [[ "$proxy_http_code" == "201" ]]; then
       info "✓ Docker Hub proxy cache project created (registry_id: ${registry_id})"
@@ -596,9 +596,9 @@ EOF
           -H "Content-Type: application/json" \
           -X PUT \
           -d "${patch_payload}" \
-          "${api_url}/projects/${project_id}" 2>&1 || echo -e "\n000")
+          "${api_url}/projects/${project_id}" || echo -e "\n000")
         patch_http_code=$(echo "$patch_response" | tail -n 1)
-        patch_body=$(echo "$patch_response" | sed '$d')
+        patch_body=$(echo "$patch_response" | sed '$d' | provision::redacted_answer)
 
         if [[ "$patch_http_code" == "200" || "$patch_http_code" == "204" ]]; then
           info "  ✓ Updated dockerhub-proxy project to use registry_id ${registry_id}"
@@ -652,7 +652,7 @@ EOF
     -H "Content-Type: application/json" \
     -X POST \
     -d "${robot_payload}" \
-    "${api_url}/robots" 2>&1 || echo -e "\n000")
+    "${api_url}/robots" || echo -e "\n000")
   
   robot_http_code=$(echo "$robot_response" | tail -n 1)
   robot_body=$(echo "$robot_response" | sed '$d')
@@ -688,7 +688,8 @@ EOF
     fi
   else
     err "Failed to create robot account (HTTP ${robot_http_code})"
-    err "Response: ${robot_body}"
+    # An answer that broke off can hold the secret of the new robot account.
+    err "Response: $(printf '%s' "$robot_body" | provision::redacted_answer)"
   fi
 }
 
@@ -739,12 +740,12 @@ EOF
     local rt_response rt_code
     rt_response=$(admin_curl "$admin_password" "${curl_args[@]}" --max-time 15 -w "\n%{http_code}" \
       -H "Content-Type: application/json" \
-      -X POST -d "${retention_payload}" "${api_url}/retentions" 2>&1 || echo -e "\n000")
+      -X POST -d "${retention_payload}" "${api_url}/retentions" || echo -e "\n000")
     rt_code=$(echo "$rt_response" | tail -n 1)
     if [[ "$rt_code" == "201" ]]; then
       info "  ✓ Created tag-retention policy on 'library' (keep last ${keep_last}, runs weekly Sun 01:05 UTC)"
     else
-      warn "  Failed to create retention policy (HTTP ${rt_code}): $(echo "$rt_response" | sed '$d')"
+      warn "  Failed to create retention policy (HTTP ${rt_code}): $(echo "$rt_response" | sed '$d' | provision::redacted_answer)"
     fi
   fi
 
@@ -753,18 +754,18 @@ EOF
   gc_payload='{"schedule":{"type":"Weekly","cron":"0 0 3 * * 0"},"parameters":{"delete_untagged":true,"dry_run":false,"workers":2}}'
   gc_response=$(admin_curl "$admin_password" "${curl_args[@]}" --max-time 15 -w "\n%{http_code}" \
     -H "Content-Type: application/json" \
-    -X POST -d "${gc_payload}" "${api_url}/system/gc/schedule" 2>&1 || echo -e "\n000")
+    -X POST -d "${gc_payload}" "${api_url}/system/gc/schedule" || echo -e "\n000")
   gc_code=$(echo "$gc_response" | tail -n 1)
   if [[ "$gc_code" == "409" || "$gc_code" == "400" ]]; then
     gc_response=$(admin_curl "$admin_password" "${curl_args[@]}" --max-time 15 -w "\n%{http_code}" \
       -H "Content-Type: application/json" \
-      -X PUT -d "${gc_payload}" "${api_url}/system/gc/schedule" 2>&1 || echo -e "\n000")
+      -X PUT -d "${gc_payload}" "${api_url}/system/gc/schedule" || echo -e "\n000")
     gc_code=$(echo "$gc_response" | tail -n 1)
   fi
   if [[ "$gc_code" == "200" || "$gc_code" == "201" ]]; then
     info "  ✓ Garbage collection scheduled weekly (Sun 03:00 UTC, delete_untagged)"
   else
-    warn "  Failed to set GC schedule (HTTP ${gc_code}): $(echo "$gc_response" | sed '$d')"
+    warn "  Failed to set GC schedule (HTTP ${gc_code}): $(echo "$gc_response" | sed '$d' | provision::redacted_answer)"
   fi
 }
 
@@ -970,6 +971,11 @@ store_node_pull_secret() {
   local plain="${ENVS_ROOT}/${ENV_NAME}/secrets.plain/${file}"
   local sops_file="${ENVS_ROOT}/${ENV_NAME}/secrets.sops/${file}"
   provision::assert_plaintext_ignored "$plain" || return 1
+  local user_yaml pass_yaml
+  user_yaml=$(provision::yaml_value user) && pass_yaml=$(provision::yaml_value pass) || {
+    err "Could not write the robot's credential to ${plain#"${ENVS_ROOT}/"}"
+    return 1
+  }
   ( umask 077
     mkdir -p "$(dirname "$plain")"
     cat > "$plain" <<YAML
@@ -983,8 +989,8 @@ metadata:
   namespace: ${NAMESPACE_HARBOR}
 type: kubernetes.io/basic-auth
 stringData:
-  username: "${user}"
-  password: "${pass}"
+  username: ${user_yaml}
+  password: ${pass_yaml}
 YAML
   )
   local answer rc=0
@@ -1124,7 +1130,7 @@ ensure_node_registry_auth() {
       desired=$(H="$HARBOR_HOST" U="$NODE_PULL_USER" P="$NODE_PULL_PASS" \
         yq eval -n '.configs[strenv(H)].auth = {"username": strenv(U), "password": strenv(P)}')
     fi
-    printf '%s\n' "$desired" | node_ssh "$sudo sh -c 'umask 077; mkdir -p /etc/rancher/k3s && cat > $f.tmp && mv $f.tmp $f'" \
+    printf '%s\n' "$desired" | node_ssh "$sudo sh -c 'umask 077; mkdir -p /etc/rancher/k3s && t=\$(mktemp $f.XXXXXX) && { cat > \$t && mv \$t $f || { rm -f \$t; exit 1; }; }'" \
       || { err "Could not write ${f} on ${target}"; return 1; }
     info "✓ Wrote the ${HARBOR_HOST} credential to ${f} on ${NODE_SSH_HOST}"
     restart=true

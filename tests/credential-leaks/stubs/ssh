@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Stand-in for ssh: arguments to STUB_LOG, the last script or value on stdin to STUB_STATE/ssh.stdin.
+# A `tailscale up` runs here, with a sudo that writes its arguments to STUB_STATE/sudo, one per line.
+# For join-worker.sh it is the K3s server (its tokens: STUB_NODE_TOKEN, STUB_AGENT_TOKEN, STUB_BOOT_TOKEN; its
+# registries.yaml: STUB_REGISTRIES) and the worker: STUB_STATE/agent.env is the agent's env file, which the real
+# grep and sed read and change, and STUB_STATE/registries.yaml its registries.yaml. STUB_SSH_REFUSES: a command
+# like this pattern fails.
+printf 'ssh %s\n' "$*" >>"${STUB_LOG:?}"
+PATH=$REAL_PATH
+# shellcheck disable=SC2053
+[[ -z ${STUB_SSH_REFUSES:-} || "$*" != $STUB_SSH_REFUSES ]] || exit 255
+on_worker() { # on_worker <command>: its sudo logs the arguments, as the process list there shows them
+  sh -c 'sudo() { printf "on the worker: %s\n" "$*" >>"$STUB_LOG"
+      case "$1 $2" in
+        "systemctl "*) ;;
+        "sed -i") shift 2; for f; do :; done; sed "$@" >"$f.new" && mv "$f.new" "$f" ;;
+        *) "$@" ;;
+      esac; }; '"${1//\/etc\/systemd\/system\/k3s-agent.service.env/\"\$STUB_STATE/agent.env\"}"
+}
+case "$*" in
+  *"sudo cat /etc/rancher/k3s/k3s.yaml") [[ -z ${STUB_SSH_FAILS:-} ]] || exit 255; printf '%s' "$STUB_KUBECONFIG" ;;
+  *"sudo cat /var/lib/rancher/k3s/server/node-token") [[ -z ${STUB_SSH_FAILS:-} ]] || exit 255; printf '%s\n' "$STUB_NODE_TOKEN" ;;
+  *"tailscale up"*) sh -c 'sudo() { printf "%s\n" "$@" >"$STUB_STATE/sudo"; }; '"${!#}" ;;
+  *"if sudo test -f "*agent-token*) echo "${STUB_TOKEN_STATE:-shared}" ;;
+  *"sudo cat /var/lib/rancher/k3s/server/agent-token") printf '%s\n' "$STUB_AGENT_TOKEN" ;;
+  *"k3s token create"*) printf '%s\n' "$STUB_BOOT_TOKEN" ;;
+  *"k3s-agent.service.env"*) on_worker "${!#}"; exit ;;
+  *"test -x /usr/local/bin/k3s"*) [[ -f $STUB_STATE/agent.env ]]; exit ;;
+  *"registries.yaml"*sha256sum*) cat "$STUB_STATE/registries.yaml" 2>/dev/null | shasum -a 256 ;;
+  *"cat > /etc/rancher/k3s/registries.yaml"*) cat >"$STUB_STATE/registries.yaml" ;;
+  *"sudo cat /etc/rancher/k3s/registries.yaml"*) printf '%s' "${STUB_REGISTRIES:-}" ;;
+  *"sudo tee "*) cat >/dev/null ;;
+  *"bash -s"*) cat >>"$STUB_STATE/ssh.stdin" ;;
+  *".runner && echo yes"*) echo no ;;
+  *"tailscale ip"*) echo 100.64.0.1 ;;
+esac
+exit 0

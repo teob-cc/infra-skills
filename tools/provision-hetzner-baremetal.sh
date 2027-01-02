@@ -124,12 +124,19 @@ fi
 
 # The tailnet tag and the host switches come from this file only, never from the operator's shell.
 unset TAILSCALE_TAG UFW_ALLOW_MINECRAFT UFW_ALLOW_WG1 K3S_AUDIT_LOG PUBLIC_INTERFACES
+provision::xtrace_off  # the file can hold credentials
 # shellcheck disable=SC1090
 source "${ENV_FILE}"
+provision::xtrace_restore
 
 # Allow VLAN_IP without CIDR by defaulting to /24
 if [[ "${VLAN_IP:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   VLAN_IP="${VLAN_IP}/24"
+fi
+
+# Without jq no answer of Robot, Hetzner or Tailscale can be read, or shown without the credentials in it.
+if ! command -v jq >/dev/null 2>&1; then
+  echo -e "${RED}Missing: jq${NC}"; exit 1
 fi
 
 REQUIRED=(HOSTNAME EXTERNAL_IP VLAN_IP)
@@ -222,7 +229,8 @@ fi
 # Read Robot API credentials from secrets file. Supports formats:
 #  - single line: user:password
 #  - two lines: first line user, second line password
-function robot::read_credentials(){
+function robot::read_credentials(){ provision::without_xtrace robot::read_credentials__impl; }
+function robot::read_credentials__impl(){
   local file="${ENV_ROOT}/shared/secrets.plain/hetzner-webservice-user.txt"
   if [[ ! -f "$file" ]]; then
     err "Hetzner Robot API credentials file not found: $file"
@@ -244,18 +252,21 @@ function robot::read_credentials(){
   fi
 }
 
-# Curl wrapper for Robot API
-function robot::api(){
+# Curl wrapper for Robot API. The answer about a rescue system holds its root password, which nothing
+# here uses: it is left out of the body, so that no caller, message or trace has it. Of an answer that is
+# not JSON the caller gets only the size (provision::redacted_answer).
+function robot::api(){ provision::without_xtrace robot::api__impl "$@"; }
+function robot::api__impl(){
   local method="$1" path="$2"; shift 2
   local url="https://robot-ws.your-server.de${path}"
   dbg "ROBOT ${method} ${url} $*"
   local response http body
   # Capture body and HTTP status without --fail so we can log errors too
-  response=$(curl -sS -u "${ROBOT_USER}:${ROBOT_PASS}" -X "$method" \
+  response=$(curl -sS -K <(provision::curl_user_cfg "$ROBOT_USER" "$ROBOT_PASS") -X "$method" \
     -H 'Accept: application/json' \
     "$url" "$@" -w "\n%{http_code}")
   http=$(printf "%s" "$response" | tail -n1)
-  body=$(printf "%s\n" "$response" | sed '$d')
+  body=$(printf "%s\n" "$response" | sed '$d' | provision::redacted_answer)
   # Export last HTTP status/body for callers to inspect on error
   ROBOT_LAST_HTTP="$http"
   ROBOT_LAST_BODY="$body"
@@ -431,7 +442,7 @@ function tailscale::read_api_token__impl(){
     return 1
   fi
   dbg "Reading Tailscale API token from: $ts_file"
-  TS_API_TOKEN=$(tr -d '\n\r' < "$ts_file" | xargs)
+  TS_API_TOKEN=$(tr -d '\n\r' < "$ts_file" | provision::trim)
   if [[ -z "${TS_API_TOKEN:-}" ]]; then
     err "Failed to read Tailscale API token from $ts_file"
     return 1
@@ -509,37 +520,37 @@ function tailscale::api__impl(){
   # The API key goes in a curl config on a file descriptor, never on the command line (ps).
   response=$(curl -sS -K <(printf 'user = "%s:"\n' "$TS_API_TOKEN") -X "$method" \
     -H 'Content-Type: application/json' \
-    "$url" "$@" -w "\n%{http_code}" 2>&1)
+    "$url" "$@" -w "\n%{http_code}")
   curl_rc=$?
   
   if [[ $curl_rc -ne 0 ]]; then
+    # curl has printed its own message. What it had received by then can hold a key: not shown.
     err "TAILSCALE curl failed with exit code $curl_rc"
-    err "TAILSCALE curl output: $response"
     TS_LAST_HTTP="000"
-    TS_LAST_BODY="curl error: $response"
+    TS_LAST_BODY="(curl failed with exit code $curl_rc)"
     return 22
   fi
   
   http=$(printf "%s" "$response" | tail -n1)
   body=$(printf "%s\n" "$response" | sed '$d')
   TS_LAST_HTTP="$http"
-  TS_LAST_BODY="$body"
+  TS_LAST_BODY=$(printf '%s' "$body" | provision::redacted_answer)
   
   dbg "TAILSCALE status=${http}"
   dbg "TAILSCALE response body length: ${#body}"
   dbg "TAILSCALE response total length: ${#response}"
   
-  if [[ ${#body} -lt 500 ]]; then
-    dbg "TAILSCALE response body: ${body}"
+  if [[ ${#TS_LAST_BODY} -lt 500 ]]; then
+    dbg "TAILSCALE response body: ${TS_LAST_BODY}"
   else
-    dbg "TAILSCALE response body (truncated): ${body:0:500}..."
+    dbg "TAILSCALE response body (truncated): ${TS_LAST_BODY:0:500}..."
   fi
   
   if [[ "$http" =~ ^2[0-9][0-9]$ ]]; then
     printf "%s" "$body"
     return 0
   else
-    dbg "TAILSCALE API error: HTTP ${http}, body: ${body}"
+    dbg "TAILSCALE API error: HTTP ${http}, body: ${TS_LAST_BODY}"
     return 22
   fi
 }
@@ -588,13 +599,13 @@ function tailscale::create_authkey__impl(){
   out=$(curl -sS -K <(printf 'user = "%s:"\n' "$TS_API_TOKEN") -X POST \
     -H 'Content-Type: application/json' \
     "https://api.tailscale.com/api/v2/tailnet/${tailnet}/keys" \
-    -d "${json_data}" -w "\n%{http_code}" 2>&1)
+    -d "${json_data}" -w "\n%{http_code}")
   rc=$?
   set -e
   
   if [[ $rc -ne 0 ]]; then
+    # curl has printed its own message. What it had received by then can be the new auth key: not shown.
     err "Tailscale API curl failed with exit code $rc"
-    err "Response: $out"
     return 1
   fi
   
@@ -739,7 +750,8 @@ JSON
 }
 
 # Read Cloudflare API token from secrets file
-function cloudflare::read_token(){
+function cloudflare::read_token(){ provision::without_xtrace cloudflare::read_token__impl; }
+function cloudflare::read_token__impl(){
   local cf_file="${ENV_ROOT}/shared/secrets.plain/cloudflare.yaml"
   if [[ ! -f "$cf_file" ]]; then
     return 1
@@ -748,7 +760,7 @@ function cloudflare::read_token(){
   
   # Try multiple parsing strategies for YAML
   # 1. Look for 'cloudflare-api-token: <value>' or similar
-  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '"' | tr -d "'" | xargs)
+  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | provision::trim)
   
   # 2. If not found, try looking for any line with a token-like value (long alphanumeric string)
   if [[ -z "${CF_API_TOKEN:-}" || "${CF_API_TOKEN}" == "cloudflare-api-token" ]]; then
@@ -759,10 +771,6 @@ function cloudflare::read_token(){
   
   if [[ -z "${CF_API_TOKEN:-}" || "${CF_API_TOKEN}" == "cloudflare-api-token" ]]; then
     err "Failed to parse Cloudflare API token from $cf_file"
-    if $DEBUG; then
-      info "File content:"
-      cat "$cf_file"
-    fi
     return 1
   fi
   
@@ -770,7 +778,8 @@ function cloudflare::read_token(){
 }
 
 # Curl wrapper for Cloudflare API
-function cloudflare::api(){
+function cloudflare::api(){ provision::without_xtrace cloudflare::api__impl "$@"; }
+function cloudflare::api__impl(){
   local method="$1" path="$2"; shift 2
   local url="https://api.cloudflare.com/client/v4${path}"
   # Send debug to /dev/tty to avoid capturing it in subshells
@@ -779,12 +788,12 @@ function cloudflare::api(){
   fi
   local response
   response=$(curl -sS -X "$method" "$url" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" \
+    -K <(provision::curl_auth_cfg Bearer "$CF_API_TOKEN") \
     -H "Content-Type: application/json" \
     "$@")
   if $DEBUG; then
     # Only show first 200 chars of response in debug to avoid duplication issues
-    echo -e "${YELLOW}[DEBUG]${NC} CLOUDFLARE response (truncated): $(printf '%s' "$response" | head -c 200)..." >&2
+    echo -e "${YELLOW}[DEBUG]${NC} CLOUDFLARE response (truncated): $(printf '%s' "$response" | provision::redacted_answer | head -c 200)..." >&2
   fi
   printf "%s" "$response"
 }
@@ -819,7 +828,7 @@ function cloudflare::create_or_update_dns_record(){
       else
         err "Failed to update DNS record: ${name}"
         if $DEBUG; then
-          echo -e "${YELLOW}[DEBUG]${NC} Update response: $update_response" >&2
+          echo -e "${YELLOW}[DEBUG]${NC} Update response: $(printf '%s' "$update_response" | provision::redacted_answer)" >&2
         fi
         return 1
       fi
@@ -836,7 +845,7 @@ function cloudflare::create_or_update_dns_record(){
     else
       err "Failed to create DNS record: ${name}"
       if $DEBUG; then
-        echo -e "${YELLOW}[DEBUG]${NC} Create response: $create_response" >&2
+        echo -e "${YELLOW}[DEBUG]${NC} Create response: $(printf '%s' "$create_response" | provision::redacted_answer)" >&2
       fi
       return 1
     fi
@@ -875,7 +884,7 @@ function dns::validate_cloudflare(){
     err "Failed to parse Cloudflare API response with jq"
     if $DEBUG; then
       info "Raw zones_response:"
-      printf '%s\n' "$zones_response"
+      printf '%s' "$zones_response" | provision::redacted_answer
       echo ""
     fi
     return 1
@@ -893,7 +902,7 @@ function dns::validate_cloudflare(){
       dbg "No zones found in API response"
       if $DEBUG; then
         info "Raw API response:"
-        printf '%s\n' "$zones_response" | head -20
+        printf '%s' "$zones_response" | provision::redacted_answer
       fi
     fi
     err "Configure the zone in Cloudflare or check your API token permissions."
@@ -3131,7 +3140,9 @@ function fetch_kubeconfig(){
   mkdir -p "${out_dir}" 2>/dev/null || true
   # Read the remote kubeconfig via admin with sudo
   # On a first run k3s may still be starting, so ask 24 times, 5 seconds apart.
+  # The file holds the cluster-admin key: no trace from here until it is written.
   local tries=0
+  provision::xtrace_off
   until KCFG_CONTENT=$(ssh -p ${SSH_PORT_FINAL} "${SSH_OPTS[@]}" admin@"${host}" 'sudo cat /etc/rancher/k3s/k3s.yaml' 2>/dev/null) \
     && [[ -n "${KCFG_CONTENT}" ]]; do
     tries=$((tries + 1))
@@ -3159,17 +3170,25 @@ function fetch_kubeconfig(){
     ')
   ( umask 077; echo "${adjusted}" > "${out_dir}/kubeconfig.yaml" ) && chmod 600 "${out_dir}/kubeconfig.yaml" \
     || kubeconfig_not_fetched "${host}" "${out_dir}/kubeconfig.yaml cannot be written"
+  provision::xtrace_restore
   ok "Wrote kubeconfig to ${out_dir}/kubeconfig.yaml (context: ${env_name}, server: https://${api_server_host}:6443)"
   # The plaintext is git-ignored; commit the encrypted copy so another checkout can restore it.
   "${REPO_ROOT}/tools/sops/kubeconfig.sh" save "${ENV_NAME}" \
     || warn "Could not save an encrypted copy; run: tools/sops/kubeconfig.sh save ${ENV_NAME}"
   # Try to merge into ~/.kube/config if kubectl is available locally
-  local kube_home="${HOME}/.kube"
+  local kube_home="${HOME}/.kube" merged=""
   mkdir -p "${kube_home}"
   if command -v kubectl >/dev/null 2>&1; then
     if [[ -f "${kube_home}/config" ]]; then
       # Prefer the freshly fetched kubeconfig to override any stale entries with the same names
-      KUBECONFIG="${out_dir}/kubeconfig.yaml:${kube_home}/config" kubectl config view --flatten >"${kube_home}/config.tmp" 2>/dev/null && mv "${kube_home}/config.tmp" "${kube_home}/config" && ok "Merged ${env_name} context into ${kube_home}/config (new takes precedence)" || warn "Failed to merge kubeconfig into ${kube_home}/config"
+      # The name is this run's own, and only the operator can read it: it holds the key of every cluster.
+      if merged=$(mktemp "${kube_home}/.config.XXXXXX") && provision::_guard_add "$merged" &&
+          KUBECONFIG="${out_dir}/kubeconfig.yaml:${kube_home}/config" kubectl config view --flatten >"$merged" 2>/dev/null && mv "$merged" "${kube_home}/config"; then
+        ok "Merged ${env_name} context into ${kube_home}/config (new takes precedence)"
+      else
+        warn "Failed to merge kubeconfig into ${kube_home}/config"
+      fi
+      provision::_guard_drop "$merged"
     else
       cp "${out_dir}/kubeconfig.yaml" "${kube_home}/config"
       ok "Created ${kube_home}/config with ${env_name} context"
@@ -3239,6 +3258,9 @@ if $DEFAULT_RUN_ALL; then
       ok "All VLAN connectivity checks passed"
 
       # Check if K3S_TOKEN is already provided via environment variable
+      # No trace while the token is in a test, an assignment or a command's output. The heredoc
+      # below that passes it on is not in a trace.
+      provision::xtrace_off
       if [[ -n "${K3S_TOKEN:-}" ]]; then
         info "Using K3S_TOKEN from environment variable"
         MASTER_NODE_TOKEN="${K3S_TOKEN}"
@@ -3274,6 +3296,7 @@ if $DEFAULT_RUN_ALL; then
         fi
         ok "Retrieved master node token"
       fi
+      provision::xtrace_restore
 
       info "Installing k3s agent on worker ${HOSTNAME} ..."
       set +e

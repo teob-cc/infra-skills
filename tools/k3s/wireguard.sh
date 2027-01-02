@@ -187,10 +187,13 @@ do_apply_secrets() {
 
   if [[ -f "${secrets_dir}/wireguard.yaml" ]]; then
     info "Decrypting and applying wireguard.yaml from SOPS..."
-    sops -d "${secrets_dir}/wireguard.yaml" | kubectl apply -f -
+    provision::apply_sops_secrets "${secrets_dir}/wireguard.yaml" "Secret wg-portal-secrets" || return 1
   elif [[ -f "${plain_dir}/wireguard.yaml" ]]; then
     warn "Using plaintext secret (encrypt with: tools/sops/encrypt.sh ${ENV_NAME} wireguard.yaml)"
-    kubectl apply -f "${plain_dir}/wireguard.yaml"
+    kubectl apply -f "${plain_dir}/wireguard.yaml" 2>/dev/null || {
+      err "Could not apply Secret wg-portal-secrets from ${plain_dir}/wireguard.yaml (kubectl's error is not shown, it can hold the values)"
+      return 1
+    }
   else
     err "No wireguard secret found in secrets.sops/ or secrets.plain/"
     err "Create ${plain_dir}/wireguard.yaml with wg-portal-secrets, then encrypt it."

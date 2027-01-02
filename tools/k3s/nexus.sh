@@ -357,7 +357,19 @@ create_pomerium_ingress
 # ============================================================================
 # Phase 3: Post-install - retrieve and store admin password
 # ============================================================================
-store_admin_password() {
+# curl inside the Nexus pod, logged in as admin. The login is a curl config on stdin, so the password
+# is in no argument here or in the pod. A body that holds a secret (one line) goes the same way, in
+# nexus_private_body. For callers that set $pod and $admin_password and run with xtrace off.
+nexus_curl() {
+  local body="${nexus_private_body:-}"
+  body="${body//\\/\\\\}"
+  body="${body//\"/\\\"}"
+  { provision::curl_user_cfg admin "$admin_password"; [[ -z "$body" ]] || printf 'data = "%s"\n' "$body"; } \
+    | kubectl -n "$NAMESPACE_NEXUS" exec -i "$pod" -- curl -K - "$@"
+}
+
+store_admin_password() { provision::without_xtrace _store_admin_password; }
+_store_admin_password() {
   log "=== Phase 3: Admin password handling ==="
 
   # If secret already exists, keep it (idempotent): the password may have been changed since the
@@ -389,9 +401,11 @@ store_admin_password() {
     return 0
   fi
 
-  kubectl -n "$NAMESPACE_NEXUS" create secret generic nexus-admin-credentials \
-    --from-literal=username=admin \
-    --from-literal=password="$admin_pass"
+  printf '%s' "$admin_pass" | kubectl -n "$NAMESPACE_NEXUS" create secret generic nexus-admin-credentials \
+    --from-literal=username=admin --from-file=password=/dev/stdin 2>/dev/null || {
+    err "Could not create Secret ${NAMESPACE_NEXUS}/nexus-admin-credentials (kubectl's error is not shown, it can hold the password)"
+    exit 1
+  }
 
   info "✓ Stored initial admin credentials in secret: nexus/${NAMESPACE_NEXUS}/nexus-admin-credentials"
 }
@@ -401,7 +415,8 @@ store_admin_password
 # ============================================================================
 # Phase 3b: Configure Nexus security and create deployment user
 # ============================================================================
-configure_nexus_security() {
+configure_nexus_security() { provision::without_xtrace _configure_nexus_security; }
+_configure_nexus_security() {
   log "=== Phase 3b: Configure Nexus Security ==="
 
   # Get Nexus pod name
@@ -457,7 +472,7 @@ configure_nexus_security() {
   local ready=false
   for i in {1..60}; do
     # Access Nexus API via localhost from within the pod
-    code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 "${base_url}/service/rest/v1/status" 2>/dev/null || echo 000)
+    code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 "${base_url}/service/rest/v1/status" 2>/dev/null || echo 000)
     if [[ "$code" == "200" ]]; then 
       ready=true
       break
@@ -474,9 +489,9 @@ configure_nexus_security() {
   info "Disabling anonymous access (if enabled)..."
   # Get current security settings
   local anon_enabled
-  anon_enabled=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" "${base_url}/service/rest/v1/security/anonymous" 2>/dev/null | jq -r '.enabled // empty' || true)
+  anon_enabled=$(nexus_curl -sS --max-time 10 -H "Content-Type: application/json" "${base_url}/service/rest/v1/security/anonymous" 2>/dev/null | jq -r '.enabled // empty' || true)
   if [[ "$anon_enabled" == "true" ]]; then
-    kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" -X PUT \
+    nexus_curl -sS --max-time 10 -H "Content-Type: application/json" -X PUT \
       -d '{"enabled":false,"userId":"anonymous","realmName":"NexusAuthorizingRealm"}' \
       "${base_url}/service/rest/v1/security/anonymous" >/dev/null 2>&1 || true
     info "  ✓ Anonymous access disabled"
@@ -491,7 +506,7 @@ configure_nexus_security() {
 
   info "Ensuring deployment user '${dep_user}' exists..."
   local user_exists
-  user_exists=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" "${base_url}/service/rest/v1/security/users" 2>/dev/null | jq -r ".[] | select(.userId==\"${dep_user}\") | .userId" || true)
+  user_exists=$(nexus_curl -sS --max-time 10 -H "Content-Type: application/json" "${base_url}/service/rest/v1/security/users" 2>/dev/null | jq -r ".[] | select(.userId==\"${dep_user}\") | .userId" || true)
   if [[ -n "$user_exists" ]]; then
     info "  ✓ Deployment user already exists"
     # If a credentials secret exists, keep it; otherwise skip storing password we don't know
@@ -499,31 +514,21 @@ configure_nexus_security() {
       warn "  No existing nexus-deployment-credentials secret; cannot retrieve existing password"
     fi
   else
-    dep_pass=$(openssl rand -base64 24 | tr -d '\n')
-    local payload
-    payload=$(cat <<EOF
-{
-  "userId": "${dep_user}",
-  "firstName": "Deployment",
-  "lastName": "User",
-  "emailAddress": "deployment@local",
-  "password": "${dep_pass}",
-  "status": "active",
-  "roles": ["nx-admin"]
-}
-EOF
-)
+    provision::random_base64 dep_pass 24 || { err "No password for the deployment user '${dep_user}': it is not created, and no Secret is written. Re-run."; exit 1; }
+    local payload  # one line: a curl config value cannot hold a line break
+    payload="{\"userId\":\"${dep_user}\",\"firstName\":\"Deployment\",\"lastName\":\"User\",\"emailAddress\":\"deployment@local\",\"password\":\"${dep_pass}\",\"status\":\"active\",\"roles\":[\"nx-admin\"]}"
     # Note: Using nx-admin for broad CI usage; adjust to least privilege if needed.
     local create_code
-    create_code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload" "${base_url}/service/rest/v1/security/users" 2>/dev/null || echo 000)
+    create_code=$(nexus_private_body="$payload" nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 -H "Content-Type: application/json" -X POST "${base_url}/service/rest/v1/security/users" 2>/dev/null || echo 000)
     if [[ "$create_code" == "200" || "$create_code" == "201" ]]; then
       info "  ✓ Deployment user created"
-      kubectl -n "$NAMESPACE_NEXUS" create secret generic nexus-deployment-credentials \
-        --from-literal=username="${dep_user}" \
-        --from-literal=password="${dep_pass}" \
-        --dry-run=client -o yaml | kubectl apply -f -
-      info "  ✓ Stored deployment credentials in secret nexus-deployment-credentials"
-      info "  ℹ Note: github-action-runner.sh will copy these to its namespace with cluster-internal URL"
+      if provision::apply_secret_value "$NAMESPACE_NEXUS" nexus-deployment-credentials password dep_pass \
+        --from-literal=username="${dep_user}"; then
+        info "  ✓ Stored deployment credentials in secret nexus-deployment-credentials"
+        info "  ℹ Note: github-action-runner.sh will copy these to its namespace with cluster-internal URL"
+      else
+        warn "  The password of '${dep_user}' is not stored: delete that user in Nexus and re-run"
+      fi
     else
       warn "  Failed to create deployment user (HTTP ${create_code})"
     fi
@@ -536,7 +541,8 @@ configure_nexus_security || true
 # ============================================================================
 # Phase 3d: Configure Maven Repositories
 # ============================================================================
-configure_maven_repositories() {
+configure_maven_repositories() { provision::without_xtrace _configure_maven_repositories; }
+_configure_maven_repositories() {
   log "=== Phase 3d: Configure Maven Repositories ==="
 
   # Get Nexus pod name
@@ -565,7 +571,7 @@ configure_maven_repositories() {
   repo_exists() {
     local repo_name="$1"
     local code
-    code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 "${base_url}/service/rest/v1/repositories/${repo_name}" 2>/dev/null || echo 000)
+    code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 "${base_url}/service/rest/v1/repositories/${repo_name}" 2>/dev/null || echo 000)
     [[ "$code" == "200" ]]
   }
 
@@ -604,7 +610,7 @@ configure_maven_repositories() {
 EOF
 )
     local create_code
-    create_code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_central" "${base_url}/service/rest/v1/repositories/maven/proxy" 2>/dev/null || echo 000)
+    create_code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_central" "${base_url}/service/rest/v1/repositories/maven/proxy" 2>/dev/null || echo 000)
     if [[ "$create_code" == "201" ]]; then
       info "  ✓ maven-central proxy created"
     else
@@ -635,7 +641,7 @@ EOF
 EOF
 )
     local create_code
-    create_code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_releases" "${base_url}/service/rest/v1/repositories/maven/hosted" 2>/dev/null || echo 000)
+    create_code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_releases" "${base_url}/service/rest/v1/repositories/maven/hosted" 2>/dev/null || echo 000)
     if [[ "$create_code" == "201" ]]; then
       info "  ✓ maven-releases hosted created"
     else
@@ -666,7 +672,7 @@ EOF
 EOF
 )
     local create_code
-    create_code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_snapshots" "${base_url}/service/rest/v1/repositories/maven/hosted" 2>/dev/null || echo 000)
+    create_code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_snapshots" "${base_url}/service/rest/v1/repositories/maven/hosted" 2>/dev/null || echo 000)
     if [[ "$create_code" == "201" ]]; then
       info "  ✓ maven-snapshots hosted created"
     else
@@ -699,7 +705,7 @@ EOF
 EOF
 )
     local create_code
-    create_code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_public" "${base_url}/service/rest/v1/repositories/maven/group" 2>/dev/null || echo 000)
+    create_code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_public" "${base_url}/service/rest/v1/repositories/maven/group" 2>/dev/null || echo 000)
     if [[ "$create_code" == "201" ]]; then
       info "  ✓ maven-public group created"
     else
@@ -721,7 +727,8 @@ configure_maven_repositories || true
 # ============================================================================
 # Phase 3e: Configure npm Repositories
 # ============================================================================
-configure_npm_repositories() {
+configure_npm_repositories() { provision::without_xtrace _configure_npm_repositories; }
+_configure_npm_repositories() {
   log "=== Phase 3e: Configure npm Repositories ==="
 
   # Get Nexus pod name
@@ -750,7 +757,7 @@ configure_npm_repositories() {
   repo_exists() {
     local repo_name="$1"
     local code
-    code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 "${base_url}/service/rest/v1/repositories/${repo_name}" 2>/dev/null || echo 000)
+    code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 "${base_url}/service/rest/v1/repositories/${repo_name}" 2>/dev/null || echo 000)
     [[ "$code" == "200" ]]
   }
 
@@ -773,7 +780,7 @@ configure_npm_repositories() {
 EOF
 )
     local create_code
-    create_code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_private" "${base_url}/service/rest/v1/repositories/npm/hosted" 2>/dev/null || echo 000)
+    create_code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_private" "${base_url}/service/rest/v1/repositories/npm/hosted" 2>/dev/null || echo 000)
     if [[ "$create_code" == "201" ]]; then
       info "  ✓ npm-private hosted created"
     else
@@ -812,7 +819,7 @@ EOF
 EOF
 )
     local create_code
-    create_code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_proxy" "${base_url}/service/rest/v1/repositories/npm/proxy" 2>/dev/null || echo 000)
+    create_code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_proxy" "${base_url}/service/rest/v1/repositories/npm/proxy" 2>/dev/null || echo 000)
     if [[ "$create_code" == "201" ]]; then
       info "  ✓ npm-proxy created"
     else
@@ -844,7 +851,7 @@ EOF
 EOF
 )
     local create_code
-    create_code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_public" "${base_url}/service/rest/v1/repositories/npm/group" 2>/dev/null || echo 000)
+    create_code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 -H "Content-Type: application/json" -X POST -d "$payload_public" "${base_url}/service/rest/v1/repositories/npm/group" 2>/dev/null || echo 000)
     if [[ "$create_code" == "201" ]]; then
       info "  ✓ npm-public group created"
     else
@@ -856,7 +863,7 @@ EOF
   # Reads the active realm list and appends NpmToken only when missing; existing realms and their order are kept.
   info "Ensuring npm Bearer Token Realm (NpmToken) is active..."
   local active_realms
-  active_realms=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" "${base_url}/service/rest/v1/security/realms/active" 2>/dev/null || true)
+  active_realms=$(nexus_curl -sS --max-time 10 -H "Content-Type: application/json" "${base_url}/service/rest/v1/security/realms/active" 2>/dev/null || true)
   if ! jq -e 'type == "array" and length > 0' <<<"$active_realms" >/dev/null 2>&1; then
     warn "  Could not read active security realms; skipping NpmToken realm activation"
   elif jq -e 'index("NpmToken") != null' <<<"$active_realms" >/dev/null 2>&1; then
@@ -864,7 +871,7 @@ EOF
   else
     local payload_realms realm_code
     payload_realms=$(jq -c '. + ["NpmToken"]' <<<"$active_realms")
-    realm_code=$(kubectl -n "$NAMESPACE_NEXUS" exec "$pod" -- curl -o /dev/null -w "%{http_code}" -sS -u "admin:${admin_password}" --max-time 10 -H "Content-Type: application/json" -X PUT -d "$payload_realms" "${base_url}/service/rest/v1/security/realms/active" 2>/dev/null || echo 000)
+    realm_code=$(nexus_curl -o /dev/null -w "%{http_code}" -sS --max-time 10 -H "Content-Type: application/json" -X PUT -d "$payload_realms" "${base_url}/service/rest/v1/security/realms/active" 2>/dev/null || echo 000)
     if [[ "$realm_code" == "204" || "$realm_code" == "200" ]]; then
       info "  ✓ NpmToken realm activated"
     else
@@ -968,7 +975,8 @@ validate_deployment || true
 # ============================================================================
 # Phase 5: Save/update local env file with Nexus credentials
 # ============================================================================
-write_local_env_file() {
+write_local_env_file() { provision::without_xtrace _write_local_env_file; }
+_write_local_env_file() {
   log "=== Phase 5: Write local nexus env file ==="
 
   # Written next to the other plaintext secrets of the environment (gitignored), not into
@@ -987,7 +995,8 @@ write_local_env_file() {
   # Resolve deployment credentials from secret
   local dep_pass
   if kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials >/dev/null 2>&1; then
-    dep_pass=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)
+    dep_pass=$(kubectl -n "$NAMESPACE_NEXUS" get secret nexus-deployment-credentials -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null && echo .) || dep_pass=""
+    dep_pass="${dep_pass%.}"   # the dot keeps a line break at the end, which $(...) drops
   fi
 
   if [[ -z "${dep_pass:-}" ]]; then
@@ -998,7 +1007,7 @@ write_local_env_file() {
   {
     echo "#!/bin/zsh"
     echo
-    echo "launchctl setenv NEXUS_PASSWORD ${dep_pass}"
+    echo "launchctl setenv NEXUS_PASSWORD $(provision::sh_value dep_pass)"
     echo "launchctl setenv NEXUS_REGISTRY ${NEXUS_API_HOST}"
     echo "launchctl setenv NEXUS_USERNAME deployment"
   } >"$tmpfile"

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# No xtrace, whatever the caller asked for (bash -x, SHELLOPTS): this script handles only credentials.
+{ set +x; } 2>/dev/null
 set -euo pipefail
 
 # This script mints a short-lived GitHub App installation access token.
@@ -83,7 +85,7 @@ JWT="$header.$payload.$sig"
 
 # Exchange for installation token
 TOKEN=$(curl -sS -X POST \
-  -H "Authorization: Bearer $JWT" \
+  -K <(printf 'header = "Authorization: Bearer %s"\n' "$JWT") \
   -H "Accept: application/vnd.github+json" \
   "https://api.github.com/app/installations/${INSTALLATION_ID}/access_tokens" | jq -r '.token')
 

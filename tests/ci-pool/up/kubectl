@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Stand-in for kubectl as ci-autoscaler.sh calls it. Files in STUB_STATE:
+#   no-secret   present: the API server refuses a Secret, and shows it in the error
 #   no-policy   present: nodes may register without quarantine      old-flannel   present: flannel is not on the gate
 set -euo pipefail
 st="${STUB_STATE:?}"
@@ -13,7 +14,9 @@ case " $* " in
     ip=10.90.0.1; [[ ! -f "$st/old-flannel" ]] || ip=203.0.113.7
     jq -n --arg ip "$ip" '{items: [{metadata: {annotations: {"flannel.alpha.coreos.com/public-ip": $ip}}, status: {addresses: [{type: "InternalIP", address: "10.90.0.1"}, {type: "ExternalIP", address: "203.0.113.7"}]}}]}' ;;
   *" get namespace "*) exit 1 ;;
-  *" apply "*" -f - "*) cat >/dev/null ;;
+  *" apply "*" -f - "*)
+    doc=$(cat)
+    if [[ -f "$st/no-secret" && "$doc" == *'"Secret"'* ]]; then echo "The Secret is invalid: the patch: $doc" >&2; exit 1; fi ;;
   *" apply "* | *" delete "*) ;;
   *) echo "kubectl stub: unexpected: $*" >&2; exit 1 ;;
 esac
