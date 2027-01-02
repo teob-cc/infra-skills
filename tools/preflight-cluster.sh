@@ -78,8 +78,11 @@ fi
 # Tailscale node freshness
 tsf="$(provision::envs_root)/shared/secrets.plain/tailscale-api-key.txt"
 if [[ -f "$tsf" ]]; then
+  provision::xtrace_off
   key=$(head -1 "$tsf" | tr -d '[:space:]')
-  seen=$(curl -sS -m 10 -u "${key}:" "https://api.tailscale.com/api/v2/tailnet/-/devices" 2>/dev/null | jq -r --arg h "$HOSTNAME" '.devices[]? | select(.hostname==$h or .name==($h|split(".")|join("-"))) | .lastSeen' 2>/dev/null | head -1)
+  seen=$(curl -sS -m 10 -K <(provision::curl_user_cfg "$key" "") "https://api.tailscale.com/api/v2/tailnet/-/devices" 2>/dev/null | jq -r --arg h "$HOSTNAME" '.devices[]? | select(.hostname==$h or .name==($h|split(".")|join("-"))) | .lastSeen' 2>/dev/null | head -1)
+  unset key
+  provision::xtrace_restore
   if [[ -n "$seen" ]]; then
     se=$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$seen" +%s 2>/dev/null || date -u -d "$seen" +%s 2>/dev/null || echo 0)
     age=$(( $(date +%s) - se )); (( age < 0 )) && age=0

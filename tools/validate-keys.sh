@@ -74,7 +74,8 @@ echo >&2
 #    File + read pattern mirror provision-hetzner-baremetal.sh robot::read_credentials
 #    and robot::api (https://robot-ws.your-server.de). READ-ONLY: GET /server/<ip>.
 # ==============================================================================
-check_hetzner_robot() {
+check_hetzner_robot() { provision::without_xtrace _check_hetzner_robot; }  # holds the password
+_check_hetzner_robot() {
   local name="Hetzner Robot"
   local file="${SHARED_SECRETS}/hetzner-webservice-user.txt"
 
@@ -111,7 +112,7 @@ check_hetzner_robot() {
 
   # READ-ONLY GET of the specific leased server (robot-ws base URL from baremetal script).
   local http body ident
-  body=$(curl -sS -u "${ruser}:${rpass}" -H 'Accept: application/json' \
+  body=$(curl -sS -K <(provision::curl_user_cfg "$ruser" "$rpass") -H 'Accept: application/json' \
     -w '\n%{http_code}' \
     "https://robot-ws.your-server.de/server/${EXTERNAL_IP}" 2>/dev/null || echo "000")
   http=${body##*$'\n'}
@@ -231,7 +232,8 @@ check_github() {
 #    tailscale::read_api_token / tailscale::validate_api_key. READ-ONLY:
 #    GET /tailnet/-/devices.
 # ==============================================================================
-check_tailscale() {
+check_tailscale() { provision::without_xtrace _check_tailscale; }  # holds the API key
+_check_tailscale() {
   local name="Tailscale"
   local file="${SHARED_SECRETS}/tailscale-api-key.txt"
 
@@ -242,7 +244,7 @@ check_tailscale() {
   fi
 
   local key
-  key=$(tr -d '\n\r' < "$file" | xargs)
+  key=$(tr -d '\n\r' < "$file" | provision::trim)
   if [[ -z "$key" ]]; then
     check_fail "${name}: key file is empty: ${file}"
     record "$name" 1; return
@@ -250,7 +252,7 @@ check_tailscale() {
 
   # Format check (matches tailscale::validate_api_key): API keys start with tskey-api.
   if [[ ! "$key" =~ ^tskey-api ]]; then
-    check_fail "${name}: key does not look like an API key (expected prefix 'tskey-api', got '${key:0:12}...'). A full API validation needs an API key."
+    check_fail "${name}: key does not look like an API key (expected prefix 'tskey-api'). A full API validation needs an API key."
     record "$name" 1; return
   fi
 
@@ -261,7 +263,7 @@ check_tailscale() {
 
   # READ-ONLY: list devices in the current tailnet ('-' placeholder).
   local http
-  http=$(curl -sS -u "${key}:" -H 'Content-Type: application/json' \
+  http=$(curl -sS -K <(provision::curl_user_cfg "$key" "") -H 'Content-Type: application/json' \
     -o /dev/null -w '%{http_code}' \
     "https://api.tailscale.com/api/v2/tailnet/-/devices" 2>/dev/null || echo "000")
 
@@ -273,7 +275,7 @@ check_tailscale() {
       # session and hangs unattended runs (see detect_tailscale_ssh_check in the bare-metal
       # script). READ-ONLY: GET the policy and inspect the ssh rules.
       local acl_json ssh_rules n_accept n_check
-      acl_json=$(curl -sS -u "${key}:" -H 'Accept: application/json' \
+      acl_json=$(curl -sS -K <(provision::curl_user_cfg "$key" "") -H 'Accept: application/json' \
         "https://api.tailscale.com/api/v2/tailnet/-/acl" 2>/dev/null || echo '{}')
       ssh_rules=$(jq -c '.ssh // []' <<<"$acl_json" 2>/dev/null || echo '[]')
       n_accept=$(jq '[.[] | select(.action=="accept")] | length' <<<"$ssh_rules" 2>/dev/null || echo 0)

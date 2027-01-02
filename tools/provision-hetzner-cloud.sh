@@ -627,11 +627,11 @@ function hcloud::read_token__impl(){
   local token_file sops_file
   token_file=$(hcloud::token_file)
   if [[ -f "$token_file" ]]; then
-    HCLOUD_TOKEN=$(tr -d '\n\r' < "$token_file" | xargs)
+    HCLOUD_TOKEN=$(tr -d '\n\r' < "$token_file" | provision::trim)
   else
     sops_file="${token_file/\/secrets.plain\//\/secrets.sops\/}"
     if [[ "$sops_file" != "$token_file" && -f "$sops_file" ]]; then
-      HCLOUD_TOKEN=$(sops -d "$sops_file" 2>/dev/null | tr -d '\n\r' | xargs) || HCLOUD_TOKEN=""
+      HCLOUD_TOKEN=$(sops -d "$sops_file" 2>/dev/null | tr -d '\n\r' | provision::trim) || HCLOUD_TOKEN=""
       [[ -z "$HCLOUD_TOKEN" ]] && { err "Cannot decrypt ${sops_file} (SOPS_AGE_KEY_FILE?)"; return 1; }
     else
       err "Hetzner Cloud API token not found: $token_file"
@@ -1114,7 +1114,7 @@ function tailscale::read_api_token__impl(){
     return 1
   fi
   dbg "Reading Tailscale API token from: $ts_file"
-  TS_API_TOKEN=$(tr -d '\n\r' < "$ts_file" | xargs)
+  TS_API_TOKEN=$(tr -d '\n\r' < "$ts_file" | provision::trim)
   [[ -n "${TS_API_TOKEN:-}" ]]
 }
 # Holds the Tailscale API key or an auth key: runs with xtrace off, so `bash -x` cannot print them.
@@ -1414,25 +1414,27 @@ function tailscale::cleanup_stale_devices(){ provision::without_xtrace tailscale
 # Cloudflare DNS functions (reuse from baremetal pattern)
 # ============================================================================
 
-function cloudflare::read_token(){
+function cloudflare::read_token(){ provision::without_xtrace cloudflare::read_token__impl; }
+function cloudflare::read_token__impl(){
   local cf_file="${ENV_ROOT}/shared/secrets.plain/cloudflare.yaml"
   if [[ ! -f "$cf_file" ]]; then
     return 1
   fi
-  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '"' | tr -d "'" | xargs)
+  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | provision::trim)
   if [[ -z "${CF_API_TOKEN:-}" || "${CF_API_TOKEN}" == "cloudflare-api-token" ]]; then
     CF_API_TOKEN=$(grep -oE '[A-Za-z0-9_-]{32,}' "$cf_file" | head -1)
   fi
   [[ -n "${CF_API_TOKEN:-}" && "${CF_API_TOKEN}" != "cloudflare-api-token" ]]
 }
 
-function cloudflare::api(){
+function cloudflare::api(){ provision::without_xtrace cloudflare::api__impl "$@"; }
+function cloudflare::api__impl(){
   local method="$1" path="$2"; shift 2
   local url="https://api.cloudflare.com/client/v4${path}"
   dbg "CLOUDFLARE ${method} ${url}"
   if $DRY_RUN && [[ "$method" != GET ]]; then plan "CLOUDFLARE ${method} ${url} $*"; printf "%s" '{"success":true,"result":[]}'; return 0; fi
   curl -sS -X "$method" "$url" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" \
+    -K <(provision::curl_auth_cfg Bearer "$CF_API_TOKEN") \
     -H "Content-Type: application/json" \
     "$@"
 }

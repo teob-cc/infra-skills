@@ -222,7 +222,8 @@ fi
 # Read Robot API credentials from secrets file. Supports formats:
 #  - single line: user:password
 #  - two lines: first line user, second line password
-function robot::read_credentials(){
+function robot::read_credentials(){ provision::without_xtrace robot::read_credentials__impl; }
+function robot::read_credentials__impl(){
   local file="${ENV_ROOT}/shared/secrets.plain/hetzner-webservice-user.txt"
   if [[ ! -f "$file" ]]; then
     err "Hetzner Robot API credentials file not found: $file"
@@ -244,18 +245,20 @@ function robot::read_credentials(){
   fi
 }
 
-# Curl wrapper for Robot API
-function robot::api(){
+# Curl wrapper for Robot API. The answer about a rescue system holds its root password, which nothing
+# here uses: it is left out of the body, so that no caller, message or trace has it.
+function robot::api(){ provision::without_xtrace robot::api__impl "$@"; }
+function robot::api__impl(){
   local method="$1" path="$2"; shift 2
   local url="https://robot-ws.your-server.de${path}"
   dbg "ROBOT ${method} ${url} $*"
   local response http body
   # Capture body and HTTP status without --fail so we can log errors too
-  response=$(curl -sS -u "${ROBOT_USER}:${ROBOT_PASS}" -X "$method" \
+  response=$(curl -sS -K <(provision::curl_user_cfg "$ROBOT_USER" "$ROBOT_PASS") -X "$method" \
     -H 'Accept: application/json' \
     "$url" "$@" -w "\n%{http_code}")
   http=$(printf "%s" "$response" | tail -n1)
-  body=$(printf "%s\n" "$response" | sed '$d')
+  body=$(printf "%s\n" "$response" | sed -E -e '$d' -e 's/("password"[[:space:]]*:[[:space:]]*)"([^"\\]|\\.)*"/\1"(not shown)"/g')
   # Export last HTTP status/body for callers to inspect on error
   ROBOT_LAST_HTTP="$http"
   ROBOT_LAST_BODY="$body"
@@ -431,7 +434,7 @@ function tailscale::read_api_token__impl(){
     return 1
   fi
   dbg "Reading Tailscale API token from: $ts_file"
-  TS_API_TOKEN=$(tr -d '\n\r' < "$ts_file" | xargs)
+  TS_API_TOKEN=$(tr -d '\n\r' < "$ts_file" | provision::trim)
   if [[ -z "${TS_API_TOKEN:-}" ]]; then
     err "Failed to read Tailscale API token from $ts_file"
     return 1
@@ -739,7 +742,8 @@ JSON
 }
 
 # Read Cloudflare API token from secrets file
-function cloudflare::read_token(){
+function cloudflare::read_token(){ provision::without_xtrace cloudflare::read_token__impl; }
+function cloudflare::read_token__impl(){
   local cf_file="${ENV_ROOT}/shared/secrets.plain/cloudflare.yaml"
   if [[ ! -f "$cf_file" ]]; then
     return 1
@@ -748,7 +752,7 @@ function cloudflare::read_token(){
   
   # Try multiple parsing strategies for YAML
   # 1. Look for 'cloudflare-api-token: <value>' or similar
-  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '"' | tr -d "'" | xargs)
+  CF_API_TOKEN=$(grep -iE '^[[:space:]]*(cloudflare[-_]?api[-_]?token|api[-_]?token|token|api[-_]?key)[[:space:]]*:[[:space:]]*' "$cf_file" | head -1 | sed -E 's/^[^:]*:[[:space:]]*//' | provision::trim)
   
   # 2. If not found, try looking for any line with a token-like value (long alphanumeric string)
   if [[ -z "${CF_API_TOKEN:-}" || "${CF_API_TOKEN}" == "cloudflare-api-token" ]]; then
@@ -759,10 +763,6 @@ function cloudflare::read_token(){
   
   if [[ -z "${CF_API_TOKEN:-}" || "${CF_API_TOKEN}" == "cloudflare-api-token" ]]; then
     err "Failed to parse Cloudflare API token from $cf_file"
-    if $DEBUG; then
-      info "File content:"
-      cat "$cf_file"
-    fi
     return 1
   fi
   
@@ -770,7 +770,8 @@ function cloudflare::read_token(){
 }
 
 # Curl wrapper for Cloudflare API
-function cloudflare::api(){
+function cloudflare::api(){ provision::without_xtrace cloudflare::api__impl "$@"; }
+function cloudflare::api__impl(){
   local method="$1" path="$2"; shift 2
   local url="https://api.cloudflare.com/client/v4${path}"
   # Send debug to /dev/tty to avoid capturing it in subshells
@@ -779,7 +780,7 @@ function cloudflare::api(){
   fi
   local response
   response=$(curl -sS -X "$method" "$url" \
-    -H "Authorization: Bearer ${CF_API_TOKEN}" \
+    -K <(provision::curl_auth_cfg Bearer "$CF_API_TOKEN") \
     -H "Content-Type: application/json" \
     "$@")
   if $DEBUG; then
