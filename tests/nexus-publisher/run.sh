@@ -7,7 +7,8 @@
 #      (mode 600); sets the GitHub environment's secrets and variable; the probe outside the paths gets 403;
 #   2. no password or admin credential reaches stdout, stderr, or the argv of curl, gh or jq, also under bash -x;
 #   3. a rerun changes nothing and keeps the password, whatever characters it has; --rotate-password changes it
-#      everywhere;
+#      everywhere; a password that Nexus refuses, that has a line break or that is no random value stops the run,
+#      and does not reach GitHub;
 #   4. a lost Secret file with the user present stops before any change; a changed --path updates the selector;
 #   5. --dry-run makes no change; refusals: no --path, a bad path, a built-in user, a missing explicit repo.
 # Usage: tests/nexus-publisher/run.sh
@@ -103,6 +104,33 @@ kept() { # kept <tag> <password>
 }
 i=0
 for v in 012345678901234567890123456789 true 'a #b: c' ' blanks ' "q\"uo'te\\\\x"; do i=$((i+1)); kept "kept-$i" "$v"; done
+
+# What cannot be right stops the run before anything is written, and never reaches GitHub.
+stopped() { # stopped <tag> <text>: it failed with this text, and GitHub has what it had
+  check "$1: fails" test "$(rc "$1")" != 0
+  check "$1: says why" grep -qF -- "$2" "$WORK/$1.out"
+  check "$1: GitHub was not asked" bash -c '! grep -q "^gh " "$1"' _ "$STUB_LOG"
+}
+file_pw() { VALUE=$1 yq -i '.stringData.password = strenv(VALUE)' "$(SECRET)"; }
+good=$(pw)
+file_pw not-the-password; : >"$STUB_LOG"; run wrong "${ARGS[@]}"
+stopped wrong "does not accept the user with this password (401)"
+file_pw "$good"$'\n'; : >"$STUB_LOG"; : >"$STUB_LOG.http"; run linebreak teob-cc-publish --path cc/other --github teob-cc/teob
+stopped linebreak "has a line break"
+check "linebreak: no Nexus write" test "$(writes)" = 0
+file_pw "$good"; cp "$(SECRET)" "$WORK/good.yaml"
+printf 'stringData: {password: "x\n' >"$(SECRET)"; : >"$STUB_LOG"; : >"$STUB_LOG.http"; run unreadable "${ARGS[@]}"
+stopped unreadable "cannot read the password"
+check "unreadable: no Nexus write" test "$(writes)" = 0
+cp "$WORK/good.yaml" "$(SECRET)"
+printf '#!/bin/bash\n[[ "$1" != rand ]] || { printf "%%s" "$STUB_RAND"; exit; }\nexec %q "$@"\n' "$(command -v openssl)" >"$WORK/bin/openssl"; chmod +x "$WORK/bin/openssl"
+for r in "" cut/Off; do
+  t="random-${#r}"; : >"$STUB_LOG"; : >"$STUB_LOG.http"; STUB_RAND=$r run "$t" "${ARGS[@]}" --rotate-password
+  stopped "$t" "openssl rand gave no usable random value"
+  check "$t: no Nexus write" test "$(writes)" = 0
+  check "$t: the password is the old one" test "$(pw)" = "$good"
+done
+rm "$WORK/bin/openssl"
 
 # --- 4. lost file, changed paths --------------------------------------------------------------------------
 mv "$(SECRET)" "$WORK/kept.yaml"; : >"$STUB_LOG.http"; run lost "${ARGS[@]}"

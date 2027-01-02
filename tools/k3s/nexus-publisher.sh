@@ -126,6 +126,23 @@ for r in "${REPOS[@]}"; do
 done
 (( ${#GRANTS[@]} > 0 )) || { err "no repository to grant"; exit 1; }
 
+# --- password: the working copy in secrets.plain unless --rotate-password; before anything is changed ---
+SECRETS_DIR="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
+SECRET_FILE="${SECRETS_DIR}/nexus-publisher-${USER_ID}.secret.yaml"
+PASSWORD=""
+if [[ "$ROTATE" != true && -f "$SECRET_FILE" ]]; then
+  # The dot keeps the line breaks at the end, which $(...) drops: one is yq's own.
+  PASSWORD=$(yq -r 'select(di == 0) | .stringData.password // ""' "$SECRET_FILE" 2>/dev/null && echo .) || {
+    err "cannot read the password in ${SECRET_FILE} (not valid YAML?)"; exit 1; }
+  PASSWORD=${PASSWORD%.}; PASSWORD=${PASSWORD%$'\n'}
+  [[ "$PASSWORD" != *[$'\r\n']* ]] || { err "the password in ${SECRET_FILE} has a line break; take it out, or pass --rotate-password"; exit 1; }
+fi
+new_password=false
+if [[ -z "$PASSWORD" ]]; then
+  provision::random_base64 PASSWORD 30 || exit 1
+  PASSWORD=${PASSWORD//[\/+=]/}; new_password=true
+fi
+
 # --- content selector ---
 EXPR=$(printf '%s\n' "${PATHS[@]}" | jq -Rrs 'split("\n") | map(select(length > 0) | "path =^ \"/\(.)/\"") | join(" or ")')
 SELECTOR="${USER_ID}-paths"
@@ -171,16 +188,7 @@ case "$(code "$out")" in
   *) err "role ${USER_ID}: HTTP $(code "$out")"; exit 1 ;;
 esac
 
-# --- password: the working copy in secrets.plain unless --rotate-password ---
-SECRETS_DIR="$ENVS_ROOT/${ENV_NAME}/secrets.plain"
-SECRET_FILE="${SECRETS_DIR}/nexus-publisher-${USER_ID}.secret.yaml"
-PASSWORD=""
-if [[ "$ROTATE" != true && -f "$SECRET_FILE" ]]; then
-  PASSWORD=$(yq -r '.stringData.password // ""' "$SECRET_FILE" 2>/dev/null | head -1)
-fi
-new_password=false
-if [[ -z "$PASSWORD" ]]; then PASSWORD=$(openssl rand -base64 30 | tr -d '\n/+='); new_password=true; fi
-
+# --- user ---
 out=$(nx GET "/v1/security/users?userId=${USER_ID}")
 [[ "$(code "$out")" == 200 ]] || { err "users: HTTP $(code "$out")"; exit 1; }
 existing=$(body "$out" | jq -c --arg u "$USER_ID" '[.[] | select(.userId == $u)][0] // empty')
@@ -231,6 +239,22 @@ YAML
   info "✓ ${SECRET_FILE} (encrypt: tools/sops/encrypt.sh ${ENV_NAME} $(basename "$SECRET_FILE"))"
 fi
 
+# --- check: Nexus takes the login, and refuses it outside its paths; before GitHub gets the password ---
+if [[ "$DRY_RUN" != true ]]; then
+  first=${GRANTS[0]%%:*}
+  probe="org/example/nexus-publisher-probe/0/nexus-publisher-probe-0.pom"
+  c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X PUT --data-binary @- \
+    -K <(provision::curl_user_cfg "$USER_ID" "$PASSWORD") "https://${NEXUS_API_HOST}/repository/${first}/${probe}" \
+    < <(printf '<project/>') || echo 000)
+  unsent=""
+  (( ${#GH_REPOS[@]} == 0 )) || unsent=". GitHub was not changed; re-run when this is repaired"
+  case "$c" in
+    403) info "✓ refused outside its paths (PUT ${first}/${probe}: 403)" ;;
+    401) err "Nexus does not accept the user with this password (401): correct it in ${SECRET_FILE}, or pass --rotate-password${unsent}"; exit 1 ;;
+    *) err "a PUT outside the paths returned HTTP ${c}, expected 403: check the selector, and delete ${first}/${probe} if it landed${unsent}"; exit 1 ;;
+  esac
+fi
+
 # --- GitHub environments ---
 for r in ${GH_REPOS[@]+"${GH_REPOS[@]}"}; do
   if [[ "$DRY_RUN" == true ]]; then
@@ -243,18 +267,4 @@ for r in ${GH_REPOS[@]+"${GH_REPOS[@]}"}; do
   gh variable set NEXUS_REGISTRY --env "$GH_ENV" -R "$r" --body "$NEXUS_API_HOST" >/dev/null
   info "✓ ${r}: environment ${GH_ENV} has NEXUS_USERNAME, NEXUS_PASSWORD, NEXUS_REGISTRY"
 done
-
-# --- check: the user can read, and is refused outside its paths ---
-if [[ "$DRY_RUN" != true ]]; then
-  first=${GRANTS[0]%%:*}
-  probe="org/example/nexus-publisher-probe/0/nexus-publisher-probe-0.pom"
-  c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X PUT --data-binary @- \
-    -K <(provision::curl_user_cfg "$USER_ID" "$PASSWORD") "https://${NEXUS_API_HOST}/repository/${first}/${probe}" \
-    < <(printf '<project/>') || echo 000)
-  case "$c" in
-    403) info "✓ refused outside its paths (PUT ${first}/${probe}: 403)" ;;
-    401) err "the new user is not accepted (401): check the user and its password"; exit 1 ;;
-    *) err "a PUT outside the paths returned HTTP ${c}, expected 403: check the selector, and delete ${first}/${probe} if it landed"; exit 1 ;;
-  esac
-fi
 log "done"
