@@ -1071,7 +1071,7 @@ makes harbor-admin harbor/harbor-core/HARBOR_ADMIN_PASSWORD "$(b64_of 32)"
   grep '^ *resolve_grafana_admin_password ||' "$T/k3s/observability.sh"; store observability grafana admin-password GRAFANA_ADMIN_PASSWORD; } | piece grafana-admin
 makes grafana-admin observability/grafana/admin-password "$(b64_of 32 '/=' 24)"
 { echo 'NAMESPACE_OBSERVABILITY=observability UCE_GRAFANA_PG_SECRET=grafana-pg UCE_PG_RO_ROLE=grafana_ro UCE_PG_DATABASE=app; unset UCE_GRAFANA_PG_PASSWORD'
-  fn "$T/k3s/observability.sh" opaque_secret_object ensure_grafana_pg_readonly; grep '^ *ensure_grafana_pg_readonly ||' "$T/k3s/observability.sh"; } | piece grafana-role
+  fn "$T/k3s/observability.sh" opaque_secret_object warn_role_differs ensure_grafana_pg_readonly; grep '^ *ensure_grafana_pg_readonly ||' "$T/k3s/observability.sh"; } | piece grafana-role
 makes grafana-role observability/grafana-pg/password "$(b64_of 32 '=/+' 32)"
 rand_fails rand-grafana-role grafana-role exec.stdin
 { echo 'NAMESPACE_OBSERVABILITY=observability PROMETHEUS_EXPORT_SECRET=export PROMETHEUS_EXPORT_USER=grafana'
@@ -1129,7 +1129,7 @@ check "no-openssl: and the error names what was read" out_has no-openssl "/dev/u
 
 # Grafana's read-only role in PostgreSQL: a run that cannot write the Secret, and the one after it.
 { echo 'NAMESPACE_OBSERVABILITY=observability UCE_GRAFANA_PG_SECRET=grafana-pg UCE_PG_RO_ROLE=grafana_ro UCE_PG_DATABASE=app'
-  fn "$T/k3s/observability.sh" opaque_secret_object ensure_grafana_pg_readonly
+  fn "$T/k3s/observability.sh" opaque_secret_object warn_role_differs ensure_grafana_pg_readonly
   printf 'role_pw() { python3 -I %q "$STUB_STATE/exec.stdin" pw; }\n' "$HERE/psql-set.py"   # as psql reads it
   echo 'STUB_APPLY_FAILS=1 ensure_grafana_pg_readonly; role_pw >"$STUB_STATE/role.1"; unset UCE_GRAFANA_PG_PASSWORD'
   echo 'ensure_grafana_pg_readonly; role_pw >"$STUB_STATE/role.2"'; } | piece grafana-pg
@@ -1143,6 +1143,13 @@ check "grafana-pg: says that a re-run repairs it" out_has grafana-pg "A re-run r
 check "grafana-pg: the re-run gives the role the Secret's password" state_got grafana-pg role.2 $'LEAKold\n'
 check "grafana-pg: which the Secret still has" state_got grafana-pg secrets/observability/grafana-pg/password LEAKold
 check "grafana-pg: no secret in the output" no_secret "$WORK/grafana-pg.out"
+# psql fails: a statement (all of them are one transaction), or the answer to COMMIT is lost. It says what may be.
+STUB_EXEC_FAILS=1 UCE_GRAFANA_PG_PASSWORD=LEAKnew BEFORE=old_role run grafana-pg-psql bash -x "$WORK/grafana-pg.sh"
+check "grafana-pg-psql: says that the role may differ, and what repairs it" out_has grafana-pg-psql "A re-run repairs this"
+check "grafana-pg-psql: the Secret stays" state_got grafana-pg-psql secrets/observability/grafana-pg/password LEAKold
+check "grafana-pg-psql: no secret in the output" no_secret "$WORK/grafana-pg-psql.out"
+check "grafana-pg-psql: every statement is in one transaction" \
+  test "$(grep -oE '^(BEGIN|COMMIT|SELECT|ALTER|GRANT|.gexec)' "$WORK/grafana-pg-psql.state/exec.stdin" | uniq | tr '\n' ' ')" = 'BEGIN SELECT \gexec ALTER GRANT ALTER COMMIT '
 # The role's password is the one of the Secret, whatever characters it has.
 { sed '/^STUB_APPLY_FAILS=1/,$d' "$WORK/grafana-pg.sh"; echo 'ensure_grafana_pg_readonly; role_pw >"$STUB_STATE/role"'; } >"$WORK/grafana-pg-odd.sh"
 i=0

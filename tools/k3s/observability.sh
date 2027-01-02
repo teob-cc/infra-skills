@@ -552,6 +552,8 @@ _ensure_grafana_pg_readonly() {
          psql -U postgres -d "$UCE_PG_DATABASE" -v ON_ERROR_STOP=1 -q \
          -v role="$UCE_PG_RO_ROLE" -v db="$UCE_PG_DATABASE" >/dev/null 2>&1 <<SQL
 \set pw '${pw_sql}'
+-- One transaction: with ON_ERROR_STOP a statement that fails takes the new password back too.
+BEGIN;
 -- CREATE ROLE has no IF NOT EXISTS; \gexec runs the statement only when the
 -- SELECT yields a row. A DO block can't be used here because psql does not
 -- interpolate :variables inside dollar-quoted strings.
@@ -563,9 +565,12 @@ GRANT CONNECT ON DATABASE :"db" TO :"role";
 GRANT USAGE ON SCHEMA public TO :"role";
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO :"role";
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO :"role";
+COMMIT;
 SQL
   then
     warn "Could not provision the ${UCE_PG_RO_ROLE} role on ${pg_ns}/${pg_pod} (db '${UCE_PG_DATABASE}')."
+    # The answer to COMMIT can be lost after the change took effect.
+    warn_role_differs
     warn "Skipping the Postgres-UCE datasource; the shops dashboard will stay empty."
     UCE_PG_DATASOURCE_READY="false"
     return 0
@@ -576,10 +581,7 @@ SQL
   printf '%s' "$pw" | opaque_secret_object "$UCE_GRAFANA_PG_SECRET" password \
     | kubectl apply -f - >/dev/null 2>&1 || {
     warn "Could not write Secret ${ns}/${UCE_GRAFANA_PG_SECRET} (kubectl's error is not shown, it can hold the password)."
-    # The role already has the password of this run. A re-run takes the one in the Secret, or a new one
-    # when there is no Secret, and sets the role to it.
-    warn "The role ${UCE_PG_RO_ROLE} may have a password now that the Secret does not hold. A re-run repairs this:"
-    warn "  it sets the role and the Secret to one password again${UCE_GRAFANA_PG_PASSWORD:+ (to the one in UCE_GRAFANA_PG_PASSWORD when that is set again)}."
+    warn_role_differs   # the role already has the password of this run
     warn "Skipping the Postgres-UCE datasource; the shops dashboard will stay empty."
     UCE_PG_DATASOURCE_READY="false"
     return 0
@@ -588,6 +590,12 @@ SQL
   UCE_GRAFANA_PG_PASSWORD="$pw"
   UCE_PG_DATASOURCE_READY="true"
   info "✓ ${UCE_PG_RO_ROLE} ready on db '${UCE_PG_DATABASE}'; password stored in secret/${UCE_GRAFANA_PG_SECRET}"
+}
+
+# A re-run takes the password in the Secret, or a new one when there is no Secret, and sets the role to it.
+warn_role_differs() {
+  warn "The role ${UCE_PG_RO_ROLE} may have a password now that the Secret does not hold. A re-run repairs this:"
+  warn "  it sets the role and the Secret to one password again${UCE_GRAFANA_PG_PASSWORD:+ (to the one in UCE_GRAFANA_PG_PASSWORD when that is set again)}."
 }
 
 # --- Upsert Grafana dashboards from repo (envs/shared/dashboards/*.json) ---
