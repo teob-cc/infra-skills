@@ -7,12 +7,13 @@
 # command its stdin is kept in STUB_STATE/exec.stdin and STUB_EXEC_OUT is printed.
 printf 'kubectl %s\n' "$*" >>"${STUB_LOG:?}"
 STUBS_PATH=$PATH PATH=$REAL_PATH
-line=" $* " ns=default
+line=" $* " ns=default kc=""
 args=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     -n|--namespace) ns=$2; shift 2 ;;
-    --kubeconfig) shift 2 ;;
+    --kubeconfig) kc=$2; shift 2 ;;
+    --context) shift 2 ;;
     --request-timeout=*|--server-side|--force-conflicts|--field-manager=*) shift ;;
     --) args+=("$@"); break ;;
     *) args+=("$1"); shift ;;
@@ -33,7 +34,7 @@ store() { # a Secret document, JSON on stdin
 }
 case "$1 $2" in
   "config current-context") echo stub-fake ;;
-  "config view") echo https://192.0.2.10:6443 ;;
+  "config view") echo "https://192.0.2.10:6443${kc:+/${kc##*/}}" ;;   # every kubeconfig is of another cluster
   "get secret")
     dir="$STUB_STATE/secrets/$ns/$3"
     if [[ $line == *" -o json "* && -d $dir ]]; then

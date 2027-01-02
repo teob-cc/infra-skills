@@ -5,6 +5,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 WORK="$(mktemp -d -t ci-pool-test-XXXX)"
 trap 'rm -rf "$WORK"' EXIT
+# shellcheck source=tests/no-network.sh
+source "$REPO/tests/no-network.sh"
 cp -R "$HERE/envs" "$WORK/envs"
 export KUBECONFIG=/dev/null PATH="$HERE/stubs:$PATH" INFRA_ENVS_ROOT="$WORK/envs"
 export STUB_STATE="$WORK/state" STUB_LOG="$WORK/log"

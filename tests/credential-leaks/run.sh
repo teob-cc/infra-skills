@@ -445,6 +445,36 @@ STUB_NODE_TOKEN='' jw_stops jw-notoken "Could not read the server token" 1 w1 --
 STUB_TOKEN_STATE=separate STUB_AGENT_TOKEN=$STUB_NODE_TOKEN jw_stops jw-wrongtoken "holds a server token; refusing" 1 w1 --ssh-user admin --token agent
 rm -r "$FAKE/w1" "$FAKE/acme-1" "$FAKE/kubeconfig.yaml"; unset STUB_REGISTRIES
 
+# grafana-remote-prometheus.sh, the whole script: the login of one cluster's export goes into the other's Secret.
+# sops marks the values of a Secret and takes the marks off again.
+cat >"$WORK/bin/sops" <<'STUB'
+#!/bin/bash
+if [[ $1 == -d ]]; then yq '.data[] |= sub("^ENC.(.*).$", "${1}")' "$2"; else yq '.data[] |= "ENC[" + . + "]"' "${!#}"; fi
+STUB
+chmod +x "$WORK/bin/sops"
+mkdir -p "$ENVS/old"; cp "$FAKE/env.properties" "$ENVS/old/"; : >"$WORK/from.conf"; : >"$WORK/to.conf"
+GRP_TO=(--to-envs-root "$ENVS" --to-kubeconfig "$WORK/to.conf")
+GRP_FROM=(--from old --from-envs-root "$ENVS" --from-kubeconfig "$WORK/from.conf" --from-context stub-old)
+exports() { rm -rf "$FAKE/secrets.sops"; secret observability prometheus-export username LEAKexporter; secret observability prometheus-export password "$NEXUS_PW"
+  secret observability grafana-remote-prometheus other-password "$PG_PW"; }
+linked() { exports; secret observability grafana-remote-prometheus old-username LEAKexporter; secret observability grafana-remote-prometheus old-password "$NEXUS_PW"; }
+BEFORE=exports both grp-link bash "$T/k3s/grafana-remote-prometheus.sh" fake old "${GRP_FROM[@]}" "${GRP_TO[@]}"
+each grp-link "the Secret gets exactly the password" state_got secrets/observability/grafana-remote-prometheus/old-password "$NEXUS_PW"
+each grp-link "the other name's password stays" state_got secrets/observability/grafana-remote-prometheus/other-password "$PG_PW"
+each grp-link "the names are shown" out_has "(names: old other )"
+BEFORE=linked both grp-remove bash "$T/k3s/grafana-remote-prometheus.sh" fake old --remove "${GRP_TO[@]}"
+each grp-remove "the other name's password stays" state_got secrets/observability/grafana-remote-prometheus/other-password "$PG_PW"
+each grp-remove "only that name is left" out_has "(names: other )"
+for t in grp-link grp-remove; do
+  check "$t-x: the trace comes back after the Secret is read" traced "$t-x" 'provision::assert_plaintext_ignored'
+  check "$t-x: and after the file is written" traced "$t-x" 'kto apply -f'
+done
+check "grp: no plaintext file is left" test ! -e "$FAKE/secrets.plain/grafana-remote-prometheus.yaml"
+run grp-none bash -x "$T/k3s/grafana-remote-prometheus.sh" fake old "${GRP_FROM[@]}" "${GRP_TO[@]}"
+check "grp-none: without an export it stops" rc_is grp-none 1
+check "grp-none: with the trace back on" traced grp-none "err 'Could not read observability/prometheus-export"
+rm -r "$ENVS/old" "$FAKE/secrets.sops" "$WORK/bin/sops"
+
 # migrate-apps.sh: a rewritten value, the comparison with a Secret that is there, the roles' passwords, the logins.
 REWRITE_PW="LEAKrewrite$ODD"$'\n  two: lines # "'
 { printf 'secretRewrites:\n  - {namespace: app, secret: app-db, key: tls.conf, value: '; printf '%s' "$REWRITE_PW" | jq -Rs . | tr -d '\n'; printf '}\n'
