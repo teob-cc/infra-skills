@@ -3,7 +3,7 @@
 #   legacy        how many runners the old pool wants      busy      how many it still has (one less per read)
 #   listener      present: the listener is Ready           ns        present: the pool's namespace exists
 #   controller    present: the scale-set controller is installed     no-crd    present: no old controller
-#   down          present: every read fails
+#   down          present: every read fails                  noharbor  present: no robot account of a Harbor
 #   shared-ci     the namespace of the shared backends, as JSON      not-ready present: waiting for them fails
 # Applied objects are appended to applied.jsonl. A call that is not listed fails.
 set -uo pipefail
@@ -28,7 +28,7 @@ case "$a" in
   *" -n shared-ci logs "*) echo "sweep: 1 names, 0 older" ;;
   *" get namespace "*) [[ -f "$st/ns" ]] ;;
   *" delete namespace "*) rm -f "$st/ns" ;;
-  *" get secret harbor-robot-runner "*) jq -n --arg u "$(b64 robot)" --arg p "$(b64 stub-robot-password)" '{data: {username: $u, password: $p}}' ;;
+  *" get secret harbor-robot-runner "*) [[ ! -f "$st/noharbor" ]] || exit 1; jq -n --arg u "$(b64 robot)" --arg p "$(b64 stub-robot-password)" '{data: {username: $u, password: $p}}' ;;
   *" get secret "*) jq -n --arg v "$(b64 stub-secret-value)" '{apiVersion: "v1", kind: "Secret", type: "Opaque", metadata: {uid: "x"}, data: {username: $v, password: $v}}' ;;
   *" get configmap maven-settings "*) echo '{"apiVersion":"v1","kind":"ConfigMap","data":{"settings.xml":"<settings/>"}}' ;;
   *" get pods -l actions.github.com/scale-set-name="*)

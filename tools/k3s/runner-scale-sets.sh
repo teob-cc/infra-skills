@@ -35,6 +35,8 @@ set -euo pipefail
 #   CI_DOCKERD_MEMORY_REQUEST, CI_DOCKERD_MEMORY_LIMIT dockerd container (default 4Gi, 6Gi)
 #   CI_CPU_REQUEST      runner container (default 1)
 #   CI_RUNNER_IMAGE     default RUNNER_IMAGE_REF of env.properties, else harbor.<HOSTNAME>/library/github-runner:latest
+#   CI_REGISTRY_LOGIN   false: the pods get no login for harbor.<HOSTNAME>, and the cluster needs no Harbor. For an image
+#                       that is public or already on the node; CI_RUNNER_IMAGE must name it (default true)
 #   CI_LEGACY_POOL      <namespace>/<RunnerDeployment> this pool replaces (needed by switch and back)
 #   CI_LEGACY_REPLICAS  its size when it runs (default 1)
 #
@@ -138,6 +140,10 @@ load_pool() {
   done
   CPU_REQ="${CI_CPU_REQUEST:-1}"
   [[ "$CPU_REQ" =~ ^[1-9][0-9]*m?$ ]] || die "CI_CPU_REQUEST must be like 1 or 500m: ${CPU_REQ}"
+  REGISTRY_LOGIN="${CI_REGISTRY_LOGIN:-true}"
+  one_of_bool "$REGISTRY_LOGIN" || die "CI_REGISTRY_LOGIN must be true or false"
+  [[ "$REGISTRY_LOGIN" == true || -n "${CI_RUNNER_IMAGE:-}" ]] ||
+    die "CI_REGISTRY_LOGIN=false needs CI_RUNNER_IMAGE: the default image is in this environment's Harbor"
   IMAGE="${CI_RUNNER_IMAGE:-${RUNNER_IMAGE_REF:-harbor.${HOSTNAME}/library/github-runner:latest}}"
   CACHE_DIR="${CI_CACHE_DIR:-/var/lib/github-runner-cache/${ENV_NAME}}"
   [[ "$CACHE_DIR" =~ ^/[A-Za-z0-9/._-]+$ && "$CACHE_DIR" != *..* ]] || die "CI_CACHE_DIR is not an absolute path"
@@ -221,6 +227,7 @@ timeout 8 ctr --address /run/docker/containerd/containerd.sock version >/dev/nul
 timeout 8 docker info >/dev/null'
   jq -n --arg url "$CONFIG_URL" --arg name "$SCALE_SET" --argjson labels "$LABELS_J" --arg group "${CI_RUNNER_GROUP:-}" \
     --argjson max "$MAX" --argjson burst "$BURST" --argjson maven "$MAVEN" --argjson env "$ENV_J" --arg pool "$POOL" \
+    --argjson login "$REGISTRY_LOGIN" \
     --arg image "$IMAGE" --arg dind "$DIND_IMAGE" --arg init "$INIT_IMAGE" --arg cache "$CACHE_DIR" \
     --arg start "$start" --arg dockerd "$dockerd_start" --arg ready "$ready" --arg cpu "$CPU_REQ" \
     --arg rr "$RUNNER_REQ" --arg rl "$RUNNER_LIM" --arg dr "$DOCKERD_REQ" --arg dl "$DOCKERD_LIM" \
@@ -241,7 +248,6 @@ timeout 8 docker info >/dev/null'
         spec: ({
           restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
           terminationGracePeriodSeconds: 300,
-          imagePullSecrets: [{name: "registry-pull"}],
           # The permanent nodes first: they cost nothing extra and have warm caches.
           affinity: {nodeAffinity: {preferredDuringSchedulingIgnoredDuringExecution: [
             {weight: 100, preference: {matchExpressions: [
@@ -281,7 +287,8 @@ timeout 8 docker info >/dev/null'
             + (if $maven then [{name: "maven-settings", configMap: {name: "maven-settings"}}] else [] end))}
           # Rented nodes carry a taint that only the pods of a bursting pool tolerate.
           + (if $burst then {tolerations: [{key: "infra-skills/ci-pool", operator: "Equal", value: $envname,
-              effect: "NoSchedule"}]} else {} end))}}
+              effect: "NoSchedule"}]} else {} end)
+          + (if $login then {imagePullSecrets: [{name: "registry-pull"}]} else {} end))}}
     + (if $group == "" then {} else {runnerGroup: $group} end)'
 }
 
@@ -306,10 +313,11 @@ copy_credentials() {
   copy "${APP_SECRET%%/*}" "${APP_SECRET#*/}" secret github-app
   for s in $(jq -r '[.[].valueFrom.secretKeyRef.name // empty] | unique[]' <<<"$ENV_J"); do copy "$SECRETS_NS" "$s" secret "$s"; done
   if [[ "$MAVEN" == true ]]; then copy "$SECRETS_NS" maven-settings configmap maven-settings; fi
+  [[ "$REGISTRY_LOGIN" == true ]] || return 0
   # A rented server gets no registry login of its own: the pod brings the pull-only robot.
   local robot
   robot=$(kubectl -n "${NAMESPACE_HARBOR:-harbor}" get secret harbor-robot-runner -o json 2>/dev/null) ||
-    die "No secret harbor-robot-runner: run registry-credentials.sh ${ENV_NAME} first"
+    die "No secret harbor-robot-runner: harbor.sh ${ENV_NAME} makes it. Without a Harbor: CI_REGISTRY_LOGIN=false"
   printf '%s' "$robot" | jq -c --arg ns "$NS" --arg host "harbor.${HOSTNAME}" '
     (.data.username | @base64d) as $u | (.data.password | @base64d) as $p
     | {apiVersion: "v1", kind: "Secret", type: "kubernetes.io/dockerconfigjson",
