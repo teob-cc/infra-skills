@@ -8,6 +8,7 @@
 #   1. defaults are unchanged: the manifests (stream of everything applied) and the kubectl/helm
 #      calls of a default kafka.sh run, a default kafka.sh --provision-credentials run and a
 #      default scylla.sh run equal golden/, recorded from origin/main fd7a8d8, byte for byte
+#      (the app credentials in it are quoted strings since INFRA-315)
 #      (the write of pomerium-config, a step of provision-common.sh, is as INFRA-263 made it; the
 #      reads that tell "not there" from a failure are as INFRA-315 made them);
 #   2. kafka.sh scope mode (NAMESPACE_KAFKA=scope-a KAFKA_SCOPE=a, 3 brokers, RF 3, min ISR 2,

@@ -122,11 +122,11 @@ cnpg_pins() { # [VAR=value...] -> "<chart> <image tag>" for these env.properties
 }
 read -r PIN_CHART PIN_TAG < <(cnpg_pins)
 { for f in provision::error provision::without_xtrace provision::xtrace_off provision::xtrace_restore provision::read_live provision::read_secret \
-    provision::apply_secret_value provision::is_set; do
+    provision::apply_secret_value provision::is_set provision::yaml_value provision::random_base64; do
     grep -E "^$f\\(\\) \\{.*\\}\$" "$COMMON" || fn_if "$COMMON" "$f"
   done
   for f in provision::_read_live provision::_read_secret provision::helm_releases provision::read_helm_release \
-    provision::_secret_write_error provision::_apply_secret_value provision::_is_set provision::curl_auth_cfg provision::grafana_api provision::yaml_get; do fn_if "$COMMON" "$f"; done
+    provision::_secret_write_error provision::_apply_secret_value provision::_is_set provision::_yaml_value provision::_random_base64 provision::curl_auth_cfg provision::grafana_api provision::yaml_get; do fn_if "$COMMON" "$f"; done
 } > "$WORK/xtrace.sh"
 
 # --- 1. form of the pins ------------------------------------------------------------------------
@@ -1772,10 +1772,12 @@ check "... and the machine and the Secret have it" \
 STATE=present; got="$(TRACE=1 piece gpu-token.sh 'get secret gpu-token' "$MARK64")"
 check "bash -x: nor the token that is kept, and no argument has it" unseen "$got"
 check "... and the Secret keeps it" grep -qF "value: $MARK64}" "$CALLS"
-for v in "minio.sh|MINIO_ROOT_PASSWORD=marker-Zq7x|MinIO's root password" "scylla.sh|password=marker-Zq7_-x|the new password of Scylla's superuser"; do
-  IFS='|' read -r file want what <<< "$v"
+# scylla.sh takes only what 24 random bytes in base64 look like.
+for v in "minio.sh|marker-Zq7/+x|MINIO_ROOT_PASSWORD=marker-Zq7x|MinIO's root password" \
+         "scylla.sh|markerZq7/+xmarkerZq7/+xmarkerZq|password=markerZq7_-xmarkerZq7_-xmarkerZq|the new password of Scylla's superuser"; do
+  IFS='|' read -r file made want what <<< "$v"
   STATE=absent MARK="${want#*=}"; MARK64="$(printf '%s' "$MARK" | base64)"
-  got="$(TRACE=1 GENERATED='marker-Zq7/+x' piece "$file")"
+  got="$(TRACE=1 GENERATED="$made" piece "$file")"
   check "bash -x: nor $what, and no argument has it" unseen "$got"
   check "... and the Secret has it" grep -qxF "$want" "$CALLS"
 done
@@ -1831,7 +1833,7 @@ EOF"; }
 
 # shellcheck disable=SC2031,SC2034,SC2153  # set by the loop above; read by the pieces of the script
 {
-GRAFANA_ADMIN_PASSWORD=x
+GRAFANA_ADMIN_PASSWORD=x admin_password_yaml=x
 values_piece '^kube-state-metrics:$' '^EOF$' > "$WORK/exporters.yaml"
 got="$(render prometheus "$PROMETHEUS_CHART_VERSION" -f "$WORK/exporters.yaml" | images)"
 check "kube-state-metrics runs the pinned tag and digest" has_image "$got" \
@@ -1839,7 +1841,7 @@ check "kube-state-metrics runs the pinned tag and digest" has_image "$got" \
 check "node-exporter runs the pinned tag and digest" has_image "$got" \
   "quay.io/prometheus/node-exporter:${NODE_EXPORTER_IMAGE_TAG}@${NODE_EXPORTER_IMAGE_DIGEST}"
 
-values_piece '^adminPassword: \${GRAFANA_ADMIN_PASSWORD}$' '^\${grafana_env_value_from}$' > "$WORK/grafana.yaml"
+values_piece '^adminPassword: ' '^\${grafana_env_value_from}$' > "$WORK/grafana.yaml"
 got="$(render grafana "$GRAFANA_CHART_VERSION" -f "$WORK/grafana.yaml" --set dashboards.default.x.gnetId=1 | images)"
 check "Grafana runs the pinned tag and digest" has_image "$got" "docker.io/grafana/grafana:${GRAFANA_IMAGE_TAG}@sha256:${GRAFANA_IMAGE_SHA}"
 check "its dashboard download runs the pinned curl" has_image "$got" "docker.io/curlimages/curl:${CURL_IMAGE_TAG}@sha256:${CURL_IMAGE_SHA}"
@@ -1848,7 +1850,7 @@ check "its dashboard download runs the pinned curl" has_image "$got" "docker.io/
 # download, on the same volume, and keeps exactly the files that the download writes.
 grafana_env_value_from='envValueFrom: {}' grafana_extra_datasources='' GRAFANA_STORAGE_CLASS=x GRAFANA_STORAGE_SIZE=1Gi
 NAMESPACE_OBSERVABILITY=observability
-values_piece '^adminPassword: \${GRAFANA_ADMIN_PASSWORD}$' '^EOF$' > "$WORK/grafana-full.yaml"
+values_piece '^adminPassword: ' '^EOF$' > "$WORK/grafana-full.yaml"
 out="$(prune_step "$WORK/grafana-full.yaml")"
 render grafana "$GRAFANA_CHART_VERSION" -f "$WORK/grafana-full.yaml" > "$WORK/grafana-out.yaml"
 gf() { yq -N -o=json 'select(.kind == "Deployment")' "$WORK/grafana-out.yaml" | jq -r ".spec.template.spec | $1"; }

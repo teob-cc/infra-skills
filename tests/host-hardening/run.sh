@@ -932,6 +932,7 @@ kubeconfig() { # <bm|cloud> <which readings of k3s.yaml give it: a number and al
   rc=0
   # shellcheck disable=SC2034  # read by the text that is sourced
   out="$(G="$g" FROM="$2" WRONG="${3:-}" bash -euo pipefail -c '
+    source "$2"
     ssh() {
       [[ "$*" == *" admin@192.0.2.10 sudo cat /etc/rancher/k3s/k3s.yaml" ]] || return 64
       echo reading >> "$G/readings"
@@ -942,7 +943,7 @@ kubeconfig() { # <bm|cloud> <which readings of k3s.yaml give it: a number and al
     info() { :; }; ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
     HOSTNAME=fake.example.com TAILSCALE_IP="" SSH_PORT=22 SSH_PORT_FINAL=22 SSH_OPTS=(-o BatchMode=yes)
     ENV_NAME=fake ENV_DIR="$G/envs/fake" REPO_ROOT="$G/repo" HOME="$G/home"
-    source "$1"; fetch_kubeconfig 192.0.2.10 100.64.0.1; echo REPORTED-AS-FINISHED' _ "$WORK/kubeconfig-$1.sh" 2>&1)" || rc=$?
+    source "$1"; fetch_kubeconfig 192.0.2.10 100.64.0.1; echo REPORTED-AS-FINISHED' _ "$WORK/kubeconfig-$1.sh" "$REPO/tools/provision-common.sh" 2>&1)" || rc=$?
 }
 fetched() { goes_on "OK Wrote kubeconfig" && grep -qx "    server: https://100.64.0.1:6443" "$g/envs/fake/kubeconfig.yaml" && grep -qx "current-context: fake" "$g/envs/fake/kubeconfig.yaml"; }
 not_fetched() { [[ "$rc" == 1 && "$out" == *"ERR The kubeconfig was NOT fetched"*"$1"*"ERR Then run: $2"* && "$out" != *"OK "* && "$out" != *REPORTED* && ! -e "$g/calls" ]]; }
