@@ -799,13 +799,12 @@ pg_duration_ok() {
   (( n * mult <= PG_INT_MAX ))
 }
 
-# pg_new_password <var>: a new random password into <var>; fails when openssl fails or prints
-# fewer than 24 characters. Call it through provision::without_xtrace.
+# pg_new_password <var>: a new random password into <var>; fails when openssl fails or its answer is
+# cut off. Call it through provision::without_xtrace.
 # shellcheck disable=SC2329  # invoked through provision::without_xtrace
 pg_new_password() {
   local +x _pw
-  _pw=$(openssl rand -base64 24 | tr -d '\n') || return 1
-  [[ ${#_pw} -ge 24 ]] || return 1
+  provision::_random_base64 _pw 24 || return 1
   printf -v "$1" '%s' "$_pw"
 }
 
@@ -890,7 +889,7 @@ pg_password() {
     info "Role ${role} does not exist yet: it is created with the password from ${file##*/}"
   else
     if ! provision::without_xtrace pg_new_password "$var"; then
-      err "Could not make a password for role ${role}: openssl rand failed or printed fewer than 24 characters"
+      err "Could not make a password for role ${role}"
       exit 1
     fi
     printf -v "$setvar" '%s' true
@@ -2763,7 +2762,7 @@ ensure_cluster_login_secret() {
   live=$(provision::read_live "Secret ${ns}/${name}" -n "$ns" get secret "$name" -o name) || return 1
   [[ -z "$live" ]] || return 0
   warn "Secret ${ns}/${name} missing - creating it manually"
-  pw=$(openssl rand -base64 24 | tr -d '\n') && [[ -n "$pw" ]] || { err "Could not generate a password for ${ns}/${name}"; return 1; }
+  provision::random_base64 pw 24 || { err "Could not generate a password for ${ns}/${name}"; return 1; }
   manifest=$(secret_manifest "$ns" "$name" username "$user" password "$pw" "$@") || {
     err "Could not build Secret ${ns}/${name} (a value is empty or could not be encoded); it was not created"
     return 1
@@ -2944,7 +2943,9 @@ install_barman_plugin() {
 # data came back from the NAS with this very key in it.
 pg_backup_s3_manifest() {
   local key
-  key=$(openssl rand -base64 48 | tr -d '/+=\n' | cut -c1-40) && [[ -n "$key" ]] || return 1
+  provision::random_base64 key 48 || return 1
+  key=${key//[+\/=]/}
+  key=${key:0:40}
   cat <<YAML
 # The MinIO access key of the Barman Cloud plugin (WAL archive and base backups of
 # postgres-cluster in ${NAMESPACE_POSTGRES}); its MinIO policy reaches bucket ${PG_BACKUP_BUCKET} only.
@@ -3134,7 +3135,9 @@ pg_readonly_role_json() {
 # The password Secret (ensure_generated_secret).
 pg_readonly_manifest() {
   local pw
-  pw=$(openssl rand -base64 36 | tr -d '/+=\n' | cut -c1-40) && [[ -n "$pw" ]] || return 1
+  provision::random_base64 pw 36 || return 1
+  pw=${pw//[+\/=]/}
+  pw=${pw:0:40}
   cat <<YAML
 # The password of the read-only Postgres role ${PG_READONLY_ROLE} (pg_read_all_data) of the CNPG cluster
 # postgres-cluster in ${NAMESPACE_POSTGRES}, read by CNPG (spec.managed.roles passwordSecret).

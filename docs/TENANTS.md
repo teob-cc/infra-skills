@@ -351,7 +351,7 @@ dropped. A re-run sets new passwords and rewrites the Secrets, so the app's pods
 afterwards. With `--keep-password` an existing role's password is not touched and the Secrets get
 the stored one. The run stops if a file has no usable password (decrypt it from `secrets.sops`
 first) or if its `*_PASSWORD` values differ. A password is at least 24 characters. If openssl
-fails, the run stops before any SQL.
+fails or its answer is cut off, the run stops before any SQL.
 
 **One run per app at a time.** Runs for the same app are not serialized: there is no lock across
 runs. Two at once (two operators, or a CI job next to a manual run) are not supported; their

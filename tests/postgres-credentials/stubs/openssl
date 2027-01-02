@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Stand-in for openssl in tests/postgres-credentials/run.sh: `openssl rand -base64 24` prints a
 # fake password, a different one per call (STUB_PW_PREFIX + a counter), so the test can look for it.
-#   STUB_OPENSSL_FAIL=1: fails and prints nothing; STUB_OPENSSL_SHORT=1: prints 8 characters.
+#   STUB_OPENSSL_FAIL=1: fails and prints nothing; STUB_OPENSSL_SHORT=<n>: prints only n characters.
 printf 'openssl %s\n' "$*" >> "${STUB_LOG:?}"
 { echo "### openssl"; env; } >> "${STUB_LOG}.env"   # its environment (no secret may be in it)
 [[ "$*" == "rand -base64 24" ]] || { echo "openssl stub: unexpected call: $*" >&2; exit 1; }
 [[ "${STUB_OPENSSL_FAIL:-}" == 1 ]] && { echo "openssl stub: failing on purpose" >&2; exit 1; }
-[[ "${STUB_OPENSSL_SHORT:-}" == 1 ]] && { echo "Pw0Short"; exit 0; }
+[[ -n "${STUB_OPENSSL_SHORT:-}" ]] && { s=Pw0ShortPw0ShortPw0ShortPw0Short; echo "${s:0:STUB_OPENSSL_SHORT}"; exit 0; }
 n=$(( $(cat "${STUB_LOG}.pwcount" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "${STUB_LOG}.pwcount"
-printf '%s%02dAbCdEfGhIjKlMn+/=\n' "${STUB_PW_PREFIX:-Pw0Stub}" "$n"
+# 32 characters, as 24 bytes are in base64; the number fills up what the prefix leaves.
+p="${STUB_PW_PREFIX:-Pw0Stub}"; printf '%s%0*dAbCdEfGhIjKlMn+/=\n' "$p" $((15 - ${#p})) "$n"

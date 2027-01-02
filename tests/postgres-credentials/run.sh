@@ -620,9 +620,10 @@ STUB_NO_NS=1 STUB_NO_NS_CREATE=1 STUB_DB_OWNERS="$(dbrow evse scala_owner)" \
 # --- 6. openssl failures (P2-b) -----------------------------------------------------------
 echo "== 6. password generation failures"
 STUB_OPENSSL_FAIL=1 bad "openssl fails, default path" "Could not make a password" my-app
-STUB_OPENSSL_SHORT=1 bad "openssl prints a short password, default path" "Could not make a password" my-app
+STUB_OPENSSL_SHORT=8 bad "openssl prints a short password, default path" "Could not make a password" my-app
+STUB_OPENSSL_SHORT=31 bad "openssl's answer lacks the last character, default path" "Could not make a password" my-app
 STUB_OPENSSL_FAIL=1 STUB_DB_OWNERS="$(dbrow evse scala_owner)" bad "openssl fails, --database" "Could not make a password" x --database evse
-STUB_OPENSSL_SHORT=1 STUB_DB_OWNERS="$(dbrow evse scala_owner)" bad "openssl short, migration role" "Could not make a password" x --database evse --migration-role
+STUB_OPENSSL_SHORT=29 STUB_DB_OWNERS="$(dbrow evse scala_owner)" bad "openssl short, migration role" "Could not make a password" x --database evse --migration-role
 
 # --- 6a. a Secret that the API server refuses --------------------------------------------
 echo "== 6a. refused Secrets"
