@@ -1036,7 +1036,7 @@ function hcloud::create_server(){
   server_id=$(printf '%s' "$create_out" | jq -r '.server.id // empty' 2>/dev/null) || server_id=""
   if [[ -z "$server_id" ]]; then
     err "Hetzner accepted the request for server '${name}', but its answer has no server id: ${create_out:-(empty)}"
-    err "The server may exist: look for it in the Hetzner console before you run this again"
+    err "The server may exist: look for it in the Hetzner console before you create it again"
     return 1
   fi
   public_ip=$(printf '%s' "$create_out" | jq -r '.server.public_net.ipv4.ip' 2>/dev/null)
